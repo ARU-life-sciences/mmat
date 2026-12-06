@@ -46,7 +46,7 @@ mod stats;
 use std::f64::consts::LN_2;
 
 use crate::{Alignment, Error, Genome, Hit, Result, Span, par};
-use engine::{BoxIndex, Chunk, Found, Hsp, Worker};
+use engine::{BoxIndex, Chunk, Found, Hsp, Init, Worker, subject_chunks};
 use lookup::{Lookup, TEMPLATE_11_18_CODING, Word};
 use score::{SENTINEL, Scoring};
 use stats::Karlin;
@@ -267,14 +267,28 @@ where
     let per_query = prelim_stage(&p, genome, opts, false)?;
     // the traceback stage, as BLAST runs it: per query strand and genome
     // sequence, on the preliminary alignments from all of the sequence
-    let groups = per_query.into_iter().enumerate().flat_map(|(qi, mut list)| {
+    let groups = per_query.into_iter().enumerate().flat_map(|(qi, (mut list, mut skipped))| {
         list.sort_by_key(|&(seq, ci, _)| (seq, ci));
-        let mut groups: Vec<(usize, usize, u32, Vec<Hsp>)> = Vec::new();
+        skipped.sort_by_key(|&(seq, ci, _)| (seq, ci));
+        let mut groups: Vec<Group> = Vec::new();
         for (seq, ci, h) in list {
             match groups.last_mut() {
                 Some(g) if (g.1, g.2) == (seq, ci) => g.3.push(h),
-                _ => groups.push((qi, seq, ci, vec![h])),
+                _ => groups.push((qi, seq, ci, vec![h], Vec::new())),
             }
+        }
+        // (a piece skips an ungapped alignment only inside one of its own
+        // preliminary alignments, so each has its group already)
+        let mut k = 0;
+        for (seq, ci, i) in skipped {
+            let key = (seq as usize, ci);
+            while k < groups.len() && (groups[k].1, groups[k].2) < key {
+                k += 1;
+            }
+            if k == groups.len() || (groups[k].1, groups[k].2) != key {
+                groups.insert(k, (qi, key.0, key.1, Vec::new(), Vec::new()));
+            }
+            groups[k].4.push(i);
         }
         groups
     });
@@ -285,7 +299,7 @@ where
         16,
         groups,
         Worker::for_traceback,
-        |w, (qi, seq, ci, prelim)| Ok((qi, seq, w.traceback(&p, genome, seq, ci, prelim))),
+        |w, (qi, seq, ci, prelim, skipped)| Ok((qi, seq, w.traceback(&p, genome, seq, ci, prelim, skipped))),
         |(qi, seq, fs)| {
             while next < qi {
                 each(next, finish(&p, next, std::mem::take(&mut found), opts)?)?;
@@ -302,15 +316,30 @@ where
     Ok(())
 }
 
-/// The preliminary stage on every piece of the genome, on all threads: per
-/// query, its alignments by score only, each with its genome sequence and
+/// One traceback: query, genome sequence, query strand, and the
+/// preliminary alignments and skipped ungapped ones of that strand there.
+type Group = (usize, usize, u32, Vec<Hsp>, Vec<Init>);
+
+/// One query's alignments by score only, and (for [`search`]) the ungapped
+/// alignments skipped as inside them, each with its genome sequence and
 /// query strand, in genome order.
-fn prelim_stage(p: &Prep, genome: &Genome, opts: &SearchOptions, from_ends: bool) -> Result<Vec<Vec<(usize, u32, Hsp)>>> {
-    let chunks = (0..genome.len()).flat_map(|s| {
-        let n = genome.seq_len(s);
-        (0..n.div_ceil(CHUNK)).map(move |k| Chunk { seq: s, start: k * CHUNK, end: ((k + 1) * CHUNK).min(n) })
+type Prelims = (Vec<(usize, u32, Hsp)>, Vec<(u32, u32, Init)>);
+
+/// The preliminary stage on every piece of the genome, on all threads, per
+/// query. For [`search`] the pieces lie in BLAST's chunks of each
+/// sequence, which bound their extensions; [`place`] uses whole sequences.
+fn prelim_stage(p: &Prep, genome: &Genome, opts: &SearchOptions, from_ends: bool) -> Result<Vec<Prelims>> {
+    let chunks = (0..genome.len()).flat_map(|seq| {
+        let n = genome.seq_len(seq);
+        let parts = if from_ends { vec![(0, n)] } else { subject_chunks(n) };
+        parts.into_iter().enumerate().flat_map(move |(part, (lo, hi))| {
+            (0..(hi - lo).div_ceil(CHUNK)).map(move |k| {
+                let start = lo + k * CHUNK;
+                Chunk { seq, start, end: (start + CHUNK).min(hi), lo, hi, part: part as u32 }
+            })
+        })
     });
-    let mut per_query: Vec<Vec<(usize, u32, Hsp)>> = (0..p.ctx.len() / 2).map(|_| Vec::new()).collect();
+    let mut per_query: Vec<Prelims> = (0..p.ctx.len() / 2).map(|_| (Vec::new(), Vec::new())).collect();
     // every result is kept to the end anyway, so many chunks may be in
     // flight: a chunk dense in repeats then holds up no other thread
     par::ordered_window(
@@ -319,9 +348,12 @@ fn prelim_stage(p: &Prep, genome: &Genome, opts: &SearchOptions, from_ends: bool
         chunks,
         || Worker::new(p),
         |w, c| Ok((c.seq, w.run_prelim(p, genome, c, from_ends))),
-        |(seq, found)| {
+        |(seq, (found, skipped))| {
             for (ci, h) in found {
-                per_query[p.ctx[ci as usize].query].push((seq, ci, h));
+                per_query[p.ctx[ci as usize].query].0.push((seq, ci, h));
+            }
+            for (ci, i) in skipped {
+                per_query[p.ctx[ci as usize].query].1.push((seq as u32, ci, i));
             }
             Ok(true)
         },
@@ -353,10 +385,10 @@ where
     F: FnMut(usize, Placement) -> Result<()>,
 {
     let p = Prep::new(queries, genome, opts)?;
-    let per_query = prelim_stage(&p, genome, opts, true)?;
+    let per_query = prelim_stage(&p, genome, opts, true)?.into_iter().map(|(list, _)| list);
     par::ordered(
         opts.threads,
-        per_query.into_iter().enumerate(),
+        per_query.enumerate(),
         Worker::for_traceback,
         |w, (qi, cands)| Ok((qi, place_one(&p, genome, w, qi, cands, opts)?)),
         |(qi, pl)| {
@@ -654,6 +686,155 @@ mod tests {
         for edge in [0, 100, 200, 235, 299, 300, 323, 400, 600] {
             assert_eq!(hits_at(CHUNK as usize - edge), alone, "piece edge {edge} letters into the window");
         }
+    }
+
+    /// Regression: BLAST searches a sequence of more than 5,000,000 letters
+    /// in chunks overlapping by 100 (`s_GetNextSubjectChunk`), bounds the
+    /// preliminary extensions by the chunk, and merges the chunks'
+    /// alignments that meet in the overlap (`Blast_HSPListsMerge`), so the
+    /// traceback of a copy across 5,000,000 starts elsewhere than it would
+    /// in the middle of a chunk: the same span and score by another path.
+    /// mmat searched as if in one chunk, and gave the other path. A case of
+    /// `bench/search_fuzz.sh chunk` (seed 274, query q10): its query, and
+    /// 2,100 letters of its genome at 4,998,700, in Ns.
+    const CHUNK_QUERY: &str = concat!(
+        "CGGCAAACGCGCTTAGTAGGTAATCGACTGTCCCATTCTATGGATGCCGGCTGATCCGTATGACCAGGCAATAGCGGTAACGTCCACCGCGCTTGCCGGT",
+        "GCCTGGCTTAAGTTTTAGCTAGACTTGGGCAATCTCCGAGTTAGTCCTCTGCCTCCACTGCTTGGTCAGCAACTATATCGCAAGAGACCAGAGAGCCTTG",
+        "TGAATTCCCTCGACCGGCACGAGCGAAGAAATCAGTTGGCTGCGTTAGGCAACCTGGATAGGAGAAGTTTGTCCAGCGCGACATACCATCCCCCCGGGTT",
+        "ATTTCACGCACTCCCAAACGAGACTCCGGTCGCAGGTTCGGCCTCAAATGCTGTTTACGCACGAAGGGTAGCTAGGTGGGACAAATTGTACCGCCGACTA",
+        "GTGCCTAATCATGGGGACGTTGTAAGTAGTTATAGCTGTTAACGTCAGACAGTGCTGTCGCCAGGGACAAACGGTATCGAGTGATGAATGTCTTCGTAAG",
+        "GGTTAAATTTATATGTGAAGGTTACTACAATTAGAGTTAGGCACTCTTGCATACCTCACTCGTAAACGTGTCACAGCCTGGCTCAAGAGCACCGCCACAT",
+        "GGGAGGTATCCCCAGTTAATTAACAGAATCGGTTGAATATGATAGTGGGCTTCGGGGTATAGTTTACGTGGTTGATACCTCTCAGGGGTCCTTCCCTACT",
+        "CGATCAAGGTGGCAAAAACCACGCCCAGACTTCAGCCCTTCCAGGTGGATAACGCGTAGGCACTACAAATCGCCTACACGTTCTTAATCAGATCATATGT",
+        "GGCCACTCATCCGATCTGTATCATGCGATGGGGCAAGACTACTTTCCTGTAAGTTTCGCTACTGGCAGAGTTGCCAGGTGTATTGTACGTAGACAGACGC",
+        "GGGCGCTCGCTTGACCCTTGCTGGTGCGGAGGTTCCCGGGACTCCAAACGTCCCCTCCGTCCTTACAATTAGATGATTGCGTTCATTCGACGGTGCTCCG",
+        "CCTCGGCACTCTGAACCTGGAGTGCACAGCACCAGCCCTTTAAACGCCAATTGCCTTACAATTAGCGTCACGCCCGCTGAACCGCCGGATCTGGGCGTCT",
+        "ACGGGATTTTCGCTGAGAATGGGCGTGGTTCGCACAACCGCGTTTCACATAGCGTTAGCCTTAGGCAAGAACGATTATCACCTGCCATCCGGACGTAATG",
+        "CTACAGCGCTTCTGTGCATTTGTGCTAGTGACCGATCGCTCAGTGTTATTAAATATCGCCTAACCAGGTCATAAATTAAAGGGGTAAAAGAACAGTATAG",
+        "ATCTGATAGCCTTTTATGCTAACATACAGTTGGCACTACACAGCTTCGTTTTCGTAACTTCTTCGGCGTACCAACCCGTTTCCAATGCCGCAAAGACCGT",
+        "GCGCACATGGTTTACGCAGGTTGAGTATCCCCGTTGGTGGGAGGCATGGGGCCACATCTCAAGAACCCTATCGCCGAAACCAATGTCGGTTACTAATAGT",
+        "TGTTTTTTACGCTTAGTAGGTAATCGACTGTCCCATTCTATGGATGCCGGCTGATCCGTATGACCAGGCAATAGCGGTAACGTCCACCGCGCTTGCCATA",
+        "CTTGGGAACAACGTTCCCGGTTCGGTTCGATTTAGAACAGCGTACAACCGTGCTATTGTTTATGTCGGGAGCTTCCATGTGCACCGTTCGGATAATAGAA",
+        "CGGACATTTATCCACGAGTCGACCCAGAGACACACCCTACGTTCAGCACGGGCTGTACCTACTGGCTCTACGGATAACGTAGCAGCCAACAGTGCATATT",
+        "TTCATTGGCGTGTATTAGATGTTAGCCCAGCGTAAAATTCGAAGTGGGGTCCACAACAGATTATAATTTCCTCTCCCAGCTATTTGGCTCGATCCTTCTA",
+        "TCCGTGACCCACGATCGAAACCGTCCTTTTTTATGTCCTTCGACAAGTTATTCTGGGGTGATCTTCGGGCGCCTTTCTTACTTCCGTTTACGACAGGTGG",
+        "AACAAGTGGGGACCCTTCTTCCACCGACGTTGATTTTCGAACATTTCTTGTGATGCAGGCTAGCCGAACCGTCACAGACCAACCCGCCTTGCAGTTCTCA",
+        "CACGATGGTCAGGAAGTGACAAGTGATCTTAATGTCGGAGGGTGCTGAAACAGACCTTACAATAAGTTTTAATCCCTGTGCCGGGGCCGGGAACTCTTCG",
+        "GCTGCA",
+    );
+    const CHUNK_GENOME: &str = concat!(
+        "AATTGCGTTAGCAGGACGGAAAATTGGCCTGGCTGATTCCAGAGCTCATAAGAGCAAACATGCAAGGATTGCTCGCAATCCATAGCCGTCGGCATCTATT",
+        "TCTCTTGAGGAAACTAACATAAACGGCGAACTCGCTTAGTAACGTAATCGACAGGCCCGTTCTAGTCTAATATGGATAGCGGCTGGTCCGTATGACCAAG",
+        "TAAGAGCATGGCTAGACGAGGTGACGTGCACTGCGCTTTCGGGTCCCTGGTGTAAGCTGTCAACGTTCTAGACTTGGTCAGTCTCCCAGCAAGTCCTTTG",
+        "TGTCCAAGGCTTGGTTGTCAATTTATCGCAAGTGACAAGAAGGACCCTTATTAATTCCCTCGACCTCAGCGAGCGAAGGAAACAGCATGGTGCGTTAGTC",
+        "AAAGTAGAATAGCCGAAATTTGTCCAGGGCGACATACCCTCCACCCGGGCTATTTATTGCCACGGTGTCAGACCAGTCTCCGGTCGCCGGTTCGCCCTCA",
+        "AATGCCGTTAAATCGATTCACTAAATTCACGAAGGAAAGCAAGGATTGGGACAAATTGGAGCGCCGAGAATTGTCTAATCATGGGGGCTCGTTGTAAGTA",
+        "GCGTTTATAGCTGTTCACGTCTGAGTGTGGTGGCGCCCGGGACAAACAGTATCAACTGTGAATTTCTTCGTAATACCAGGGTGGCAAATTATCCGCGAAG",
+        "GTTACCACACCTAAAGGCACGCACTCTTCCCCACCTCATTGGTACATGAGTCACAGCGTGGCTCAATAGCACGGCACATCGCAGGTATCCTCAGTTAATT",
+        "AACGCAATCGGTTGAATCTGATACTGGGCTGGTGGTATAGCTTACTGGTTGACATCTCTGAGGGTTCCTTCCATACTCGATCATGGTGGCAAAATCAACA",
+        "CCCACCCTTCCTCTCGTCCTGGTGGCTACGAACGCGTAGGCCCTCACAACGGATTACATGTTCTTAAACAGGTCATCTGACGCCACTCATCCGCTCTAGT",
+        "CATGCGCTGGGGCTGCACTACGCTCCTGCAGGTTCGCTACTGCCGGAGTTGCCGGGTGCATTGTCCTTGACTTCAGAGGCGGGGTGCGCTCGACACTAGC",
+        "TAGTGCCGAGGTGCTCGGTAGTCCAAACGTCCCCTTCGTACTTACCATTAGATGACTCCGTTTATTCGCCGGTTGCTCCGCCTCAATACTGTGAACCTGG",
+        "AGTCAATGCACCAGCACTTTAAACGCCAATTACCTGACAATTTGTAGAGTCAAGCCGGCTAAACCGCCGCTCGAGTCGCCCACGGGATGTTGCAGAGACT",
+        "GGGCGTCGTTCGCACAACCGCAGTTAACCTACGTTAGGCTTTGGCAAGCACGATTATCACCTGCCATCCGGAGCGTAATGCGAAGTGCTTCGATGTACTT",
+        "GATTGATGATTGCGGAGCGATCGCTAATGTTATTGAGTTTCGCCTGAGCACGTTTGGAGGAGTTAAAGGGGCAAAAGCAGGGAACTCAGTCTATGGATCT",
+        "GAGAGCCTTTTATGCTTACATACAGCTGGCACCACACATCGCCATTTTCGCGTCGTTCTGCACAACTTCTTCGGCTTTGCCAGACCAGTACCAATCCCTT",
+        "TTCAAAGCCGCTGCCAGGCGCGTGCGCTTATGGTTTGGGCAGTTGCTCGTTTCCCAGTTGGTGGGCACGAGCATGGGTCCTGATCTCAAGAATCATATCG",
+        "GCGAAACCAAAGTCGGATACTACTATTTGTTGTTTACGCTTATAAGGTAATCGGCTGTCCCATACTATGGCGTTTATAGAGTCTGATCCGGGGGAACCAG",
+        "CAATAGCGGTAACGGCCACCGCGATTGCCAGACTTGGGAACAACGTTCCCGGTTCGGTTCGACTCCGAACAGCGTACACCCGTACGATGGTTTGTGTCGA",
+        "GCCCTTCCCTTTATGCACCGTTCGTATAATGGAACTGAAATTTAACCTCCAGTCGACACAGCGATAGGCCCTACGATCTGGTATACTTGTAGCCGCGGCA",
+        "GATACAGGGGTCGTTTAACTCTATCACGAGTCCGCAGCAGCAGGTCTTCTACACGGGCAGTAAGGGTTCGACGACAGCTCCGGGTGTCTGCGCACCACAT",
+    );
+
+    /// The window across BLAST's first chunk boundary, and in the middle of
+    /// a chunk: blastn 2.16.0's lines for both (on these genomes in Ns).
+    #[test]
+    fn alignments_across_blast_chunks_are_merged_as_blast_does() {
+        let queries = Genome::from_seqs([("q10", CHUNK_QUERY)]);
+        let line_at = |at: usize| {
+            let mut chr = "N".repeat(at);
+            chr.push_str(CHUNK_GENOME);
+            chr.push_str(&"N".repeat(5_100_000 - chr.len()));
+            let genome = Genome::from_seqs([("chr", chr.as_str())]);
+            let mut w = crate::blast::Writer::new(Vec::new());
+            search(&queries, &genome, &SearchOptions { threads: 2, ..Default::default() }, |_, hits| {
+                for h in &hits {
+                    w.write(h, &queries, &genome)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            String::from_utf8(w.into_inner()).unwrap()
+        };
+        assert_eq!(line_at(4_998_700), "q10\tchr\t74.719\t1871\t330\t50\t1\t1744\t4998824\t5000678\t0.0\t1146\n");
+        assert_eq!(line_at(2_000_000), "q10\tchr\t74.666\t1871\t331\t49\t1\t1744\t2000124\t2001978\t0.0\t1146\n");
+    }
+
+    /// Regression: an ungapped alignment skipped in its piece because it
+    /// lies in an alignment that one from the next piece then removes is
+    /// extended after all, as BLAST, seeing both in one pass, extends it.
+    /// mmat dropped it, and with it blastn's fifth line here. A case of
+    /// `bench/search_screen.sh repeat` (seed 11816, query q9 from letter
+    /// 601): the query, and its genome from 1,048,200 to 1,048,615 in Ns, so
+    /// that the second piece starts at 1,048,576.
+    const SKIP_QUERY: &str = concat!(
+        "GAATTAGTGTTGTATGGATCCAATAGATGACACTTTTGCAACCACTATTGCCAACACTATTGCCAACACTATTGCCAACACTATTGCCAACACTATCGGC",
+        "AACACCATATACTTGCCACCACTATTGCCAACACTATTGCCAACACTATTGCCAACACTATTGCCAACACTATTGCCAACACTATTGCCAACACTATCGC",
+        "CAACGGTCCACTATTGCCAAGATTATTGCTAATACTACTGCCAACACTATTGCCACACTATTGACGCAACACTAGTGCCAACACTATTGCCAACACTATT",
+        "ACCAACCCTATTAATGCCAACACTAATGATACACTATTGCGAACACTATTTGCCAACACTAGGGCCTACAATATTGCCAACACTATTGCCGACACTATTG",
+        "CCAACACCAATGCCAACACTACTGCCAGCACAATTGCCAACCTTTGTCAACACTATTGCCTACACTACTGCCATCAGTATTGCCAACAGTATTGACTACT",
+        "ATTGCCAACACAATTCCCAAAAACGGTCTATAGCCAACGCTATGGCCAACTTTATTGCCAACACTATTGCCAACACTATTGCCAATACTATTGCCAACAC",
+        "TATTGCCAACACTATTGCCAACAAACTAATGCCAACATTATTGCCAA",
+    );
+    const SKIP_GENOME: &str = concat!(
+        "CGGTCCACTATTGCCAAGATTATTGCTAATACTACTGCCAACACTATTGCCACACTATTGACGCAACACTAGTGCCAACACTATTGCCAACACTATTACC",
+        "AACCCTATTAATGCCAACACTAATGATACACTATTGCGAACACTATTTGCCAACACTAGGGCCTACAATATTGCCAACACTATTGCCGACACTATTGCCA",
+        "ACACCAATGCCAACACTACTGCCAGCACAATTGCCAACCTTTGTCAACACTATTGCCTACACTACTGCCATCAGTATTGCCAACAGTATTGACTACTATT",
+        "GCCAACACAATTCCCAAAAACGGTCTATAGCCAACGCTATGGCCAACTTTATTGCCAACACTATTGCCAACACTATTGCCAATACTATTGCCAACACTAT",
+        "TGCCAACACTATCTC",
+    );
+    const SKIP_BLASTN: &str = concat!(
+        "q9\tchr\t100.000\t412\t0\t0\t204\t615\t1048201\t1048612\t0.0\t744\n",
+        "q9\tchr\t76.555\t418\t65\t13\t42\t441\t1048205\t1048607\t1.66e-77\t284\n",
+        "q9\tchr\t76.961\t408\t67\t13\t36\t434\t1048223\t1048612\t7.05e-76\t279\n",
+        "q9\tchr\t75.714\t420\t66\t14\t119\t520\t1048205\t1048606\t1.28e-72\t268\n",
+        "q9\tchr\t76.567\t367\t51\t12\t38\t386\t1048263\t1048612\t9.80e-68\t252\n",
+        "q9\tchr\t77.891\t294\t44\t8\t30\t311\t1048328\t1048612\t1.66e-58\t221\n",
+        "q9\tchr\t78.596\t285\t34\t10\t30\t299\t1048340\t1048612\t5.79e-58\t219\n",
+        "q9\tchr\t78.030\t264\t36\t6\t30\t287\t1048365\t1048612\t1.05e-54\t208\n",
+        "q9\tchr\t73.146\t391\t66\t14\t282\t647\t1048206\t1048582\t1.28e-53\t205\n",
+        "q9\tchr\t73.950\t357\t65\t13\t312\t647\t1048209\t1048558\t8.05e-50\t192\n",
+        "q9\tchr\t78.367\t245\t31\t8\t30\t261\t1048377\t1048612\t3.42e-48\t187\n",
+        "q9\tchr\t75.839\t298\t52\t10\t335\t623\t1048221\t1048507\t3.42e-48\t187\n",
+        "q9\tchr\t75.912\t274\t49\t9\t381\t646\t1048206\t1048470\t7.54e-44\t172\n",
+        "q9\tchr\t78.804\t184\t22\t4\t48\t226\t1048441\t1048612\t2.02e-38\t154\n",
+        "q9\tchr\t72.868\t258\t41\t6\t393\t647\t1048206\t1048437\t8.61e-37\t150\n",
+        "q9\tchr\t82.301\t113\t12\t4\t540\t647\t1048208\t1048317\t3.21e-23\t104\n",
+        "q9\tchr\t83.871\t93\t10\t1\t45\t137\t1048525\t1048612\t3.91e-22\t101\n",
+        "q9\tchr\t95.161\t62\t3\t0\t36\t97\t1048552\t1048613\t1.37e-21\t99.6\n",
+        "q9\tchr\t93.651\t63\t4\t0\t46\t108\t1048550\t1048612\t4.76e-21\t96.9\n",
+        "q9\tchr\t79.032\t124\t17\t5\t529\t647\t1048221\t1048340\t5.80e-20\t93.3\n",
+        "q9\tchr\t83.951\t81\t8\t1\t45\t125\t1048537\t1048612\t2.47e-18\t88.7\n",
+        "q9\tchr\t92.727\t55\t4\t0\t30\t84\t1048558\t1048612\t1.05e-16\t82.4\n",
+    );
+
+    /// blastn 2.16.0's output, line for line.
+    #[test]
+    fn a_skipped_hit_is_extended_if_its_container_goes() {
+        let queries = Genome::from_seqs([("q9", SKIP_QUERY)]);
+        let mut chr = "N".repeat(1_048_200);
+        chr.push_str(SKIP_GENOME);
+        chr.push_str(&"N".repeat(1_100_000 - chr.len()));
+        let genome = Genome::from_seqs([("chr", chr.as_str())]);
+        let mut w = crate::blast::Writer::new(Vec::new());
+        search(&queries, &genome, &SearchOptions { threads: 2, ..Default::default() }, |_, hits| {
+            for h in &hits {
+                w.write(h, &queries, &genome)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(String::from_utf8(w.into_inner()).unwrap(), SKIP_BLASTN);
     }
 
     /// Planted copies, on both strands and in several pieces, are found

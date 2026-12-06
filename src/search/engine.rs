@@ -4,6 +4,12 @@
 //! as BLAST does, the traceback stage (`Blast_TracebackFromHSPList`) runs
 //! per query strand and genome sequence on the preliminary alignments from
 //! all of the sequence's pieces, reading the sequence where they lie.
+//!
+//! Pieces lie within BLAST's own chunks of a long sequence
+//! ([`subject_chunks`]): each chunk starts the two-hit table afresh and
+//! bounds the extensions, and its alignments are merged with the previous
+//! chunk's where they meet ([`merge_chunk`]), as `s_BlastSearchEngineOneContext`
+//! does.
 
 use std::cmp::Ordering;
 
@@ -14,17 +20,49 @@ use crate::genome::Genome;
 use crate::{Cigar, Op};
 
 /// A piece of a genome sequence: seeds starting in `start..end` are
-/// looked for, extensions may run beyond it.
+/// looked for, extensions may run beyond it but not out of `lo..hi`, the
+/// BLAST chunk it lies in (number `part` of the sequence's).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Chunk {
     pub seq: usize,
     pub start: u64,
     pub end: u64,
+    pub lo: u64,
+    pub hi: u64,
+    pub part: u32,
+}
+
+/// `MAX_DBSEQ_LEN` (BLAST's `blast_gapalign.h`): longer sequences are
+/// searched in chunks of this many letters...
+const MAX_DBSEQ_LEN: u64 = 5_000_000;
+/// ...overlapping by `DBSEQ_CHUNK_OVERLAP` (`blast_hits.h`).
+const DBSEQ_CHUNK_OVERLAP: u64 = 100;
+
+/// The chunks a sequence of `n` letters is searched in by BLAST
+/// (`s_GetNextSubjectChunk`): 5,000,000 letters each, the next starting
+/// 100 before the end of the last (rounded down to a multiple of 4), the
+/// last running to the end.
+pub(crate) fn subject_chunks(n: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut next = 0;
+    while next < n {
+        let off = next - next % 4;
+        if off + MAX_DBSEQ_LEN < n {
+            out.push((off, off + MAX_DBSEQ_LEN));
+            next = off + MAX_DBSEQ_LEN - DBSEQ_CHUNK_OVERLAP;
+        } else {
+            out.push((off, n));
+            break;
+        }
+    }
+    out
 }
 
 /// An ungapped alignment that passed the gap trigger (`BlastInitHSP`).
 #[derive(Clone, Copy, Debug, Default)]
-struct Init {
+pub(crate) struct Init {
+    /// the BLAST chunk of the sequence it was found in
+    part: u32,
     ctx: u32,
     /// the word hit it came from (query strand, absolute subject)
     qo: u32,
@@ -65,6 +103,31 @@ pub(crate) struct Found {
     pub cigar: Cigar,
 }
 
+/// What a piece leaves for [`Worker::traceback`]: a preliminary alignment,
+/// or an ungapped alignment not extended because it lies in one of the
+/// piece's preliminary alignments. If that one is then dropped, as inside
+/// a better one from another piece, the skipped one is extended after all,
+/// as BLAST would. (The pieces hand the two over in separate lists, the
+/// skipped ones taking a third of the room.)
+#[derive(Clone, Debug)]
+enum Prelim {
+    Gapped(Hsp),
+    Skipped(Init),
+}
+
+/// What a piece hands over: its preliminary alignments and the ungapped
+/// alignments it skipped as inside them, each with its query strand.
+pub(crate) type PieceOut = (Vec<(u32, Hsp)>, Vec<(u32, Init)>);
+
+impl Prelim {
+    fn seed(&self) -> &Init {
+        match self {
+            Prelim::Gapped(h) => &h.seed,
+            Prelim::Skipped(i) => i,
+        }
+    }
+}
+
 /// The coordinates and score that ordering and containment look at.
 pub(crate) trait Boxed {
     fn b(&self) -> (i64, i64, i64, i64, i32);
@@ -96,22 +159,75 @@ fn seed_cmp(a: &Init, b: &Init) -> Ordering {
     b.score.cmp(&a.score).then(a.s0.cmp(&b.s0)).then(b.len.cmp(&a.len)).then(a.q0.cmp(&b.q0)).then(a.so.cmp(&b.so))
 }
 
-/// One query strand's preliminary alignments against one genome sequence,
-/// from all its pieces, as one pass along the sequence would leave them:
-/// those whose ungapped alignment lies in a better alignment found from
-/// another piece are dropped (the containment test of `BLAST_GetGappedScore`,
-/// in its order), then, of alignments with a common end, all but the best
-/// (`blast_engine.c`, after the gapped stage). Within one piece the
-/// containment test was done already.
-pub(crate) fn join_pieces(p: &Prep, mut hs: Vec<Hsp>) -> Vec<Hsp> {
-    hs.sort_by(|a, b| seed_cmp(&a.seed, &b.seed));
-    let mut kept: BoxIndex<Hsp> = BoxIndex::new();
-    for h in hs {
-        if !kept.contains_any(&h.seed, p.min_diag_sep) {
-            kept.push(h);
+/// `s_BlastMergeTwoHSPs` (gapped): if `b` starts or ends inside `a`'s box,
+/// `a` becomes the box around both, with the better one's score and
+/// gapped start, raised to the two's score per query letter over the new
+/// box if that is more.
+fn merge_two(a: &mut Hsp, b: &Hsp) -> bool {
+    let inside = |q: i64, s: i64| a.q0 <= q && q <= a.q1 && a.s0 <= s && s <= a.s1;
+    if !inside(b.q0, b.s0) && !inside(b.q1, b.s1) {
+        return false;
+    }
+    let density = (a.score + b.score) as f64 / ((a.q1 - a.q0) + (b.q1 - b.q0)) as f64;
+    a.q0 = a.q0.min(b.q0);
+    a.s0 = a.s0.min(b.s0);
+    a.q1 = a.q1.max(b.q1);
+    a.s1 = a.s1.max(b.s1);
+    if b.score > a.score {
+        a.gq = b.gq;
+        a.gs = b.gs;
+        a.score = b.score;
+    }
+    a.score = ((density * (a.q1 - a.q0) as f64) as i32).max(a.score);
+    true
+}
+
+/// `Blast_HSPListsMerge` for one query strand: the alignments of a BLAST
+/// chunk starting at `split` (`new`, by [`score_cmp`]) joined to those of
+/// the chunks before it (`combined`, likewise). Those of the earlier
+/// chunks ending after `split` meet those of the new one starting in the
+/// 100-letter overlap: where one's end diagonal is within 10 of the
+/// other's start diagonal they are merged ([`merge_two`]), each earlier one
+/// in turn taking in every new one it can. Then all are sorted again.
+pub(crate) fn merge_chunk(combined: &mut Vec<Hsp>, mut new: Vec<Hsp>, split: i64) {
+    const OVERLAP_DIAG_CLOSE: i64 = 10;
+    if new.is_empty() {
+        return;
+    }
+    if combined.is_empty() {
+        *combined = new;
+        return;
+    }
+    // those that can meet go to the front, keeping their order
+    let mut n1 = 0;
+    for i in 0..combined.len() {
+        if combined[i].s1 > split {
+            combined.swap(n1, i);
+            n1 += 1;
         }
     }
-    purge_common(kept.into_vec(), true, |_, _, _, _| {}).0
+    let mut n2 = 0;
+    for i in 0..new.len() {
+        if new[i].s0 < split + DBSEQ_CHUNK_OVERLAP as i64 {
+            new.swap(n2, i);
+            n2 += 1;
+        }
+    }
+    let mut gone = vec![false; new.len()];
+    for a in combined[..n1].iter_mut() {
+        for (b, g) in new[..n2].iter().zip(gone.iter_mut()) {
+            if *g {
+                continue;
+            }
+            let end_diag = a.q1 - a.s1;
+            let start_diag = b.q0 - b.s0;
+            if (end_diag - start_diag).abs() < OVERLAP_DIAG_CLOSE && merge_two(a, b) {
+                *g = true;
+            }
+        }
+    }
+    combined.extend(new.into_iter().zip(gone).filter(|(_, g)| !g).map(|(h, _)| h));
+    combined.sort_by(score_cmp);
 }
 
 /// `ScoreCompareHSPs`: score down, subject start up, subject end down,
@@ -513,23 +629,27 @@ impl Worker {
     /// strands. With `from_ends` (for [`place`](super::place)) they are
     /// extended from the ends of their ungapped alignments
     /// ([`Worker::prelims`]) and those with a common end purged here;
-    /// without, as BLAST does, and left for [`join_pieces`].
-    pub fn run_prelim(&mut self, p: &Prep, genome: &Genome, c: Chunk, from_ends: bool) -> Vec<(u32, Hsp)> {
-        let seq_len = genome.seq_len(c.seq);
-        let rs = c.start.saturating_sub(p.margin);
-        let re = (c.end + p.margin).min(seq_len);
+    /// without, as BLAST does, and left for [`Worker::traceback`] with the
+    /// ungapped alignments skipped as inside them.
+    pub fn run_prelim(&mut self, p: &Prep, genome: &Genome, c: Chunk, from_ends: bool) -> PieceOut {
+        let rs = c.start.saturating_sub(p.margin).max(c.lo);
+        let re = (c.end + p.margin).min(c.hi);
         self.subj.clear();
         self.window = None;
         score::decode(genome, c.seq, rs, re, &mut self.subj);
         self.inits.clear();
-        self.scan(p, &c, rs, seq_len);
-        let mut out = Vec::new();
-        for (ci, hs) in self.prelims(p, rs as i64, re as i64, from_ends) {
+        self.scan(p, &c, rs);
+        for i in &mut self.inits {
+            i.part = c.part;
+        }
+        let (mut out, mut skips) = (Vec::new(), Vec::new());
+        for (ci, hs, skipped) in self.prelims(p, rs as i64, re as i64, from_ends) {
             let hs = if from_ends { purge_common(hs, true, |_, _, _, _| {}).0 } else { hs };
             out.extend(hs.into_iter().map(|h| (ci, h)));
+            skips.extend(skipped.into_iter().map(|i| (ci, i)));
         }
         self.next_chunk(p, &c);
-        out
+        (out, skips)
     }
 
     /// Makes every diagonal's state stale for the next chunk.
@@ -557,10 +677,63 @@ impl Worker {
         {
             return (a, b);
         }
-        self.subj.clear();
-        score::decode(genome, seq, lo as u64, hi as u64, &mut self.subj);
-        self.window = Some((seq, lo, hi));
+        self.load_exactly(genome, seq, lo, hi);
         (lo, hi)
+    }
+
+    /// Puts letters `lo..hi` of genome sequence `seq`, and no more, in `subj`.
+    fn load_exactly(&mut self, genome: &Genome, seq: usize, lo: i64, hi: i64) {
+        if self.window != Some((seq, lo, hi)) {
+            self.subj.clear();
+            score::decode(genome, seq, lo as u64, hi as u64, &mut self.subj);
+            self.window = Some((seq, lo, hi));
+        }
+    }
+
+    /// One query strand's preliminary alignments against one genome
+    /// sequence, from all its pieces, as BLAST's pass along the sequence
+    /// would leave them. Per BLAST chunk: in the order of their ungapped
+    /// alignments, those whose ungapped alignment lies in a better
+    /// alignment already kept are dropped (the containment test of
+    /// `BLAST_GetGappedScore`; within one piece it was done already), and
+    /// ungapped alignments a piece skipped are extended if what held them
+    /// was dropped; then, of alignments with a common end, all but the best
+    /// (`blast_engine.c`, after the gapped stage). Then the chunks'
+    /// alignments are merged in order ([`merge_chunk`]).
+    fn join(&mut self, p: &Prep, genome: &Genome, seq: usize, ci: u32, prelim: Vec<Hsp>, skipped: Vec<Init>) -> Vec<Hsp> {
+        let mut items: Vec<Prelim> = prelim.into_iter().map(Prelim::Gapped).chain(skipped.into_iter().map(Prelim::Skipped)).collect();
+        let ctx = &p.ctx[ci as usize];
+        let q = &p.seq[ctx.start..ctx.start + ctx.len];
+        let chunks = subject_chunks(genome.seq_len(seq));
+        items.sort_by(|a, b| a.seed().part.cmp(&b.seed().part).then_with(|| seed_cmp(a.seed(), b.seed())));
+        let mut combined: Vec<Hsp> = Vec::new();
+        let mut it = items.into_iter().peekable();
+        while let Some(first) = it.next() {
+            let part = first.seed().part;
+            let (lo, hi) = (chunks[part as usize].0 as i64, chunks[part as usize].1 as i64);
+            let mut kept: BoxIndex<Hsp> = BoxIndex::new();
+            for item in std::iter::once(first).chain(std::iter::from_fn(|| it.next_if(|x| x.seed().part == part))) {
+                if kept.contains_any(item.seed(), p.min_diag_sep) {
+                    continue;
+                }
+                match item {
+                    Prelim::Gapped(h) => kept.push(h),
+                    Prelim::Skipped(init) => {
+                        // the extension as its piece would have made it
+                        let (rs, re) = ((init.so as i64 - p.margin as i64).max(lo), (init.so as i64 + p.margin as i64).min(hi));
+                        self.load_exactly(genome, seq, rs, re);
+                        let h = self.prelim(p, ctx.len, q, &init, rs, re);
+                        if h.score >= ctx.cutoff {
+                            kept.push(h);
+                        }
+                    }
+                }
+            }
+            let mut list = purge_common(kept.into_vec(), true, |_, _, _, _| {}).0;
+            list.sort_by(score_cmp);
+            merge_chunk(&mut combined, list, lo);
+        }
+        combined
     }
 
     /// The traceback of one preliminary alignment of query strand `ci`
@@ -586,13 +759,13 @@ impl Worker {
     /// those with a common end, the worse are cut back to where the better
     /// ends and rescored (`Blast_HSPReevaluateWithAmbiguitiesGapped`);
     /// then those inside a better one are dropped.
-    pub fn traceback(&mut self, p: &Prep, genome: &Genome, seq: usize, ci: u32, prelim: Vec<Hsp>) -> Vec<Found> {
+    pub fn traceback(&mut self, p: &Prep, genome: &Genome, seq: usize, ci: u32, prelim: Vec<Hsp>, skipped: Vec<Init>) -> Vec<Found> {
+        let mut prelim = self.join(p, genome, seq, ci, prelim, skipped);
         let ctx = &p.ctx[ci as usize];
         let q = &p.seq[ctx.start..ctx.start + ctx.len];
         let qlen = ctx.len as i64;
         let seq_len = genome.seq_len(seq) as i64;
         let sep = p.min_diag_sep;
-        let mut prelim = join_pieces(p, prelim);
         prelim.sort_by(score_cmp);
         let mut done: BoxIndex<Hsp> = BoxIndex::new();
         for mut h in prelim {
@@ -633,14 +806,15 @@ impl Worker {
         out
     }
 
-    /// Scans the words starting in the chunk for pairs, after a warm-up
-    /// over the words just before it: those set the two-hit table as the
-    /// previous chunk left it, but their extensions are that chunk's.
-    fn scan(&mut self, p: &Prep, c: &Chunk, rs: u64, seq_len: u64) {
+    /// Scans the words starting in the chunk (and ending in its BLAST
+    /// chunk) for pairs, after a warm-up over the words just before it in
+    /// its BLAST chunk: those set the two-hit table as the previous chunk
+    /// left it, but their extensions are that chunk's.
+    fn scan(&mut self, p: &Prep, c: &Chunk, rs: u64) {
         let word = &p.lookup.word;
         let wl = word.len as u64;
         let wmask = word.window_mask();
-        let end = (c.end + wl - 1).min(seq_len);
+        let end = (c.end + wl - 1).min(c.hi);
         let ws = c.start.saturating_sub(p.warmup).max(rs);
         // a hit's diagonal is its subject position (from ws) less its query
         // position, plus the queries' length so it is never negative
@@ -740,6 +914,7 @@ impl Worker {
         if u.score >= ctx.ungapped_cutoff {
             if keep {
                 self.inits.push(Init {
+                    part: 0,
                     ctx: ci as u32,
                     qo: qo as u32,
                     so: s,
@@ -764,7 +939,7 @@ impl Worker {
     /// extended from the ends of its ungapped hit rather than from its
     /// middle as BLAST does: much the same score, for a fraction of the
     /// work, as most hits are not extended far.
-    fn prelims(&mut self, p: &Prep, rs: i64, re: i64, from_ends: bool) -> Vec<(u32, Vec<Hsp>)> {
+    fn prelims(&mut self, p: &Prep, rs: i64, re: i64, from_ends: bool) -> Vec<(u32, Vec<Hsp>, Vec<Init>)> {
         let mut inits = std::mem::take(&mut self.inits);
         // per query strand (containment is only within one), in BLAST's
         // order
@@ -776,8 +951,12 @@ impl Worker {
             let ctx = &p.ctx[ci];
             let q = &p.seq[ctx.start..ctx.start + ctx.len];
             let mut prelim: BoxIndex<Hsp> = BoxIndex::new();
+            let mut skipped = Vec::new();
             for init in group {
                 if prelim.contains_any(init, sep) {
+                    if !from_ends {
+                        skipped.push(*init);
+                    }
                     continue;
                 }
                 let h = if from_ends { self.prelim_from_ends(p, ctx.len, q, init, rs, re) } else { self.prelim(p, ctx.len, q, init, rs, re) };
@@ -786,7 +965,7 @@ impl Worker {
                 }
             }
             if !prelim.is_empty() {
-                out.push((ci as u32, prelim.into_vec()));
+                out.push((ci as u32, prelim.into_vec(), skipped));
             }
         }
         self.inits = inits;

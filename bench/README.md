@@ -30,6 +30,20 @@ least 99% of pieces both found, and how many hits with the same coordinates have
 It was checked on an identical pair (all equal, gate passes), a pair with one e-value changed and one
 line dropped (both counted), and a pair missing a query (gate fails).
 
+## search_fuzz.sh, search_screen.sh: fuzzing search against blastn
+
+```sh
+bq -a 1-8 -m 2G -t 4h -J fuzz_chunk -- /software/team301/mmat/bench/search_fuzz.sh chunk 25 OUT BIN...
+```
+
+`search_fuzz.py MODE SEED DIR` makes a random genome with mutated copies of the queries planted
+where mmat's or BLAST's handling of a long sequence changes: across mmat's 1 Mb pieces (`edge`), in
+tandem-repeat queries (`repeat`), or across BLAST's 5 Mb subject chunks (`chunk`); the same mode and
+seed give the same files. `search_fuzz.sh` runs blastn and each mmat build on every case and keeps
+the cases whose output differs (`OUT/results.tsv`); `search_screen.sh` compares two mmat builds
+without blastn and runs blastn only where they differ. Counts of every run are in
+`fuzz/summary.tsv`; the open tandem-repeat cases are in `fuzz/repeat_open.tar.gz`.
+
 ## place.sh: mmat place against blastn's best hit
 
 ```sh

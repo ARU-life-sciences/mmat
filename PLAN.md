@@ -75,12 +75,13 @@ a chunk (the containment test, in BLAST's order of ungapped alignments, then the
 endpoints). It reads the sequence in windows around each alignment: the query and 3,000 letters
 either side, all that `AdjustSubjectRange` lets the traceback use.
 
-Results (job 69283, node-14-15, 8 threads, against blastn 2.16.0's output, which its rerun in job
-22098 reproduced byte for byte): **byte-identical, all 4,260,830 lines of all 2,000 pieces**. 3:39
-and 3:45 wall (1,495 and 1,533 CPU seconds, 1.22 GB) against 4:00 (1,551 and 1,574, 1.78 GB) for the
-build before, run alternately on the same node. That build took 3:04 to 3:18 against blastn's 8:42 on
-node-14-26 (job 22098). poa's plastid-to-mitochondrion set (five species, `bench/mtpt.sh`, jobs 22157
-and 69285): output identical to blastn's for all five, so poa's 132 of 143 genes holds.
+Results (job 81208, node-14-18, 8 threads, against blastn 2.16.0's output, which its rerun in job
+22098 reproduced byte for byte): **byte-identical, all 4,260,830 lines of all 2,000 pieces** (also job
+78742). 4:04 and 3:52 wall (1,767 and 1,721 CPU seconds, 1.28 GB) against 3:54 and 4:07 (1,774 and
+1,775, 1.23 GB) for the build before BLAST's chunks were imitated, run alternately on the same node; that
+build gave 3:39 and 3:45 on node-14-15 (job 69283), and an earlier one 3:04 to 3:18 against blastn's 8:42
+on node-14-26 (job 22098). poa's plastid-to-mitochondrion set (five species, `bench/mtpt.sh`, jobs
+22157, 69285 and 78744): output identical to blastn's for all five, so poa's 132 of 143 genes holds.
 
 **Piece edges** (fixed 6 Dec 2026). mmat used to trace per piece, and 9 lines differed, all at piece
 edges. Where a weaker alignment's traceback runs into a better one, BLAST cuts it back and rescores
@@ -92,13 +93,30 @@ first build of this used 21% more CPU than the one before (run alternately on on
 traceback's window a letter at a time took 14% of the time, until `Genome::codes` unpacked a word
 at a time.
 
-Two differences from BLAST remain, neither seen in the data. An ungapped alignment skipped in its
-piece because it lies in an alignment that a better one from the next piece then removes is not
-brought back (BLAST would extend it). BLAST's own subject chunks are not imitated (`MAX_DBSEQ_LEN`,
-believed 5,000,000, overlapping by 100; `s_GetNextSubjectChunk`): each starts its two-hit table
-afresh, bounds its extensions, and its alignments in the overlap are merged with the previous
-chunk's (`Blast_HSPListsMerge`, `s_BlastMergeTwoHSPs`). 10 of blastn's hits cross the first overlap
-(4,999,900 on a sequence) and mmat's equal them.
+**BLAST's chunks and skipped hits** (closed 6 Dec 2026). Two differences from BLAST that the data
+never showed are closed, each with a test that fails on the code before. BLAST searches a sequence of
+more than `MAX_DBSEQ_LEN` letters (5,000,000, `include/algo/blast/core/blast_gapalign.h`) in chunks
+overlapping by `DBSEQ_CHUNK_OVERLAP` (100, `blast_hits.h`), which start at multiples of 4,999,900
+(`s_GetNextSubjectChunk`): each starts its two-hit table afresh and bounds its extensions, and its
+alignments that meet the previous chunk's in the overlap are merged with them (`Blast_HSPListsMerge`,
+`s_BlastMergeTwoHSPs`). mmat's pieces now lie within those chunks, and the chunks' alignments are
+merged as BLAST merges them. An alignment merged across 4,999,900 is traced from the better half's
+start, so blastn gives the span and score mmat gave but another path (74.719% identity where mmat had
+74.666%; `alignments_across_blast_chunks_are_merged_as_blast_does`). Fuzzing with copies planted
+across chunk boundaries found 3 such cases in 729 before, none in 731 after. And a piece now keeps the
+ungapped alignments it skipped as inside one of its alignments: if that alignment is dropped as inside
+a better one from the next piece, the skipped one is extended after all, as BLAST, seeing both in one
+pass, extends it (`a_skipped_hit_is_extended_if_its_container_goes`, where mmat lacked blastn's fifth
+line). Of 3,272 cases screened across piece edges, 2 brought a seed back and 1 changed the output, to
+blastn's; in the 2,000 pieces no seed is brought back. Keeping the skipped seeds costs 0.05 GB.
+
+One difference remains, and it has nothing to do with pieces: with queries rich in tandem repeats
+(`bench/search_fuzz.py repeat`), 27 of 1,050 cases differ from blastn by one or two lines, the same
+before and after these changes and wherever the pieces start. In seed 83, blastn has a 37-letter
+alignment (q7 843-879) that looks like the rescored remnant of one cut back by the purge of common
+endpoints to where 809-1095 starts; mmat traces no alignment it could come from, so the difference
+lies before the purge (the preliminary stage, or one traceback). The cases are in
+`bench/fuzz/repeat_open.tar.gz`.
 
 **`mmat place`** gives each piece's best place, the bits of its best place elsewhere and how many
 places pass `-e` (preliminary alignments over the cutoff), fast:
