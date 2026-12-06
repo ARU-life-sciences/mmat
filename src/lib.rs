@@ -88,6 +88,7 @@
 
 #![warn(missing_docs)]
 
+pub mod align;
 mod alignment;
 pub mod blast;
 mod error;

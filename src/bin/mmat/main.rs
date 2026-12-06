@@ -12,6 +12,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use mmat::align::AlignOptions;
 use mmat::search::{SearchOptions, Task, place, search};
 use mmat::{Genome, blast};
 
@@ -77,8 +78,51 @@ struct AlignArgs {
     /// Add each alignment's path as a cg:Z: tag
     #[arg(long, value_enum)]
     cigar: Option<CigarArg>,
+    /// Drop 40-mers seen this often or more in a genome, and seeds whose
+    /// match is seen this often (FastGA -f)
+    #[arg(short = 'f', long, default_value_t = 10, value_name = "N")]
+    freq: u32,
+    /// Chains of seeds must cover this many bases (FastGA -c)
+    #[arg(short = 'c', long, default_value_t = 85, value_name = "BASES")]
+    chain_min: u32,
+    /// A seed this far past a chain starts a new one (FastGA -s)
+    #[arg(short = 's', long, default_value_t = 1000, value_name = "BASES")]
+    chain_break: u32,
+    /// Hold this much of the seeds in memory (e.g. 2G), and write the rest
+    /// to a temp file [default: a quarter of a byte per base of the
+    /// genomes, at least 256M]
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    seed_memory: Option<u64>,
+    /// Directory for the temp file [default: $TMPDIR] (FastGA -P)
+    #[arg(short = 'P', long, value_name = "DIR")]
+    temp_dir: Option<PathBuf>,
+    /// Print FastGA's -v counts of seeds and chains, and no alignments
+    #[arg(long)]
+    counts: bool,
     #[command(flatten)]
     common: Common,
+}
+
+/// A size in bytes, with an optional K, M or G (powers of 1,024).
+fn parse_size(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let (num, mult) = match t.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => (
+            &t[..i],
+            match c.to_ascii_uppercase() {
+                'K' => 1u64 << 10,
+                'M' => 1 << 20,
+                'G' => 1 << 30,
+                _ => return Err(format!("'{s}' is not a size (e.g. 512M, 4G)")),
+            },
+        ),
+        _ => (t, 1),
+    };
+    let x: f64 = num.parse().map_err(|_| format!("'{s}' is not a size (e.g. 512M, 4G)"))?;
+    if x.is_nan() || x <= 0.0 {
+        return Err(format!("'{s}': the size must be more than 0"));
+    }
+    Ok((x * mult as f64) as u64)
 }
 
 #[derive(Args)]
@@ -242,9 +286,34 @@ fn run_place(a: PlaceArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn run_align(a: AlignArgs) -> anyhow::Result<()> {
+    if !a.counts {
+        return not_yet("align", "stage 3 (--counts gives the seed and chain counts)");
+    }
+    let opts = AlignOptions {
+        freq: a.freq,
+        chain_min: a.chain_min,
+        chain_break: a.chain_break,
+        threads: a.common.threads,
+        seed_memory: a.seed_memory.unwrap_or(0),
+        temp_dir: a.temp_dir.clone(),
+    };
+    let n = match &a.target {
+        Some(target) => {
+            let (qg, tg) = open_both(&a.query, target)?;
+            mmat::align::counts(&qg, Some(&tg), &opts)?
+        }
+        None => mmat::align::counts(&Genome::open(&a.query)?, None, &opts)?,
+    };
+    let mut w = output(&a.common.out)?;
+    w.write_all(n.fastga_report(&opts).as_bytes())?;
+    w.flush()?;
+    Ok(())
+}
+
 fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
-        Cmd::Align(_) => not_yet("align", "stage 3"),
+        Cmd::Align(a) => run_align(a),
         Cmd::Search(a) => run_search(a),
         Cmd::Place(a) => run_place(a),
         Cmd::Index(_) => not_yet("index", "stage 5"),
@@ -262,8 +331,21 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("mmat: {e:#}");
+            eprintln!("mmat: {}", message(&e));
             ExitCode::FAILURE
         }
     }
+}
+
+/// An error and its causes, each cause only if the message so far doesn't
+/// already say it (mmat's own errors include their causes).
+fn message(e: &anyhow::Error) -> String {
+    let mut msg = e.to_string();
+    for c in e.chain().skip(1) {
+        let s = c.to_string();
+        if !msg.contains(&s) {
+            msg = format!("{msg}: {s}");
+        }
+    }
+    msg
 }

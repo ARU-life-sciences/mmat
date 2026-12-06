@@ -71,6 +71,29 @@ scored as 132 of 143 plastid genes found. The script runs blastn and `mmat searc
 reports whether the outputs are byte-identical (`mtpt/JOBID/summary.tsv`); where they are not,
 `compare_search.py` says how. Identical output means poa's count holds for mmat without poa's scorer.
 
+## counts.sh: mmat align --counts against FastGA -v
+
+```sh
+MMAT_TIMES=1 bq -n 8 -m 24G -t 2h -J mmat_counts -- /software/team301/mmat/bench/counts.sh \
+   $PWD/bin/mmat-TAG napi pieris napiself bats
+```
+
+The stage 2 gate on whole genomes: the index, seed and chain counts FastGA 1.2 prints with `-v`
+(Kept and Dropped 40-mers and positions of each genome, Total seeds, average seed length, seeds per
+position, Total hits over 85bp). The cases are _P. napi_ ilPieNapi1.2 against ilPieNapi4.1 (`napi`),
+_P. rapae_ against _P. napi_ (`pieris`), ilPieNapi1.2 against itself (`napiself`), and two bats
+(`bats`, _Vespertilio murinus_ against _Plecotus auritus_); FastGA's reports are the scoping runs'
+`CASE/fastga.log`, and `s2/whole/napiself.log` for the self case. With itself, FastGA's seed count
+depends on its thread count, so run with 8 threads as its report was. `compare_counts.py` prints
+each number side by side and `N of M the same`; `counts/JOBID/` keeps mmat's report, `/usr/bin/time`
+output and, with `MMAT_TIMES=1`, its phase times and peak memory.
+
+`fastga_pairs.sh OUT.tsv module NAME=A.fa,B.fa ...` runs FastGA `-v` on any pairs (a single file for
+a genome with itself) and keeps each report as `NAME.log`. The test fixtures in `tests/data/align`
+come from `make_align_fixtures.py` (slices of the 3 Mb pairs in `s2/pairs`), and the counts
+`tests/align.rs` expects from `fastga_expected.py`, which reads the reports of the FastGA runs listed
+at its top.
+
 ## The baselines
 
 `bench.sh CASE` (in the Lustre directory) made the scoping numbers in `docs/scope.pdf`: FastGA and

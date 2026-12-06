@@ -30,7 +30,7 @@ One pure-Rust library and one command, `mmat`, for two jobs:
 | 0 | Harness: blastn runner and BLAST-table comparison; FastGA runner and sorted-PAF comparison; simulated pairs; profile of FastGA's last phase | — | search half next; FastGA half before stage 2 |
 | 1 | Core: `Genome`, `Alignment`/`Cigar`/`Hit`, PAF and BLAST writers, ordered parallel driver, command skeleton | round trips; same output at any `-t` | **done** (5 Dec 2026) |
 | 4 | Search: query seed tables, two-hit, X-drop, e-values; `search`, `place` | ≥ 1,964 of 2,000 pieces; same best place ≥ 99%; e-values within 2x; poa's ≥ 132 of 143; ≥ 10x faster than dc-megablast | **gate met** (5 Dec 2026); search identical to blastn, all lines (6 Dec) |
-| 2 | Genome seeds: syncmer tables in memory in parts, adaptive merge, chains | seed and chain counts = `FastGA -v` | |
+| 2 | Genome seeds: syncmer tables in memory in parts, adaptive merge, chains | seed and chain counts = `FastGA -v` | **gate met** (6 Dec 2026): all counts equal on four genome pairs and the test fixtures; speed and memory still short of stage 3's targets |
 | 3 | FastGA's aligner, tracepoints, PAF and PSL; `align`, `compat` | sorted PAF = FastGA's on all pairs; fuzzing clean; ≥ 2x faster | |
 | 5 | `index`, SAM/CRAM through mmst, docs, release | relcheck | |
 
@@ -135,6 +135,50 @@ longest); skipping the extension for isolated hits, 97 to 98%. Speed came from p
 lookup reads in the scan and putting the lookup on 2 MB pages (the scan fell from 30% to 9% of the
 time), sorting word hits by diagonal before the two-hit stage, and a DP loop with one array of
 columns and no branches on the X-drop test (6.7 to 4.1 ns a cell; tested against the first port).
+
+## Stage 2: genome seeds and chains
+
+`mmat align --counts A B` (or `A` alone, a genome with itself) prints the counts FastGA 1.2's `-v`
+report gives up to its alignments: each genome's index (40-mers kept and dropped, with their
+positions), the seeds (number, average length, per position) and the chains ("Total hits over
+85bp"). The code is `src/align/` (the module doc describes the method); `-f`, `-c` and `-s` are
+FastGA's. FastGA's source (v1.2) was read for every rule; what mattered beyond its README:
+
+- FAtoGDB splits a sequence at every N or n; other letters that are not a, c, g or t read as a. A
+  contig shorter than 12 has no k-mers.
+- GIXmake's "Kept" positions are all positions less twice the dropped ones (the two percentages add
+  up to 100); mmat prints the same numbers.
+- With a genome against itself, each FastGA thread counts every seed twice and halves its own count
+  rounding down; threads take ranges of 8-base prefixes, cut where the kept 40-mers divide evenly. So
+  the seed count depends on the thread count (napi with itself: 73,184 seeds on a fixture at 1
+  thread, 73,183 at 2 and 4), and mmat counts as FastGA would with `-t` threads.
+- Also with itself, FastGA pairs some positions with themselves: it keeps the positions of a 12-base
+  panel in a ring of 4,096 and skips a 40-mer's own position by its address, which fails when the
+  match range wraps round the ring. These seeds are not counted, but they make chains: 5 more hits of
+  1,922,581 on napi with itself. mmat makes them too, since in stage 3 they can also stop
+  alignments (FastGA's self case aligns nothing across the main diagonal).
+
+**Decision (the user, 6 Dec 2026): seeds go to a temp file past a memory limit**, as FastGA keeps
+all of its seeds on disk, so that memory stays near FastGA's without making small runs write files.
+`--seed-memory` (default a quarter of a byte per base of the two genomes, at least 256 MB) and `-P`
+(default `$TMPDIR`); the file is unlinked as soon as it is made.
+
+Results (`bench/counts.sh`, job 81460, node-14-17, 8 threads): every number equal to FastGA's.
+
+| Pair | Seeds | Hits over 85 bp | mmat wall, peak memory | FastGA wall, peak memory |
+|---|---|---|---|---|
+| napi: ilPieNapi1.2 v ilPieNapi4.1 | 198,492,495 | 660,750 | 1:05, 1.46 GB | 2:25, 0.95 GB |
+| pieris: _P. rapae_ v _P. napi_ | 184,655,308 | 289,433 | 0:47, 1.30 GB | |
+| napiself: ilPieNapi1.2 with itself | 229,359,735 | 1,922,581 | 0:40, 1.97 GB | 2:05 (its own total), 1.5 GB (LSF) |
+| bats: _V. murinus_ v _P. auritus_ | 1,354,459,377 | 1,489,163 | 7:56, 6.17 GB | 7:46, 4.56 GB |
+
+FastGA's times include its alignments; its index and seed phases alone took 27 s for napi and 3:05
+for bats, so mmat is still slower at this stage. The first build kept every 40-mer's positions and
+every seed in memory: napi in 30.6 s, but 8.85 GB. The present one keeps a bitmap of each genome's
+syncmers (one bit a base) and builds the index a group of parts at a time from it, so each group
+rescans the syncmers: 56 groups for bats, 250 s of its 7:56. Tests: `tests/align.rs` checks every
+count against FastGA's on two small genomes cut from napi (`tests/data/align`), pairs both ways,
+with itself at 1, 2 and 4 threads, other `-f -c -s`, and with the seeds forced to the temp file.
 
 ## Builds
 

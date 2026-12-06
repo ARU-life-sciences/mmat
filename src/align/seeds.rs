@@ -1,0 +1,235 @@
+//! FastGA's adaptive seeds (`merge_thread`): each 40-mer of the first
+//! genome's index is matched to the second's as far as it can be, and seeds
+//! are made where that longest match is rare enough.
+
+use super::index::{KMER, Table, lcp, post};
+
+/// Counts as FastGA reports them after its seed merge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeedCounts {
+    /// Seeds: pairs of positions, one in each genome.
+    pub seeds: u64,
+    /// Their lengths added up.
+    pub length: u64,
+    /// Positions of the first genome with at least one seed.
+    pub positions: u64,
+}
+
+impl SeedCounts {
+    pub(crate) fn add(&mut self, o: &SeedCounts) {
+        self.seeds += o.seeds;
+        self.length += o.length;
+        self.positions += o.positions;
+    }
+
+    /// FastGA's line.
+    pub fn fastga_line(&self) -> String {
+        format!(
+            "  Total seeds = {}, ave. len = {:.1}, seeds per genome position = {:.1}\n",
+            self.seeds,
+            self.length as f64 / self.seeds as f64,
+            self.seeds as f64 / self.positions as f64
+        )
+    }
+}
+
+/// The shortest match FastGA seeds with: matches are looked for among
+/// 40-mers sharing the first 12 bases (its prefix panels).
+const MIN_SEED: u32 = 12;
+
+/// Merges one part of the two indexes. For each 40-mer `x` of `a`, the
+/// longest prefix it shares with any 40-mer of `b` (at least 12 bases) is
+/// its seed length; if the 40-mers of `b` that share that prefix are seen
+/// fewer than `freq` times in all, each forward position of `x` is paired
+/// with each of their positions. `seed(a_post, b_post, len)` gets each pair.
+pub(crate) fn merge(a: &Table, b: &Table, freq: u32, n: &mut SeedCounts, mut seed: impl FnMut(u64, u64, u32)) {
+    let nb = b.len();
+    let mut p = 0;
+    for ai in 0..a.len() {
+        let x = a.kmer(ai);
+        while p < nb && b.kmer(p) < x {
+            p += 1;
+        }
+        let below = if p > 0 { lcp(x, b.kmer(p - 1)) } else { 0 };
+        let above = if p < nb { lcp(x, b.kmer(p)) } else { 0 };
+        let len = below.max(above);
+        if len < MIN_SEED {
+            continue;
+        }
+        // the 40-mers of b sharing len bases with x lie around p; stop
+        // counting at freq
+        let mut total = 0;
+        let mut lo = p;
+        while lo > 0 && lcp(x, b.kmer(lo - 1)) >= len && total < freq {
+            lo -= 1;
+            total += b.count(lo);
+        }
+        let mut hi = p;
+        while hi < nb && lcp(x, b.kmer(hi)) >= len && total < freq {
+            total += b.count(hi);
+            hi += 1;
+        }
+        if total >= freq {
+            continue;
+        }
+        let bs = b.entries(lo..hi);
+        for &ae in a.entries(ai..ai + 1) {
+            let ap = post(ae);
+            if ap & 1 != 0 {
+                // a reverse position
+                continue;
+            }
+            n.seeds += total as u64;
+            n.length += total as u64 * len as u64;
+            n.positions += 1;
+            for &be in bs {
+                seed(ap, post(be), len);
+            }
+        }
+    }
+    debug_assert!(MIN_SEED <= KMER as u32);
+}
+
+/// What the self merge counts, before FastGA's halving: seeds and their
+/// lengths by the first eight bases of the 40-mer they come from (FastGA
+/// halves them per thread, and its threads take ranges of these), and the
+/// kept 40-mers by the same eight bases.
+pub(crate) struct SelfRaw {
+    pub seeds: Vec<u64>,
+    pub length: Vec<u64>,
+    pub kmers: Vec<u64>,
+    pub positions: u64,
+}
+
+impl SelfRaw {
+    pub(crate) fn new() -> SelfRaw {
+        SelfRaw { seeds: vec![0; 1 << 16], length: vec![0; 1 << 16], kmers: vec![0; 1 << 16], positions: 0 }
+    }
+
+    pub(crate) fn add(&mut self, o: &SelfRaw) {
+        for (a, b) in [(&mut self.seeds, &o.seeds), (&mut self.length, &o.length), (&mut self.kmers, &o.kmers)] {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+        }
+        self.positions += o.positions;
+    }
+
+    /// The counts as FastGA reports them with `threads` threads. Each of its
+    /// threads takes the 40-mers whose first eight bases fall in a range
+    /// (cut where the kept 40-mers divide evenly, `self_adaptamer_merge`),
+    /// counts every seed twice (once from each end), and halves its count
+    /// rounding down; so the total depends on the thread count.
+    pub(crate) fn counts(&self, threads: usize) -> SeedCounts {
+        let nels: u64 = self.kmers.iter().sum();
+        // the eight-base prefix of the kept 40-mer at index i
+        let cum: Vec<u64> = self.kmers.iter().scan(0, |s, &k| { *s += k; Some(*s) }).collect();
+        let prefix_at = |i: u64| cum.partition_point(|&c| c <= i);
+        // thread t takes prefixes (cut[t], cut[t + 1]]; thread 0 from 0
+        let mut cut: Vec<i64> = vec![-1];
+        for t in 1..threads as u64 {
+            let p = nels * t / threads as u64;
+            cut.push(if p >= nels { 0xffff } else { prefix_at(p) as i64 });
+        }
+        cut.push(0xffff);
+        let mut n = SeedCounts { positions: self.positions, ..Default::default() };
+        for w in cut.windows(2) {
+            let r = (w[0] + 1).max(0) as usize..=(w[1].max(w[0])) as usize;
+            let s: u64 = self.seeds[r.clone()].iter().sum();
+            let l: u64 = self.length[r].iter().sum();
+            n.seeds += s / 2;
+            n.length += l / 2;
+        }
+        n
+    }
+}
+
+/// The merge of a genome's index with itself (`self_merge_thread`), for one
+/// part. A 40-mer seen more than once pairs each of its positions with each
+/// other (both strands, seeds of 40); one seen once is matched to the
+/// 40-mers around it that share the most with it, as in [`merge`], and
+/// paired with their positions. `seed(post, other_post, len)` gets each
+/// ordered pair.
+///
+/// FastGA also pairs some positions with themselves, which mmat copies
+/// (they can make chains, so they change the hits and, in stage 3, the
+/// alignments). It holds the positions of a 12-base panel in a ring of
+/// 4,096 (`POST_BUF_LEN`), copying the wrapped part past the end when a
+/// range runs over it, and skips a 40-mer's own position by its address;
+/// when a once-seen 40-mer's position is in the wrapped part of its range,
+/// the copy's address isn't the original's, so the position is paired
+/// with itself (same strand, its seed length), outside the counts.
+pub(crate) fn merge_self(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u64, u64, u32)) {
+    const RING: u32 = 4096;
+    let nk = a.len();
+    // the first 40-mer of the current 12-base panel
+    let mut panel = 0;
+    // lcp with a neighbour in the same 12-base panel, else 11 (FastGA's
+    // sentinel)
+    let near = |x: u128, i: usize| {
+        let l = lcp(x, a.kmer(i));
+        if l >= MIN_SEED { l } else { MIN_SEED - 1 }
+    };
+    let mut prev: Option<u128> = None;
+    for xi in 0..nk {
+        let x = a.kmer(xi);
+        if prev.is_some_and(|p| x >> 56 != p >> 56) {
+            panel = xi;
+        }
+        prev = Some(x);
+        let pfx = (x >> 64) as usize & 0xffff;
+        n.kmers[pfx] += 1;
+        let c = a.count(xi);
+        // FastGA counts every seed's length as this, even those of 40
+        let below = if xi > 0 { near(x, xi - 1) } else { MIN_SEED - 1 };
+        let above = if xi + 1 < nk { near(x, xi + 1) } else { MIN_SEED - 1 };
+        let len = below.max(above);
+        let own = a.entries(xi..xi + 1);
+        if c > 1 {
+            let pairs = c as u64 * (c as u64 - 1);
+            n.seeds[pfx] += pairs;
+            n.length[pfx] += pairs * len as u64;
+            n.positions += c as u64;
+            for &p in own {
+                for &q in own {
+                    if p != q {
+                        seed(post(p), post(q), KMER as u32);
+                    }
+                }
+            }
+            continue;
+        }
+        if len < MIN_SEED {
+            n.positions += 1;
+            continue;
+        }
+        let mut total = 1;
+        let mut lo = xi;
+        while lo > 0 && lcp(x, a.kmer(lo - 1)) >= len && total < freq {
+            lo -= 1;
+            total += a.count(lo);
+        }
+        let mut hi = xi + 1;
+        while hi < nk && lcp(x, a.kmer(hi)) >= len && total < freq {
+            total += a.count(hi);
+            hi += 1;
+        }
+        if total >= freq {
+            continue;
+        }
+        n.seeds[pfx] += total as u64 - 1;
+        n.length[pfx] += (total as u64 - 1) * len as u64;
+        n.positions += 1;
+        let p = post(own[0]);
+        for &q in a.entries(lo..hi) {
+            if post(q) != p {
+                seed(p, post(q), len);
+            }
+        }
+        // where the range and this 40-mer's position are in the ring
+        let (first, mine) = (a.first(lo) - a.first(panel), a.first(xi) - a.first(panel));
+        if mine / RING > first / RING {
+            seed(p, p, len);
+        }
+    }
+}
