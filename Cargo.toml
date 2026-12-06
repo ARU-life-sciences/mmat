@@ -1,0 +1,42 @@
+[package]
+name = "mmat"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "My minimal alignment toolkit: whole-genome alignment as FastGA makes it, and BLAST-like placement of sequences in a genome, in one library and one command."
+rust-version = "1.88"
+readme = "README.md"
+keywords = ["alignment", "genomics", "bioinformatics", "fastga", "blast"]
+categories = ["science", "command-line-utilities"]
+# the design notes, benchmark data and job logs stay out of the package
+exclude = ["docs/", "bench/", "logs/", "target/", "HANDOFF.md"]
+
+[dependencies]
+mmft = { version = "0.6", default-features = false, features = ["zstd"] }
+thiserror = "2"
+# mmft reports input errors as anyhow errors; mmat keeps them as sources
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "wrap_help"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# madvise, for huge pages under the query lookup
+libc = "0.2"
+
+[features]
+default = ["cli"]
+# the mmat command (the library alone needs none of this)
+cli = ["dep:clap"]
+
+[[bin]]
+name = "mmat"
+path = "src/bin/mmat/main.rs"
+required-features = ["cli"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+
+[profile.bench]
+inherits = "release"

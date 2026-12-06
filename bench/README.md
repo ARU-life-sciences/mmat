@@ -1,0 +1,61 @@
+# bench: mmat against the tools it replaces
+
+Farm-scale checks, run as LSF jobs from the Lustre bench directory
+`/lustre/scratch122/tol/teams/blaxter/users/mb39/mmat/bench`, where the inputs and results live (the
+scoping baselines made them: `query/queries.fa`, 2,000 random 1-kb pieces of _P. rapae_ ilPieRapa1.1
+without Ns, and `query/blastn_dcmega.out`, BLAST+ 2.16.0 `blastn -task dc-megablast -outfmt 6
+-evalue 1e-10` against _P. napi_ ilPieNapi1.2).
+
+## search.sh: mmat search against blastn dc-megablast
+
+```sh
+cd /lustre/scratch122/tol/teams/blaxter/users/mb39/mmat/bench
+cp /software/team301/mmat/target/release/mmat bin/mmat-TAG      # freeze the binary first
+bq -n 8 -m 24G -t 2h -J mmat_search -- /software/team301/mmat/bench/search.sh $PWD/bin/mmat-TAG 3 blast
+```
+
+On one node: `mmat search -e 1e-10` three times (reading the gzipped genome itself), then, with
+`blast`, `makeblastdb` and `blastn -task dc-megablast` on the decompressed genome in node-local
+/tmp, as the baseline ran. Results go to `search/JOBID/`: `times.tsv` (wall, CPU, peak memory),
+`env.txt` (node, CPU, versions), `compare.tsv`, and `differences.txt` with the first differing lines;
+mmat's output is kept (`mmat.out`) only if it differs from blastn's.
+
+`compare_search.py MMAT BLAST QUERIES` reads both outputs a query at a time and reports whether they
+are byte-identical, lines in common and apart, and the stage-4 gate: pieces found (a hit of at least
+100 columns with e-value at most 1e-10; mmat at least 99% of blastn's), the same best place for at
+least 99% of pieces both found, and how many hits with the same coordinates have e-values within 2x.
+It was checked on an identical pair (all equal, gate passes), a pair with one e-value changed and one
+line dropped (both counted), and a pair missing a query (gate fails).
+
+## place.sh: mmat place against blastn's best hit
+
+```sh
+cd /lustre/scratch122/tol/teams/blaxter/users/mb39/mmat/bench
+cp /software/team301/mmat/target/release/mmat bin/mmat-TAG
+bq -n 8 -m 8G -t 2h -J mmat_place -- /software/team301/mmat/bench/place.sh $PWD/bin/mmat-TAG "32 64 128"
+```
+
+`mmat place -e 1e-10 -k K` once per candidate count K, timed. Results go to `place/JOBID/`:
+`place.kK.tsv`, `compare.kK.tsv`, `differences.kK.txt` (pieces placed differently, first 10) and
+`times.tsv`. `compare_place.py PLACE BLAST` takes blastn's first line per piece as its best hit and
+reports pieces found (as above), the same best place (same sequence and strand, overlapping
+blastn's), e-values within 2x, and how many best hits are identical to blastn's (coordinates,
+e-value, bits). The gate: found and same best place both at least 99%.
+
+## mtpt.sh: poa's plastid-to-mitochondrion set
+
+```sh
+bq -n 8 -m 8G -t 1h -J mmat_mtpt -- /software/team301/mmat/bench/mtpt.sh $PWD/bin/mmat-TAG
+```
+
+poa's transfer trial (its `build/transfer/samples.tsv`): five species' plastid contigs as queries
+against their mitochondrial contigs, `-task dc-megablast -evalue 1e-10 -max_target_seqs 50`, which poa
+scored as 132 of 143 plastid genes found. The script runs blastn and `mmat search` on each pair and
+reports whether the outputs are byte-identical (`mtpt/JOBID/summary.tsv`); where they are not,
+`compare_search.py` says how. Identical output means poa's count holds for mmat without poa's scorer.
+
+## The baselines
+
+`bench.sh CASE` (in the Lustre directory) made the scoping numbers in `docs/scope.pdf`: FastGA and
+minimap2 on genome pairs, and the search tools on the 2,000 pieces; `docs/make_tables.py` turns its
+outputs into the report's tables.

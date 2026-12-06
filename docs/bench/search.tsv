@@ -1,0 +1,8 @@
+Tool	Pieces found	Found (%)	Search (s)	Index (s)	CPU (s)	Memory (GB)
+LAST	1,988	99.4	5.3	98.0	35	1.6
+MMseqs2	1,985	99.2	74.1	–	452	10.0
+blastn dc-megablast	1,984	99.2	409.4	4.6	1,636	10.6
+blastn megablast	1,908	95.4	58.3	4.6	154	3.2
+minimap2 sr	1,825	91.2	8.4	–	17	2.2
+FastGA	1,696	84.8	18.9	–	75	0.9
+minimap2 asm20	730	36.5	9.4	–	19	2.4

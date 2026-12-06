@@ -1,0 +1,9 @@
+Genomes	Tool	Wall (s)	× FastGA	CPU (s)	Memory (GB)	Alignments	Query covered (%)	Identity (%)
+P. napi × P. napi	FastGA	145	1.0	494	0.9	578,204	90.8	96.8
+P. napi × P. napi	minimap2 asm5	1,288	8.9	7,632	12.9	97,640	42.0	89.7
+P. napi × P. napi	minimap2 asm20	1,039	7.2	5,290	13.6	48,103	74.9	78.7
+P. rapae × P. napi	FastGA	140	1.0	413	0.9	270,888	58.7	91.6
+P. rapae × P. napi	minimap2 asm5	745	5.3	3,055	9.3	9,333	2.6	96.4
+P. rapae × P. napi	minimap2 asm20	498	3.6	2,351	11.0	35,255	17.3	83.0
+Vespertilio × Plecotus	FastGA	466	1.0	2,235	4.6	–	–	–
+Vespertilio × Plecotus	minimap2 asm5 (stopped)	> 23,059	> 49	–	–	–	–	–

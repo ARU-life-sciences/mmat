@@ -1,0 +1,6 @@
+Threads	Wall (s)	CPU (s)	Memory (GB)	Speed-up	Cores busy	Same lines, same order	Same lines sorted
+1	529.6	528	3.53	1.0	1.0	yes	yes
+2	223.0	404	1.89	2.4	1.8	yes	yes
+4	152.5	439	1.15	3.5	2.9	no	yes
+8	112.9	438	0.95	4.7	3.9	no	yes
+8 (again)	110.9	428	0.95	4.8	3.9	no	yes

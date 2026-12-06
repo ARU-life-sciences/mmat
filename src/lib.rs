@@ -1,0 +1,102 @@
+//! # mmat: my minimal alignment toolkit
+//!
+//! mmat is a library and a command-line tool, `mmat`, for two jobs:
+//!
+//! - **aligning two genomes**, or a genome with itself, as
+//!   [FastGA](https://github.com/thegenemyers/FASTGA) does: the same
+//!   alignments, in less time, with no index files on disk;
+//! - **placing pieces of sequence in a genome** (genes, contigs, repeat
+//!   monomers, organellar fragments), with e-values, as blastn's
+//!   dc-megablast does, without a database step.
+//!
+//! The two share one [`Genome`] type, one [`Alignment`] type, and writers
+//! for PAF ([`paf`]) and BLAST tables ([`blast`]).
+//!
+//! ## Where it stands
+//!
+//! This is version 0.1, under construction in stages (the repository's
+//! `PLAN.md`). The core is here: genomes in memory ([`Genome`]),
+//! alignments, CIGARs and hits ([`Alignment`], [`Cigar`], [`Hit`]), PAF and
+//! BLAST tabular output, and the parallel driver behind both jobs. Search
+//! and placement (`mmat search`, `mmat place`) come next, then genome
+//! alignment (`mmat align`).
+//!
+//! ## Genomes
+//!
+//! [`Genome::open`] reads FASTA, FASTQ or GenBank/EMBL, plain, gzip, BGZF
+//! or zstd (detected from the bytes), with [mmft](https://docs.rs/mmft).
+//! Bases are packed two bits each; letters other than a, c, g and t, and
+//! lower case, are kept on the side, so the sequence can be given back
+//! exactly as read.
+//!
+//! ```
+//! use mmat::Genome;
+//!
+//! let g = Genome::from_seqs([("chr1 a description", "ACGTNNNNacgt")]);
+//! assert_eq!((g.name(0), g.seq_len(0)), ("chr1", 12));
+//! let mut v = Vec::new();
+//! g.letters(0, 2, 10, &mut v);
+//! assert_eq!(v, b"GTNNNNac");
+//! ```
+//!
+//! ## Alignments
+//!
+//! An [`Alignment`] joins a [`Span`] of a query sequence to a [`Span`] of a
+//! target sequence, both on the forward strand, with `reverse` set when the
+//! query aligns with the target's reverse strand. Its path reads along the
+//! target, with the query reverse-complemented for a reverse alignment, as
+//! in PAF and SAM.
+//!
+//! ```
+//! use mmat::{Alignment, Genome, Span, paf};
+//!
+//! let q = Genome::from_seqs([("q", "ACGTT")]);
+//! let t = Genome::from_seqs([("t", "GGAACCGT")]);
+//! // ACGTT reverse-complemented is AACGT; the target has AACCGT
+//! let a = Alignment::new(Span::new(0, 0, 5), Span::new(0, 2, 8), true, "3=1D2=".parse()?)?;
+//! a.verify(&q, &t)?;
+//! let n = a.counts(&q, &t);
+//! assert_eq!((n.matches, n.deletions, n.columns()), (5, 1, 6));
+//!
+//! let mut w = paf::Writer::new(Vec::new()).cigar(paf::CigarTag::Eqx).cs(true);
+//! w.write(&a, &q, &t)?;
+//! assert_eq!(
+//!     String::from_utf8(w.into_inner())?,
+//!     "q\t5\t0\t5\t-\tt\t8\t2\t8\t5\t6\t255\tNM:i:1\tcg:Z:3=1D2=\tcs:Z::3-c:2\n"
+//! );
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## Conventions
+//!
+//! - **Coordinates.** 0-based and half-open on the forward strand of both
+//!   sequences, with `reverse` for the strand. The writers convert: PAF as
+//!   is, BLAST tables 1-based with the subject's start after its end on the
+//!   reverse strand.
+//! - **Threads.** Options structs have a `threads` field, where 0 means
+//!   [`default_threads`]: `$LSB_DJOB_NUMPROC` under LSF, otherwise every
+//!   core.
+//! - **Order.** Results come back in the same order at any thread count:
+//!   alignments by query sequence and position
+//!   ([`Alignment::cmp_position`]), hits by query in input order and then
+//!   by e-value. Output is byte-identical whatever the thread count.
+//! - **Errors.** One [`Error`], naming the file or value at fault. The
+//!   library prints nothing.
+//! - **Features.** `cli` (default) builds the `mmat` command with clap. The
+//!   library alone, with `default-features = false`, depends on mmft,
+//!   thiserror and anyhow.
+
+#![warn(missing_docs)]
+
+mod alignment;
+pub mod blast;
+mod error;
+pub mod genome;
+pub mod paf;
+mod par;
+pub mod search;
+
+pub use alignment::{Alignment, Cigar, Counts, Hit, Op, Span};
+pub use error::{Error, Result};
+pub use genome::{Genome, Run};
+pub use par::default_threads;

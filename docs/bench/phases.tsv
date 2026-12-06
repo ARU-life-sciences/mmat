@@ -1,0 +1,9 @@
+Phase	Butterflies: wall (s)	%	cores	Bats: wall (s)	%	cores
+Pack the genomes (GDB)	2.7	2	1.0	16.2	3	1.0
+Index the genomes (GIX)	22.0	15	5.1	141.2	30	4.7
+Adaptive seed merge	5.4	4	6.5	28.3	6	7.0
+Sort seeds, chain and align	109.1	75	3.1	257.1	55	5.2
+Write PAF	2.4	2	–	9.4	2	–
+All of FastGA's phases	141.8	98	3.4	452.2	97	4.9
+Other (start-up, clean-up)	3.4	2	–	13.9	3	–
+Measured (/usr/bin/time)	145.1	100	3.4	466.1	100	4.8

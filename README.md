@@ -1,0 +1,19 @@
+# mmat
+
+My minimal alignment toolkit: a Rust library and command for two jobs, aligning two genomes as
+[FastGA](https://github.com/thegenemyers/FASTGA) does (the same alignments, faster, with no index files),
+and placing pieces of sequence in a genome with e-values as blastn's dc-megablast does (without a
+database step).
+
+Under construction. Working now:
+
+- `mmat search QUERIES GENOME`: blastn `-task dc-megablast -outfmt 6`, without `makeblastdb`, reading
+  the genome as it is (FASTA, gzip, BGZF, zstd). On 2,000 1-kb pieces against a 319 Mb butterfly
+  genome its output equals blastn 2.16.0's in all but 9 of 4.26 million lines, in a third of the time.
+- `mmat place QUERIES GENOME`: each query's best place (blastn's best for 99.55% of those
+  pieces), the best elsewhere and how many places it has, 18 times faster than blastn.
+
+`mmat align` (FastGA's alignments) comes next. See `PLAN.md` for the stages and results, `bench/`
+for the comparisons, and `docs/scope.pdf` for the design.
+
+Licence: MIT.
