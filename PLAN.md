@@ -215,8 +215,7 @@ Speed budget: FastGA's last phase (seed sort, chains, alignment, dedup, merge) t
 FastGA's 7:46 on the bats leaves mmat 3:53 in all, of which stage 2 now takes about 3:00, so the
 aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, each with its gate:
 
-1. Profile FastGA's last phase (perf, the v1.2 source build, napi and bats): how its time splits
-   between seed sorting, chaining, the waves, dedup and la_merge. Sets the budget per step.
+1. Profile FastGA's last phase: **done**, see below.
 2. Align_Spec from f32 base frequencies (FG-19): every integer and all 2 x 32,768 TABLE and SCORE
    entries equal to align.c's, through a C driver, in every bias bin.
 3. Local_Alignment with both waves, the short-path reruns and the complement flip: differential
@@ -234,6 +233,29 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
 7. End to end: sorted PAF equal to FastGA's on the fixtures (both ways, each with itself, -t 1, 2,
    4), the inputs of `bench/s3/review/repro_s3.sh`, then napi, pieris, napiself and the bats; then
    wall time against FastGA's, its PAF step included.
+
+**Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
+indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;
+jobs 93721-93723, 95591-95592, 97411-97412). The waves (forward_wave and reverse_wave) are 76 to
+81% of the CPU of FastGA's own phases on napi and on napi with itself, and 57 to 58% on the bats,
+where loading and complementing the contigs again for each contig pair takes another 12 to 13%
+and the adaptive seed merge 10%. Seed sorting is 4 to 8%, chains under 2%, and duplicate removal,
+la_sort, la_merge and the PAF step under 1% each. During its alignment search FastGA keeps only
+3.6 to 4.4 of its 8 threads busy. Inside the waves, 35% is extending matches (a byte at a time,
+updating the 60-column history per base), 30% choosing each diagonal's predecessor (a
+data-dependent three-way branch), 24% storing its state in seven arrays, 6% trace points. The
+profiled build (v1.2 source, `-g -fno-omit-frame-pointer`; both it and the container are Ubuntu
+gcc 11.4, no FMA or AVX) gives the container's sorted PAF exactly, the same time on napi and 11%
+more on the bats; perf costs nothing measurable (job 95592, one node). So for the gate: with 8
+threads kept busy, FastGA's waves alone would take 46 to 51 s on napi, where stage 2 takes 22 s and
+the gate allows 72 s in all, and 125 to 155 s on the bats, where stage 2 takes about 3:00 and the
+gate allows 3:53. napi needs only full use of the threads; the bats need the waves about 2.5 to 3
+times faster per thread than FastGA's too, or a faster stage 2. Candidates that keep every result
+bit for bit (step 3's fuzzing checks them): compare 8 or more bases at a time and update the
+history in bulk; choose the predecessor without branches; one 32-byte record per diagonal
+instead of seven arrays; unpack each contig once per thread, not once per contig pair. Note:
+`bench/napi/fastga.paf.gz` is cut to 12 columns (no dv or df), so the gate needs full PAFs
+(`bench/fastga_pairs.sh` with `KEEP_PAF=1`).
 
 ## Builds
 
