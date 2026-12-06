@@ -3,8 +3,9 @@
 //!
 //! Under construction: so far its seeds and chains (stage 2), which
 //! [`counts`] reports with the numbers FastGA's `-v` prints. FastGA builds
-//! an index of each genome on disk (GIXmake); mmat builds the same index
-//! in memory, a part at a time:
+//! an index of each genome on disk (GIXmake); mmat builds the same index in
+//! 1,024 parts by first 5 bases, kept in memory up to a limit (`--memory`) and
+//! beyond it in a temp file, and sorts and merges a part at a time:
 //!
 //! 1. **Contigs.** Each sequence is split at every N; other letters that
 //!    are not a, c, g or t count as a.
@@ -28,6 +29,7 @@ mod store;
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub use index::IndexCounts;
@@ -36,7 +38,7 @@ pub use seeds::SeedCounts;
 use crate::{Error, Genome, Result, par};
 use chain::{ChainParams, Frame, Placed};
 use contig::{Contig, contigs};
-use index::{Packing, Syncmers, table};
+use index::{Packing, scan_index, table};
 use seeds::SelfRaw;
 use store::Store;
 
@@ -52,17 +54,19 @@ pub struct AlignOptions {
     pub chain_break: u32,
     /// Threads; 0 for [`default_threads`](crate::default_threads) (`-T`).
     pub threads: usize,
-    /// Bytes of seeds to hold in memory before the rest go to a temp file;
-    /// 0 for a quarter of a byte per base of the two genomes, at least
-    /// 256 MB.
-    pub seed_memory: u64,
+    /// Bytes of the index and seeds to hold in memory before the rest go
+    /// to temp files; 0 for a quarter of a byte per base of the two
+    /// genomes, at least 256 MB. Peak memory is about the genomes (a
+    /// quarter of a byte per base), one and a half times this, and some
+    /// 64 MB per thread.
+    pub memory: u64,
     /// Where the temp file goes; `None` for `$TMPDIR` (`-P`).
     pub temp_dir: Option<PathBuf>,
 }
 
 impl Default for AlignOptions {
     fn default() -> AlignOptions {
-        AlignOptions { freq: 10, chain_min: 85, chain_break: 1000, threads: 0, seed_memory: 0, temp_dir: None }
+        AlignOptions { freq: 10, chain_min: 85, chain_break: 1000, threads: 0, memory: 0, temp_dir: None }
     }
 }
 
@@ -80,6 +84,8 @@ pub struct Counts {
     pub hits: u64,
     /// Seeds that went to the temp file.
     pub seeds_spilled: u64,
+    /// Index entries that went to the temp file.
+    pub entries_spilled: u64,
 }
 
 impl Counts {
@@ -101,29 +107,30 @@ impl Counts {
 }
 
 /// One genome made ready for the index.
-struct Side<'a> {
-    g: &'a Genome,
+struct Side {
     contigs: Vec<Contig>,
     pack: Packing,
-    syncmers: Syncmers,
     longest: u64,
+    /// the positions of its index entries, by part
+    parts: Store<u64>,
 }
 
-impl<'a> Side<'a> {
-    fn new(g: &'a Genome, threads: usize) -> Result<Side<'a>> {
+impl Side {
+    /// Scans `g` for its index, keeping `limit` bytes of it in memory.
+    fn new(g: &Genome, threads: usize, limit: u64, dir: &std::path::Path) -> Result<Side> {
         let contigs = contigs(g);
         let pack = Packing::new(&contigs)
             .filter(|_| contigs.len() < 1 << 28 && contigs.iter().all(|c| c.len < 1 << 32))
             .ok_or_else(|| Error::Invalid("too many contigs (2^28), or one of 4 Gb or more".into()))?;
-        let syncmers = Syncmers::find(g, &contigs, threads)?;
         let longest = contigs.iter().map(|c| c.len).max().unwrap_or(0);
-        Ok(Side { g, contigs, pack, syncmers, longest })
+        let parts = Store::new("index", index::PARTS, limit, dir);
+        scan_index(g, &contigs, pack, threads, &parts)?;
+        Ok(Side { contigs, pack, longest, parts })
     }
 
-    /// Fills `arena` with the index entries starting with `bytes`, and
-    /// gives where each part starts.
-    fn entries(&self, bytes: Range<usize>, threads: usize, arena: &mut Vec<u128>) -> Result<Vec<usize>> {
-        self.syncmers.entries(self.g, &self.contigs, self.pack, bytes, threads, arena)
+    /// The index entries of a part, unsorted.
+    fn part(&self, g: &Genome, part: usize) -> Result<Vec<u128>> {
+        index::entries(g, &self.contigs, self.pack, &self.parts, part)
     }
 }
 
@@ -139,119 +146,149 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
     }
     let threads = par::resolve(opts.threads);
     let mut clock = Clock::new();
-    let sa = Side::new(a, threads)?;
+    let bases = a.total_len() + b.map_or(0, |b| b.total_len());
+    // memory for the index and seeds: half for the index's positions while
+    // the genomes are scanned, then half for seeds (the rest of the index
+    // going) and half for the parts being sorted and merged, then all for
+    // the seeds being chained
+    let budget = if opts.memory > 0 { opts.memory } else { (bases / 4).max(256 << 20) };
+    let half = budget / 2;
+    let dir = opts.temp_dir.clone().unwrap_or_else(std::env::temp_dir);
+    // each genome's share of the index's half, by size
+    let share = |g: &Genome| (half as u128 * g.total_len() as u128 / bases.max(1) as u128) as u64;
+    let sa = Side::new(a, threads, share(a), &dir)?;
     let sb = match b {
-        Some(b) => Some(Side::new(b, threads)?),
+        Some(b) => Some(Side::new(b, threads, share(b), &dir)?),
         None => None,
     };
-    clock.lap("syncmers");
-    let (mut t_entries, mut t_merge) = (Duration::ZERO, Duration::ZERO);
+    clock.lap("index scan");
     let other = sb.as_ref().unwrap_or(&sa);
     let frame = Frame { a_max: sa.longest, b_max: other.longest, a: sa.pack, b: other.pack };
 
-    // seeds go to buckets by strand and by stretch of the first genome
-    let groups = contig_groups(&sa.contigs, 32);
-    let nb = groups.len();
-    let mut group_of = vec![0u32; sa.contigs.len()];
-    for (gi, r) in groups.iter().enumerate() {
-        group_of[r.clone()].fill(gi as u32);
-    }
-    let bases = a.total_len() + b.map_or(0, |b| b.total_len());
-    let limit = if opts.seed_memory > 0 { opts.seed_memory } else { (bases / 4).max(256 << 20) };
-    let dir = opts.temp_dir.clone().unwrap_or_else(std::env::temp_dir);
-    let store = Store::new(2 * nb, limit, &dir);
+    // seeds go to buckets by strand and by the groups of contigs they are
+    // in, of each genome, so that no bucket is much more than its share
+    let group_of = |contigs: &[Contig]| {
+        let mut of = vec![0u32; contigs.len()];
+        let groups = contig_groups(contigs, GROUPS);
+        for (gi, r) in groups.iter().enumerate() {
+            of[r.clone()].fill(gi as u32);
+        }
+        (of, groups.len())
+    };
+    let (group_a, na) = group_of(&sa.contigs);
+    let (group_b, nbg) = group_of(&other.contigs);
+    let nb = na * nbg;
+    let bucket = |comp: bool, s: Placed| {
+        group_a[chain::a_ctg(s) as usize] as usize * nbg
+            + group_b[chain::b_ctg(s) as usize] as usize
+            + if comp { nb } else { 0 }
+    };
+    let store = Store::<Placed>::new("seeds", 2 * nb, half, &dir);
+    // each thread's seeds on their way to the store, by bucket
+    let pending: Vec<Mutex<Vec<Vec<Placed>>>> = (0..threads).map(|_| Mutex::new(vec![Vec::new(); 2 * nb])).collect();
 
     let mut n = Counts { index_b: sb.as_ref().map(|_| IndexCounts::default()), ..Default::default() };
+    n.entries_spilled = sa.parts.spilled() + sb.as_ref().map_or(0, |s| s.parts.spilled());
     let mut raw = SelfRaw::new();
-    let groups = byte_groups(&sa.syncmers.per_byte, sb.as_ref().map(|s| &s.syncmers.per_byte));
-    let n_groups = groups.len();
-    // one arena per genome, the size of its largest group
-    let most = |s: &Side| groups.iter().map(|g| s.syncmers.entries_in(g.clone())).max().unwrap_or(0);
-    let mut arena_a = Vec::with_capacity(most(&sa));
-    let mut arena_b = Vec::with_capacity(sb.as_ref().map_or(0, most));
-    for bytes in groups {
-        let t = Instant::now();
-        let bounds_a = sa.entries(bytes.clone(), threads, &mut arena_a)?;
-        let bounds_b = match &sb {
-            Some(s) => s.entries(bytes.clone(), threads, &mut arena_b)?,
-            None => vec![0; bytes.len() + 1],
-        };
-        t_entries += t.elapsed();
-        let t = Instant::now();
-        let parts = split(&mut arena_a, &bounds_a).into_iter().zip(split(&mut arena_b, &bounds_b));
-        par::ordered(
-            threads,
-            parts,
-            || (),
-            |_, (ka, kb)| {
-                let mut out = Part::default();
-                let mut seeds: Vec<Vec<Placed>> = vec![Vec::new(); 2 * nb];
-                let mut failed = None;
-                let ta = table(ka, opts.freq, &mut out.index_a);
-                let mut put = |x: u64, y: u64, len: u32| {
-                    let (comp, s) = frame.place(x, y, len);
-                    let bi = group_of[chain::a_ctg(s) as usize] as usize + if comp { nb } else { 0 };
-                    seeds[bi].push(s);
-                    if seeds[bi].len() >= FLUSH
-                        && let Err(e) = store.put(bi, std::mem::replace(&mut seeds[bi], Vec::with_capacity(FLUSH)))
-                    {
-                        failed.get_or_insert(e);
-                    }
-                };
-                if sb.is_some() {
-                    let tb = table(kb, opts.freq, &mut out.index_b);
-                    seeds::merge(&ta, &tb, opts.freq, &mut out.counts, &mut put);
-                } else {
-                    let mut r = SelfRaw::new();
-                    seeds::merge_self(&ta, opts.freq, &mut r, &mut put);
-                    out.raw = Some(r);
+    // each part on one thread, as many at once as half the budget holds
+    // (as index entries of 16 bytes)
+    let sizes = (0..index::PARTS)
+        .map(|p| (p, 16 * (sa.parts.len(p) + sb.as_ref().map_or(0, |s| s.parts.len(p))) as u64))
+        .collect();
+    let mut spent = [Duration::ZERO; 3];
+    par::sized(
+        threads,
+        sizes,
+        half,
+        |slot, part| {
+            let mut out = Part::default();
+            let t = Instant::now();
+            let mut ka = sa.part(a, part)?;
+            let mut kb = match (&sb, b) {
+                (Some(s), Some(b)) => s.part(b, part)?,
+                _ => Vec::new(),
+            };
+            out.spent[0] = t.elapsed();
+            let t = Instant::now();
+            let mut seeds = pending[slot].lock().unwrap();
+            let mut failed = None;
+            let ta = table(&mut ka, opts.freq, &mut out.index_a);
+            let tb = sb.is_some().then(|| table(&mut kb, opts.freq, &mut out.index_b));
+            out.spent[1] = t.elapsed();
+            let t = Instant::now();
+            let mut put = |x: u64, y: u64, len: u32| {
+                let (comp, s) = frame.place(x, y, len);
+                let bi = bucket(comp, s);
+                seeds[bi].push(s);
+                if seeds[bi].len() >= FLUSH
+                    && let Err(e) = store.put(bi, std::mem::replace(&mut seeds[bi], Vec::with_capacity(FLUSH)))
+                {
+                    failed.get_or_insert(e);
                 }
-                if let Some(e) = failed {
-                    return Err(e);
-                }
-                for (bi, s) in seeds.into_iter().enumerate() {
-                    store.put(bi, s)?;
-                }
-                Ok(out)
-            },
-            |p: Part| {
-                n.index_a.add(&p.index_a);
-                if let Some(ib) = &mut n.index_b {
-                    ib.add(&p.index_b);
-                }
-                n.seeds.add(&p.counts);
-                if let Some(r) = &p.raw {
-                    raw.add(r);
-                }
-                Ok(true)
-            },
-        )?;
-        t_merge += t.elapsed();
+            };
+            if let Some(tb) = &tb {
+                seeds::merge(&ta, tb, opts.freq, &mut out.counts, &mut put);
+            } else {
+                let mut r = SelfRaw::new();
+                seeds::merge_self(&ta, opts.freq, &mut r, &mut put);
+                out.raw = Some(r);
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            out.spent[2] = t.elapsed();
+            Ok(out)
+        },
+        |p: Part| {
+            for (x, y) in spent.iter_mut().zip(p.spent) {
+                *x += y;
+            }
+            n.index_a.add(&p.index_a);
+            if let Some(ib) = &mut n.index_b {
+                ib.add(&p.index_b);
+            }
+            n.seeds.add(&p.counts);
+            if let Some(r) = &p.raw {
+                raw.add(r);
+            }
+            Ok(())
+        },
+    )?;
+    for p in pending {
+        for (bi, s) in p.into_inner().unwrap().into_iter().enumerate() {
+            store.put(bi, s)?;
+        }
     }
-    drop((arena_a, arena_b));
-    clock.note(&format!("entries ({n_groups} groups)"), t_entries);
-    clock.note("tables and merge", t_merge);
-    clock.lap("index and seeds");
-    if sb.is_none() {
+    let selfish = sb.is_none();
+    drop((sa.parts, sb.map(|s| s.parts)));
+    clock.lap(&format!(
+        "tables and merge ({} index entries spilled; thread-seconds: 40-mers {:.1}, sort {:.1}, merge {:.1})",
+        n.entries_spilled,
+        spent[0].as_secs_f64(),
+        spent[1].as_secs_f64(),
+        spent[2].as_secs_f64()
+    ));
+    if selfish {
         n.seeds = raw.counts(threads);
     }
     n.seeds_spilled = store.spilled();
 
-    // one bucket a thread at a time, so that only those are in memory
+    // the buckets, as many at once as the budget holds: the index is gone
+    // by now
     let p = ChainParams { min_cover: 2 * opts.chain_min as i64, max_gap: 2 * opts.chain_break as i64 };
-    par::ordered_window(
+    let sizes = (0..2 * nb).map(|bi| (bi, store.len(bi) as u64 * std::mem::size_of::<Placed>() as u64)).collect();
+    par::sized(
         threads,
-        1,
-        (0..2 * nb).map(|bi| store.take(bi)),
-        || (),
-        |_, s| {
-            let mut s = s?;
+        sizes,
+        budget,
+        |_, bi| {
+            let mut s = store.take(bi)?;
             s.sort_unstable();
             Ok(chain::count_hits(&s, &p))
         },
         |h| {
             n.hits += h;
-            Ok(true)
+            Ok(())
         },
     )?;
     clock.lap(&format!("chains ({} seeds spilled)", n.seeds_spilled));
@@ -288,19 +325,9 @@ impl Clock {
 }
 
 /// A thread hands its seeds of a bucket to the store this many at a time.
-const FLUSH: usize = 1 << 16;
-
-/// `arena` cut at `bounds` (from 0 to its length).
-fn split<'a>(arena: &'a mut [u128], bounds: &[usize]) -> Vec<&'a mut [u128]> {
-    let mut out = Vec::with_capacity(bounds.len().saturating_sub(1));
-    let mut rest = arena;
-    for w in bounds.windows(2) {
-        let (head, tail) = std::mem::take(&mut rest).split_at_mut(w[1] - w[0]);
-        out.push(head);
-        rest = tail;
-    }
-    out
-}
+const FLUSH: usize = 1 << 12;
+/// Groups of contigs of each genome for the buckets of seeds.
+const GROUPS: usize = 16;
 
 /// The counts from one part of the merge.
 #[derive(Default)]
@@ -309,6 +336,8 @@ struct Part {
     index_b: IndexCounts,
     counts: SeedCounts,
     raw: Option<SelfRaw>,
+    /// time reading the 40-mers, sorting and merging
+    spent: [Duration; 3],
 }
 
 /// Up to `n` runs of contigs of about equal length.
@@ -329,38 +358,12 @@ fn contig_groups(contigs: &[Contig], n: usize) -> Vec<Range<usize>> {
     out
 }
 
-/// Runs of first 4-mers whose index entries (both genomes) are built
-/// together: about a 48th of all entries, or 16 million, whichever is
-/// more.
-fn byte_groups(a: &[u64; 256], b: Option<&[u64; 256]>) -> Vec<Range<usize>> {
-    let per: Vec<u64> = (0..256).map(|i| a[i] + b.map_or(0, |b| b[i])).collect();
-    let total: u64 = per.iter().sum();
-    let budget = (total / 48).max(16 << 20);
-    let mut out = Vec::new();
-    let (mut from, mut size) = (0, 0);
-    for (i, &n) in per.iter().enumerate() {
-        if size > 0 && size + n > budget {
-            out.push(from..i);
-            (from, size) = (i, 0);
-        }
-        size += n;
-    }
-    out.push(from..256);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn groups_cover_everything_once() {
-        let mut per = [1u64; 256];
-        per[0] = 40 << 20;
-        let g = byte_groups(&per, None);
-        assert_eq!(g[0], 0..1);
-        assert_eq!(g.last().unwrap().end, 256);
-        assert!(g.windows(2).all(|w| w[0].end == w[1].start));
+    fn contig_groups_cover_everything_once() {
         let c: Vec<Contig> = [5u64, 5, 90, 1, 1].iter().map(|&len| Contig { seq: 0, start: 0, len }).collect();
         let r = contig_groups(&c, 4);
         assert_eq!(r.first().unwrap().start, 0);

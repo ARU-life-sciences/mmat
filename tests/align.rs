@@ -63,17 +63,18 @@ fn options_match_fastga() {
     check("selfopts", "a.fa.gz", None, o);
 }
 
-/// Seeds spilled to a temp file give the same counts as seeds in memory,
-/// and the file is gone afterwards.
+/// The index and seeds spilled to temp files give the same counts as
+/// in memory, and the files are gone afterwards.
 #[test]
 fn spilled_seeds_count_the_same() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mmat-align-spill-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let opts = AlignOptions { threads: 2, seed_memory: 4096, temp_dir: Some(dir.clone()), ..Default::default() };
+    let opts = AlignOptions { threads: 2, memory: 4096, temp_dir: Some(dir.clone()), ..Default::default() };
     let ga = Genome::open(data("a.fa.gz")).unwrap();
     let gb = Genome::open(data("b.fa.gz")).unwrap();
     let n = counts(&ga, Some(&gb), &opts).unwrap();
     assert!(n.seeds_spilled > 10_000, "{} seeds spilled", n.seeds_spilled);
+    assert!(n.entries_spilled > 100_000, "{} entries spilled", n.entries_spilled);
     assert_eq!(n.fastga_report(&opts), fastga()["pairT2"]);
     let n = counts(&ga, None, &opts).unwrap();
     assert!(n.seeds_spilled > 10_000);
@@ -91,7 +92,7 @@ fn command_line_counts() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga()["pairT4"]);
     let out = Command::new(mmat)
-        .args(["align", "--counts", "-t", "1", "-f4", "-c60", "-s400", "--seed-memory", "1K"])
+        .args(["align", "--counts", "-t", "1", "-f4", "-c60", "-s400", "--memory", "1K"])
         .arg(&a)
         .output()
         .unwrap();
@@ -99,7 +100,7 @@ fn command_line_counts() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga()["selfopts"]);
     // a temp directory that isn't there is an error once seeds spill
     let out = Command::new(mmat)
-        .args(["align", "--counts", "--seed-memory", "1K", "-P", "/nonexistent/mmat-test"])
+        .args(["align", "--counts", "--memory", "1K", "-P", "/nonexistent/mmat-test"])
         .arg(&a)
         .arg(&b)
         .output()
@@ -107,7 +108,7 @@ fn command_line_counts() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("/nonexistent/mmat-test"));
     // sizes are checked
-    let out = Command::new(mmat).args(["align", "--counts", "--seed-memory", "lots"]).arg(&a).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--counts", "--memory", "lots"]).arg(&a).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a size"));
 }

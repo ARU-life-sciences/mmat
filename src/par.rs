@@ -1,11 +1,11 @@
 //! Threads, and the driver that runs work on many threads but hands the
 //! results back in a fixed order, so output is the same at any thread
-//! count.
+//! count; and one that runs items of known sizes within a memory limit.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{channel, sync_channel};
+use std::sync::{Condvar, Mutex};
 
 use crate::Result;
 
@@ -140,10 +140,145 @@ where
     })
 }
 
+/// Runs `work(thread, item)` on items of known sizes on `threads` threads,
+/// with at most `limit` of the items' sizes at work at once (an item
+/// bigger than that alone): the biggest first, and the smallest that fits
+/// while the biggest left waits for room. `thread` (0 to `threads - 1`)
+/// says which thread runs the item. Results go to `each` on the calling
+/// thread as they come, in no particular order, so they should be small;
+/// the first error stops the run.
+pub(crate) fn sized<T, W, E>(threads: usize, items: Vec<(usize, u64)>, limit: u64, work: W, mut each: E) -> Result<()>
+where
+    T: Send,
+    W: Fn(usize, usize) -> Result<T> + Sync,
+    E: FnMut(T) -> Result<()>,
+{
+    let mut items = items;
+    items.sort_by_key(|&(i, size)| (std::cmp::Reverse(size), i));
+    if threads <= 1 {
+        for (i, _) in items {
+            each(work(0, i)?)?;
+        }
+        return Ok(());
+    }
+    struct Queue {
+        left: VecDeque<(usize, u64)>,
+        used: u64,
+        stop: bool,
+    }
+    let queue = Mutex::new(Queue { left: items.into(), used: 0, stop: false });
+    let room = Condvar::new();
+    let (tx, rx) = channel::<Result<T>>();
+    std::thread::scope(|sc| {
+        for t in 0..threads {
+            let tx = tx.clone();
+            let (queue, room, work) = (&queue, &room, &work);
+            sc.spawn(move || {
+                loop {
+                    let (i, size) = {
+                        let mut q = queue.lock().unwrap();
+                        loop {
+                            if q.stop {
+                                return;
+                            }
+                            let used = q.used;
+                            let fits = |s: u64| used == 0 || used + s <= limit;
+                            let pick = match (q.left.front(), q.left.back()) {
+                                (None, _) => return,
+                                (Some(&(i, s)), _) if fits(s) => q.left.pop_front().map(|_| (i, s)),
+                                (_, Some(&(i, s))) if fits(s) => q.left.pop_back().map(|_| (i, s)),
+                                _ => None,
+                            };
+                            if let Some((i, s)) = pick {
+                                q.used += s;
+                                break (i, s);
+                            }
+                            q = room.wait(q).unwrap();
+                        }
+                    };
+                    let r = work(t, i);
+                    {
+                        let mut q = queue.lock().unwrap();
+                        q.used -= size;
+                        q.stop |= r.is_err();
+                    }
+                    room.notify_all();
+                    if tx.send(r).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut out = Ok(());
+        for r in rx.iter() {
+            if let Err(e) = r.and_then(&mut each) {
+                out = Err(e);
+                break;
+            }
+        }
+        if out.is_err() {
+            queue.lock().unwrap().stop = true;
+            room.notify_all();
+        }
+        out
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Error;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn sized_runs_each_item_once_within_the_limit() {
+        // sizes 1..=40, a limit of 50, and one item (999) over it
+        let mut items: Vec<(usize, u64)> = (1..=40).map(|i| (i, i as u64)).collect();
+        items.push((0, 999));
+        for threads in [1, 2, 4, 8] {
+            let (used, most) = (AtomicU64::new(0), AtomicU64::new(0));
+            let mut seen = Vec::new();
+            sized(
+                threads,
+                items.clone(),
+                50,
+                |t, i| {
+                    assert!(t < threads.max(1));
+                    let size = items.iter().find(|x| x.0 == i).unwrap().1;
+                    let now = used.fetch_add(size, Ordering::SeqCst) + size;
+                    most.fetch_max(if size > 50 { 0 } else { now }, Ordering::SeqCst);
+                    assert!(size <= 50 || now == size, "an item over the limit runs alone");
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    used.fetch_sub(size, Ordering::SeqCst);
+                    Ok(i)
+                },
+                |i| {
+                    seen.push(i);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..=40).collect::<Vec<_>>(), "{threads} threads");
+            assert!(most.load(Ordering::SeqCst) <= 50, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn sized_stops_on_an_error() {
+        for threads in [1, 3] {
+            let items: Vec<(usize, u64)> = (0..100).map(|i| (i, 1)).collect();
+            let r = sized(
+                threads,
+                items,
+                10,
+                |_, i| if i == 7 { Err(Error::Invalid("seven".into())) } else { Ok(i) },
+                |_| Ok(()),
+            );
+            assert!(matches!(r, Err(Error::Invalid(m)) if m == "seven"));
+        }
+    }
 
     #[test]
     fn same_order_at_any_thread_count() {

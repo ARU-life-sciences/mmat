@@ -1,16 +1,18 @@
-//! FastGA's genome index (GIXmake), built in memory: the 40-mers that start
-//! or end at a (12,8) closed syncmer, on both strands, sorted, with those
-//! seen `freq` or more times dropped.
+//! FastGA's genome index (GIXmake): the 40-mers that start or end at a
+//! (12,8) closed syncmer, on both strands, sorted, with those seen `freq`
+//! or more times dropped.
 //!
-//! FastGA writes the index to disk. mmat keeps a bitmap of each genome's
-//! syncmers (one bit a base) and builds the index a group of parts at a
-//! time: each part is the 40-mers starting with one 4-mer, read from the
-//! genome where the bitmap says, and sorted.
+//! As FastGA does, mmat scans each genome once and keeps the index in
+//! parts by first 5-mer ([`PARTS`] of them), in memory up to a limit and beyond
+//! it in a temp file; each part is then sorted on its own. A part holds
+//! positions only (6 bytes each in the file), and its 40-mers are read
+//! from the genome again when it is sorted.
 
-use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use super::contig::Contig;
+use super::store::Store;
+use crate::mem::prefetch;
 use crate::{Genome, Result, par};
 
 /// FastGA's k-mer length.
@@ -23,6 +25,17 @@ const SOFF: u64 = 4;
 /// A reverse 40-mer needs this many bases before its syncmer's last s-mer
 /// (GIXmake's `KM4`).
 const KM4: u64 = KMER - 8;
+
+/// The index is in parts by the first 5 bases of each 40-mer. The seeds
+/// of a 40-mer come from 40-mers sharing at least its first 12 bases, so
+/// they are always in the same part.
+pub(crate) const PARTS: usize = 1 << 10;
+
+/// The part of an index entry: its first 5 bases.
+#[cfg(test)]
+fn part_of(entry: u128) -> usize {
+    (entry >> (48 + 70)) as usize
+}
 
 /// GIXmake's `hash`: a shuffle of the 256 4-mers, used to order s-mers.
 const HASH: [u32; 256] = {
@@ -98,20 +111,6 @@ impl Packing {
     }
 }
 
-/// A genome's syncmers: one bit a base, set where a syncmer starts, each
-/// contig's bits from a new word.
-pub(crate) struct Syncmers {
-    bits: Vec<u64>,
-    /// each contig's first word in `bits`
-    word: Vec<usize>,
-    /// how many index entries (40-mers) start with each 4-mer
-    pub per_byte: [u64; 256],
-    /// the work, in stretches of about 4 Mb (parts of a long contig, or
-    /// runs of short ones), and the entries of each by first 4-mer
-    items: Vec<Vec<Span>>,
-    item_bytes: Vec<[u64; 256]>,
-}
-
 /// Syncmers starting at `lo..hi` of contig `ci`.
 #[derive(Clone, Copy, Debug)]
 struct Span {
@@ -120,13 +119,12 @@ struct Span {
     hi: u64,
 }
 
-/// The size of a stretch of work, in bases (a multiple of 64, so that
-/// stretches of a contig have bitmap words of their own).
+/// The size of a stretch of work, in bases.
 const STRETCH: u64 = 1 << 22;
 
-/// Contigs cut into stretches of work of `size` bases.
+/// Contigs cut into stretches of work of about `stretch` bases: parts of a
+/// long contig, or runs of short ones.
 fn stretches(contigs: &[Contig], stretch: u64) -> Vec<Vec<Span>> {
-    debug_assert!(stretch.is_multiple_of(64));
     let mut out = Vec::new();
     let (mut cur, mut size) = (Vec::new(), 0);
     for (ci, c) in contigs.iter().enumerate() {
@@ -148,178 +146,122 @@ fn stretches(contigs: &[Contig], stretch: u64) -> Vec<Vec<Span>> {
     out
 }
 
-impl Syncmers {
-    /// Finds every syncmer of a genome, on all threads.
-    pub(crate) fn find(g: &Genome, contigs: &[Contig], threads: usize) -> Result<Syncmers> {
-        Syncmers::find_in(g, contigs, threads, STRETCH)
-    }
+/// A thread hands the positions of a part to the store this many at a
+/// time.
+const FLUSH: usize = 1 << 12;
 
-    fn find_in(g: &Genome, contigs: &[Contig], threads: usize, stretch: u64) -> Result<Syncmers> {
-        let items = stretches(contigs, stretch);
-        let mut s = Syncmers {
-            bits: Vec::new(),
-            word: vec![0; contigs.len()],
-            per_byte: [0; 256],
-            item_bytes: Vec::with_capacity(items.len()),
-            items: Vec::new(),
-        };
-        par::ordered(
-            threads,
-            items.iter(),
-            || (),
-            |_, spans| {
-                let mut bits = Vec::new();
-                let mut per_byte = [0u64; 256];
-                for sp in spans {
-                    let c = &contigs[sp.ci];
-                    let at = bits.len();
-                    bits.resize(at + (sp.hi.div_ceil(64) - sp.lo / 64) as usize, 0);
-                    let end = (sp.hi + TMER - 1).min(c.len);
-                    let w = g.words(c.seq as usize);
-                    let codes = (c.start + sp.lo..c.start + end)
-                        .map(|p| ((w[(p / 32) as usize] >> (62 - 2 * (p % 32))) & 3) as u8);
-                    scan_contig(c.len, sp.lo, codes, |j, fwd, rev| {
-                        let k = j - sp.lo;
-                        bits[at + (k / 64) as usize] |= 1 << (k % 64);
-                        if let Some(b) = fwd {
-                            per_byte[b as usize] += 1;
-                        }
-                        if let Some(b) = rev {
-                            per_byte[b as usize] += 1;
-                        }
-                    });
-                }
-                Ok((bits, per_byte))
-            },
-            |(mut bits, per_byte)| {
-                let i = s.item_bytes.len();
-                let mut at = s.bits.len();
-                for sp in &items[i] {
-                    if sp.lo == 0 {
-                        s.word[sp.ci] = at;
+/// Scans a genome on all threads and puts the positions of its index
+/// entries (`pack`) in `parts`, [`PARTS`] buckets by the first 5 bases of
+/// each 40-mer.
+pub(crate) fn scan_index(g: &Genome, contigs: &[Contig], pack: Packing, threads: usize, parts: &Store<u64>) -> Result<()> {
+    scan_index_in(g, contigs, pack, threads, parts, STRETCH)
+}
+
+fn scan_index_in(
+    g: &Genome,
+    contigs: &[Contig],
+    pack: Packing,
+    threads: usize,
+    parts: &Store<u64>,
+    stretch: u64,
+) -> Result<()> {
+    // the stretches are about the same size, and each gives nothing back
+    let items = stretches(contigs, stretch);
+    let window = items.len().div_ceil(threads);
+    par::ordered_window(
+        threads,
+        window,
+        items.into_iter(),
+        || (0..PARTS).map(|_| Vec::with_capacity(FLUSH)).collect::<Vec<Vec<u64>>>(),
+        |bufs, spans| {
+            let mut failed = None;
+            for sp in &spans {
+                let c = &contigs[sp.ci];
+                let end = (sp.hi + TMER - 1).min(c.len);
+                let w = g.words(c.seq as usize);
+                let codes = (c.start + sp.lo..c.start + end).map(|p| ((w[(p / 32) as usize] >> (62 - 2 * (p % 32))) & 3) as u8);
+                let ci = sp.ci as u32;
+                let mut put = |b: u16, x: u64| {
+                    let buf = &mut bufs[b as usize];
+                    buf.push(x);
+                    if buf.len() >= FLUSH
+                        && let Err(e) = parts.put(b as usize, std::mem::replace(buf, Vec::with_capacity(FLUSH)))
+                    {
+                        failed.get_or_insert(e);
                     }
-                    at += (sp.hi.div_ceil(64) - sp.lo / 64) as usize;
-                }
-                s.bits.append(&mut bits);
-                for (a, b) in s.per_byte.iter_mut().zip(per_byte) {
-                    *a += b;
-                }
-                s.item_bytes.push(per_byte);
-                Ok(true)
-            },
-        )?;
-        s.items = items;
-        Ok(s)
-    }
-
-    /// How many index entries start with a 4-mer in `bytes`.
-    pub(crate) fn entries_in(&self, bytes: Range<usize>) -> usize {
-        self.per_byte[bytes].iter().sum::<u64>() as usize
-    }
-
-    /// Puts the index entries whose 40-mers start with a 4-mer in `bytes`
-    /// in `arena`, by that 4-mer (where each starts is returned, and the
-    /// end), each in position order: each 40-mer in the top 80 bits, its
-    /// position (`pack`) in the low 48. Each stretch of work fills its own
-    /// slice of each part.
-    pub(crate) fn entries(
-        &self,
-        g: &Genome,
-        contigs: &[Contig],
-        pack: Packing,
-        bytes: Range<usize>,
-        threads: usize,
-        arena: &mut Vec<u128>,
-    ) -> Result<Vec<usize>> {
-        let np = bytes.len();
-        let total = self.entries_in(bytes.clone());
-        arena.clear();
-        arena.reserve(total);
-        let mut bounds = vec![0usize];
-        let mut slices: Vec<Vec<&mut [MaybeUninit<u128>]>> = (0..self.items.len()).map(|_| Vec::with_capacity(np)).collect();
-        {
-            let mut rest = &mut arena.spare_capacity_mut()[..total];
-            for b in bytes.clone() {
-                for (ii, n) in self.item_bytes.iter().enumerate() {
-                    let (head, tail) = std::mem::take(&mut rest).split_at_mut(n[b] as usize);
-                    slices[ii].push(head);
-                    rest = tail;
-                }
-                bounds.push(bounds.last().unwrap() + self.per_byte[b] as usize);
-            }
-        }
-        par::ordered(
-            threads,
-            self.items.iter().zip(slices),
-            || (),
-            |_, (spans, mut parts)| {
-                let mut at = vec![0usize; np];
-                let mut put = |b: usize, x: u128| {
-                    let i = b - bytes.start;
-                    parts[i][at[i]].write(x);
-                    at[i] += 1;
                 };
-                for sp in spans {
-                    let c = &contigs[sp.ci];
-                    let seq = c.seq as usize;
-                    let words = g.words(seq);
-                    // the 4-mer at contig position p, from the packed words
-                    let four = |p: u64| {
-                        let p = c.start + p;
-                        let (w, s) = ((p / 32) as usize, 2 * (p % 32) as u32);
-                        let x = if s <= 56 { words[w] << s } else { words[w] << s | words[w + 1] >> (64 - s) };
-                        (x >> 56) as usize
-                    };
-                    let w0 = self.word[sp.ci] + (sp.lo / 64) as usize;
-                    let nw = (sp.hi.div_ceil(64) - sp.lo / 64) as usize;
-                    for (wi, &w) in self.bits[w0..w0 + nw].iter().enumerate() {
-                        let mut w = w;
-                        while w != 0 {
-                            let j = sp.lo + wi as u64 * 64 + w.trailing_zeros() as u64;
-                            w &= w - 1;
-                            if j + KMER <= c.len {
-                                let b = four(j);
-                                if bytes.contains(&b) {
-                                    let k = kmer40(g, seq, c.start + j);
-                                    put(b, k << 48 | pack.post(sp.ci as u32, j, false) as u128);
-                                }
-                            }
-                            if j + SOFF >= KM4 {
-                                let b = RC4[four(j + 8)] as usize;
-                                if bytes.contains(&b) {
-                                    let k = rc40(kmer40(g, seq, c.start + j + TMER - KMER));
-                                    put(b, k << 48 | pack.post(sp.ci as u32, j, true) as u128);
-                                }
-                            }
-                        }
+                scan_contig(c.len, sp.lo, codes, |j, fwd, rev| {
+                    if let Some(b) = fwd {
+                        put(b, pack.post(ci, j, false));
                     }
+                    if let Some(b) = rev {
+                        put(b, pack.post(ci, j, true));
+                    }
+                });
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            // the rest, so that nothing stays behind in a thread
+            for (b, buf) in bufs.iter_mut().enumerate() {
+                if !buf.is_empty() {
+                    parts.put(b, std::mem::replace(buf, Vec::with_capacity(FLUSH)))?;
                 }
-                // every slot must be written before the arena is read
-                if at.iter().zip(&parts).any(|(a, p)| *a != p.len()) {
-                    return Err(crate::Error::Invalid("index entries miscounted (a bug in mmat)".into()));
-                }
-                Ok(())
-            },
-            |()| Ok(true),
-        )?;
-        // SAFETY: the check above found each slot of 0..total written once
-        unsafe { arena.set_len(total) };
-        Ok(bounds)
-    }
+            }
+            Ok(())
+        },
+        |()| Ok(true),
+    )?;
+    Ok(())
+}
+
+/// Takes the positions of part `b` from `parts` as index entries: each
+/// position's 40-mer, read from the genome, in the top 80 bits and the
+/// position in the low 48.
+pub(crate) fn entries(g: &Genome, contigs: &[Contig], pack: Packing, parts: &Store<u64>, b: usize) -> Result<Vec<u128>> {
+    // where a position's 40-mer starts: the reads are far apart in the
+    // genome, so each would miss the cache; they are started this many
+    // positions ahead
+    const AHEAD: usize = 32;
+    let at = |p: u64| {
+        let c = &contigs[pack.ctg(p) as usize];
+        let at = c.start + pack.start(p) - if pack.rc(p) { KMER - TMER } else { 0 };
+        (c.seq as usize, at)
+    };
+    let mut out = Vec::with_capacity(parts.len(b));
+    parts.take_each(b, |posts| {
+        for (i, &p) in posts.iter().enumerate() {
+            if let Some(&q) = posts.get(i + AHEAD) {
+                let (seq, x) = at(q);
+                let w = g.words(seq);
+                prefetch(&w[(x / 32) as usize]);
+                prefetch(&w[((x + KMER - 1) / 32) as usize]);
+            }
+            let (seq, x) = at(p);
+            let k = kmer40(g, seq, x);
+            out.push((if pack.rc(p) { rc40(k) } else { k }) << 48 | p as u128);
+        }
+    })?;
+    Ok(out)
 }
 
 /// Finds the syncmers starting at `lo` or after in a contig of `len`
 /// bases (its two-bit codes from `lo` in `codes`), as GIXmake's
 /// `scan_thread` does, and calls `hit(start, forward, reverse)` for each:
-/// `forward` and `reverse` are the first 4-mers of its 40-mers on each
-/// strand, where the contig has room for them.
+/// `forward` and `reverse` are the first 5 bases of its 40-mers on each
+/// strand (their parts), where the contig has room for them.
 ///
 /// An s-mer's order value is the smaller of two hashes: of its two 4-mers,
 /// and of the reverse complements of the two (each in place, not the
 /// s-mer's reverse complement). A 12-mer is a syncmer when its first
 /// s-mer's value is at most those of the three inside it, or its last
 /// s-mer's value is at most those of the other four.
-pub(crate) fn scan_contig(len: u64, lo: u64, codes: impl Iterator<Item = u8>, mut hit: impl FnMut(u64, Option<u8>, Option<u8>)) {
+pub(crate) fn scan_contig(
+    len: u64,
+    lo: u64,
+    codes: impl Iterator<Item = u8>,
+    mut hit: impl FnMut(u64, Option<u16>, Option<u16>),
+) {
     if len < TMER {
         return;
     }
@@ -347,8 +289,12 @@ pub(crate) fn scan_contig(len: u64, lo: u64, codes: impl Iterator<Item = u8>, mu
             continue;
         }
         let j = i - SOFF;
-        let fwd = (j + KMER <= len).then_some(first[(j & 7) as usize]);
-        let rev = (i >= KM4).then_some(RC4[lo8]);
+        // forward: bases j..j+4, then j+4 (the last of the s-mer at j+1);
+        // reverse: the complements of j+11 down to j+8, then of j+7 (the
+        // last of the s-mer's first 4-mer)
+        let fwd = (j + KMER <= len)
+            .then(|| (first[(j & 7) as usize] as u16) << 2 | (first[((j + 1) & 7) as usize] & 3) as u16);
+        let rev = (i >= KM4).then(|| (RC4[lo8] as u16) << 2 | (3 - (hi & 3)) as u16);
         hit(j, fwd, rev);
     }
 }
@@ -528,9 +474,9 @@ mod tests {
         assert!(p.post(0, 5, false) < p.post(0, 5, true) && p.post(0, 999, true) < p.post(1, 0, false));
     }
 
-    /// Each entry's 40-mer is what the genome has there: forward from the
-    /// syncmer, or reversed from 40 bases before its end; and stretches of
-    /// work find what one scan of each contig does.
+    /// Each position goes to the part of its 40-mer's first 5 bases
+    /// (forward from the syncmer, or reversed from 40 bases before its
+    /// end), and stretches of work find what one scan of each contig does.
     #[test]
     fn entries_hold_their_kmers() {
         let mut x = 12345u64;
@@ -563,31 +509,20 @@ mod tests {
             });
         }
         want.sort_unstable();
-        for stretch in [64, 128, 640, STRETCH] {
-            let sy = Syncmers::find_in(&g, &c, 3, stretch).unwrap();
-            let mut arena = Vec::new();
-            let bounds = sy.entries(&g, &c, p, 0..256, 3, &mut arena).unwrap();
-            assert_eq!(bounds.len(), 257);
+        // stretches of any size, and the parts in memory or spilled
+        for (stretch, limit) in [(64, 1 << 30), (100, 4096), (640, 1 << 30), (STRETCH, 0)] {
+            let parts = Store::new("test", PARTS, limit, &std::env::temp_dir());
+            scan_index_in(&g, &c, p, 3, &parts, stretch).unwrap();
             let mut got = Vec::new();
-            for b in 0..256 {
-                for &k in &arena[bounds[b]..bounds[b + 1]] {
-                    let (post, kmer) = ((k & 0xffff_ffff_ffff) as u64, k >> 48);
-                    assert_eq!((kmer >> 72) as usize, b);
-                    let (ci, j) = (p.ctg(post) as usize, p.start(post));
-                    let at = c[ci].start + j;
-                    let seqi = c[ci].seq as usize;
-                    let kmer_there =
-                        if p.rc(post) { rc40(kmer40(&g, seqi, at + TMER - KMER)) } else { kmer40(&g, seqi, at) };
-                    assert_eq!(kmer, kmer_there);
-                    got.push((b as u8, post));
+            for b in 0..PARTS {
+                for k in entries(&g, &c, p, &parts, b).unwrap() {
+                    assert_eq!(part_of(k), b);
+                    got.push((b as u16, post(k)));
                 }
             }
             got.sort_unstable();
             assert_eq!(got, want, "stretch {stretch}");
-            // a part of the bytes only
-            let bounds = sy.entries(&g, &c, p, 40..90, 3, &mut arena).unwrap();
-            assert_eq!(bounds.last().copied(), Some(sy.entries_in(40..90)));
-            assert_eq!(arena.len(), sy.entries_in(40..90));
+            assert_eq!(parts.spilled() > 0, limit < 1 << 20, "stretch {stretch}");
         }
         assert!(want.len() > 1500, "{} entries", want.len());
     }

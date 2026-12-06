@@ -86,7 +86,9 @@ _P. rapae_ against _P. napi_ (`pieris`), ilPieNapi1.2 against itself (`napiself`
 `CASE/fastga.log`, and `s2/whole/napiself.log` for the self case. With itself, FastGA's seed count
 depends on its thread count, so run with 8 threads as its report was. `compare_counts.py` prints
 each number side by side and `N of M the same`; `counts/JOBID/` keeps mmat's report, `/usr/bin/time`
-output and, with `MMAT_TIMES=1`, its phase times and peak memory.
+output and, with `MMAT_TIMES=1`, its phase times, thread-seconds per step and peak memory. To time
+a change, give the binary before it as `REF_BIN=$PWD/bin/mmat-OLD`: each case runs it first on the
+same node (`CASE.ref.*`); nodes differ by up to 1.5x, so compare only within a job.
 
 `fastga_pairs.sh OUT.tsv module NAME=A.fa,B.fa ...` runs FastGA `-v` on any pairs (a single file for
 a genome with itself) and keeps each report as `NAME.log`. The test fixtures in `tests/data/align`

@@ -158,27 +158,39 @@ FastGA's. FastGA's source (v1.2) was read for every rule; what mattered beyond i
   1,922,581 on napi with itself. mmat makes them too, since in stage 3 they can also stop
   alignments (FastGA's self case aligns nothing across the main diagonal).
 
-**Decision (the user, 6 Dec 2026): seeds go to a temp file past a memory limit**, as FastGA keeps
-all of its seeds on disk, so that memory stays near FastGA's without making small runs write files.
-`--seed-memory` (default a quarter of a byte per base of the two genomes, at least 256 MB) and `-P`
-(default `$TMPDIR`); the file is unlinked as soon as it is made.
+**Decisions (the user, 6 Dec 2026): seeds go to a temp file past a memory limit**, as FastGA keeps
+all of its seeds on disk, so that memory stays near FastGA's without making small runs write files;
+**and the index is built in one scan of each genome and kept by part, also in a temp file past the
+limit** (as FastGA's index is on disk), rather than rescanning the genomes to save memory.
+`--memory` (default a quarter of a byte per base of the two genomes, at least 256 MB) holds half
+for the index and half for the seeds, and bounds the parts being sorted and the buckets being
+chained; `-P` (default `$TMPDIR`) for the temp files, which are unlinked as soon as they are made.
 
-Results (`bench/counts.sh`, job 81460, node-14-17, 8 threads): every number equal to FastGA's.
+Results (`bench/counts.sh`, job 86378, node-13-17, 8 threads): every number equal to FastGA's.
 
 | Pair | Seeds | Hits over 85 bp | mmat wall, peak memory | FastGA wall, peak memory |
 |---|---|---|---|---|
-| napi: ilPieNapi1.2 v ilPieNapi4.1 | 198,492,495 | 660,750 | 1:05, 1.46 GB | 2:25, 0.95 GB |
-| pieris: _P. rapae_ v _P. napi_ | 184,655,308 | 289,433 | 0:47, 1.30 GB | |
-| napiself: ilPieNapi1.2 with itself | 229,359,735 | 1,922,581 | 0:40, 1.97 GB | 2:05 (its own total), 1.5 GB (LSF) |
-| bats: _V. murinus_ v _P. auritus_ | 1,354,459,377 | 1,489,163 | 7:56, 6.17 GB | 7:46, 4.56 GB |
+| napi: ilPieNapi1.2 v ilPieNapi4.1 | 198,492,495 | 660,750 | 0:22, 1.12 GB | 2:25, 0.95 GB |
+| pieris: _P. rapae_ v _P. napi_ | 184,655,308 | 289,433 | 0:20, 0.95 GB | |
+| napiself: ilPieNapi1.2 with itself | 229,359,735 | 1,922,581 | 0:25, 0.92 GB | 2:05 (its own total), 1.5 GB (LSF) |
+| bats: _V. murinus_ v _P. auritus_ | 1,354,459,377 | 1,489,163 | 2:51, 3.89 GB | 7:46, 4.56 GB |
 
 FastGA's times include its alignments; its index and seed phases alone took 27 s for napi and 3:05
-for bats, so mmat is still slower at this stage. The first build kept every 40-mer's positions and
-every seed in memory: napi in 30.6 s, but 8.85 GB. The present one keeps a bitmap of each genome's
-syncmers (one bit a base) and builds the index a group of parts at a time from it, so each group
-rescans the syncmers: 56 groups for bats, 250 s of its 7:56. Tests: `tests/align.rs` checks every
-count against FastGA's on two small genomes cut from napi (`tests/data/align`), pairs both ways,
-with itself at 1, 2 and 4 threads, other `-f -c -s`, and with the seeds forced to the temp file.
+for bats. mmat's bats run spends 39 s scanning, 101 s on the parts (in thread-seconds: 123 reading
+the 40-mers back from the genome, 178 sorting, 185 merging) and 14 s chaining. How it got there:
+the first build kept every 40-mer and seed in memory (napi 30.6 s, 8.85 GB); the one the gate was
+first met with (c97536d) rescanned a bitmap of syncmers for each group of parts to save memory
+(bats 7:56, 6.17 GB). One scan into 1,024 parts by first 5 bases, with positions only on disk (6
+bytes) and the 40-mers read again from the genome with prefetches, brought bats to 2:24 (5.58 GB);
+holding the parts being worked on to half the memory limit, biggest first and then the smallest
+that fits, cost 18% of that on the bats (2:51, 3.89 GB, same node). The bats with everything in
+memory took 3:07 and 36.5 GB, against 3:12 and 5.7 GB with temp files on the node's NVMe `/tmp`
+(job 83237, one node), so writing the index and seeds out costs little there. Open: the parts phase
+of the bats keeps 8 threads busy only 60% of the time, probably because parts bigger than the limit
+(not yet measured) run alone; sorting and merging such a part on all threads would close most of
+the 18%. Tests: `tests/align.rs` checks every count against FastGA's on two small genomes cut from
+napi (`tests/data/align`), pairs both ways, with itself at 1, 2 and 4 threads, other `-f -c -s`,
+and with the index and seeds forced to temp files.
 
 ## Builds
 

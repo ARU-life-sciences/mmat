@@ -54,6 +54,12 @@ impl Frame {
 pub(crate) fn a_ctg(s: Placed) -> u32 {
     (s >> 100) as u32
 }
+
+/// The contig of the second genome a placed seed is in.
+#[inline]
+pub(crate) fn b_ctg(s: Placed) -> u32 {
+    (s >> 72) as u32 & ((1 << 28) - 1)
+}
 #[inline]
 fn pair(s: Placed) -> u64 {
     (s >> 72) as u64

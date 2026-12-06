@@ -88,12 +88,13 @@ struct AlignArgs {
     /// A seed this far past a chain starts a new one (FastGA -s)
     #[arg(short = 's', long, default_value_t = 1000, value_name = "BASES")]
     chain_break: u32,
-    /// Hold this much of the seeds in memory (e.g. 2G), and write the rest
-    /// to a temp file [default: a quarter of a byte per base of the
-    /// genomes, at least 256M]
+    /// Hold this much of the index and seeds in memory (e.g. 2G), and write
+    /// the rest to temp files; peak memory is about the genomes plus 1.5
+    /// times this [default: a quarter of a byte per base of the genomes, at
+    /// least 256M]
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    seed_memory: Option<u64>,
-    /// Directory for the temp file [default: $TMPDIR] (FastGA -P)
+    memory: Option<u64>,
+    /// Directory for the temp files [default: $TMPDIR] (FastGA -P)
     #[arg(short = 'P', long, value_name = "DIR")]
     temp_dir: Option<PathBuf>,
     /// Print FastGA's -v counts of seeds and chains, and no alignments
@@ -295,7 +296,7 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
         chain_min: a.chain_min,
         chain_break: a.chain_break,
         threads: a.common.threads,
-        seed_memory: a.seed_memory.unwrap_or(0),
+        memory: a.memory.unwrap_or(0),
         temp_dir: a.temp_dir.clone(),
     };
     let n = match &a.target {

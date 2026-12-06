@@ -93,6 +93,7 @@ mod alignment;
 pub mod blast;
 mod error;
 pub mod genome;
+mod mem;
 pub mod paf;
 mod par;
 pub mod search;
