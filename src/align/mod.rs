@@ -192,9 +192,26 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
     let mut raw = SelfRaw::new();
     // each part on one thread, as many at once as half the budget holds
     // (as index entries of 16 bytes)
-    let sizes = (0..index::PARTS)
+    let sizes: Vec<(usize, u64)> = (0..index::PARTS)
         .map(|p| (p, 16 * (sa.parts.len(p) + sb.as_ref().map_or(0, |s| s.parts.len(p))) as u64))
         .collect();
+    if clock.on {
+        // how unevenly the index falls into parts: a part bigger than a
+        // thread's share of the limit keeps others from running beside it
+        let mut by = sizes.iter().map(|x| x.1).collect::<Vec<_>>();
+        by.sort_unstable_by(|x, y| y.cmp(x));
+        let over: Vec<u64> = by.iter().copied().filter(|&x| x * threads as u64 > half).collect();
+        let mb = |x: u64| x as f64 / 1e6;
+        eprintln!(
+            "mmat: parts: limit {:.0} MB; largest {:?} MB; median {:.1} MB; {} over a thread's share, {:.0} MB of {:.0} MB",
+            mb(half),
+            by.iter().take(8).map(|&x| mb(x).round() as u64).collect::<Vec<_>>(),
+            mb(by[by.len() / 2]),
+            over.len(),
+            mb(over.iter().sum()),
+            mb(by.iter().sum())
+        );
+    }
     let mut spent = [Duration::ZERO; 3];
     par::sized(
         threads,

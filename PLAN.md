@@ -142,7 +142,8 @@ columns and no branches on the X-drop test (6.7 to 4.1 ns a cell; tested against
 report gives up to its alignments: each genome's index (40-mers kept and dropped, with their
 positions), the seeds (number, average length, per position) and the chains ("Total hits over
 85bp"). The code is `src/align/` (the module doc describes the method); `-f`, `-c` and `-s` are
-FastGA's. FastGA's source (v1.2) was read for every rule; what mattered beyond its README:
+FastGA's. FastGA's source (v1.2) was read for every rule; what mattered beyond its README (the
+bugs among these, with where they are in FastGA's source, are in `notes/fastga_review.md`):
 
 - FAtoGDB splits a sequence at every N or n; other letters that are not a, c, g or t read as a. A
   contig shorter than 12 has no k-mers.
@@ -186,11 +187,53 @@ holding the parts being worked on to half the memory limit, biggest first and th
 that fits, cost 18% of that on the bats (2:51, 3.89 GB, same node). The bats with everything in
 memory took 3:07 and 36.5 GB, against 3:12 and 5.7 GB with temp files on the node's NVMe `/tmp`
 (job 83237, one node), so writing the index and seeds out costs little there. Open: the parts phase
-of the bats keeps 8 threads busy only 60% of the time, probably because parts bigger than the limit
-(not yet measured) run alone; sorting and merging such a part on all threads would close most of
-the 18%. Tests: `tests/align.rs` checks every count against FastGA's on two small genomes cut from
+of the bats keeps 8 threads busy only 60% of the time. No part is over the limit (job 89530: the
+largest is 321 MB against 511 MB, the median 37 MB); the cause is that parts by first 5 bases are
+uneven, up to 9 times the median, so only one or two of the biggest fit beside each other. Giving
+such parts helper threads in proportion to their size (cut into pieces at 12-base panels, which
+seeds never cross) took the bats from 3:31 to 3:20 (parts 126 to 114 s) but raised peak memory by
+10% (bats) to 33% (napiself), so it was not kept (job 91972, one node; the patch is
+`bench/s2/helpers-1206.patch`). More, smaller parts (4,096 by 6 bases) would even the sizes out
+without helpers; not tried. `MMAT_TIMES=1` prints the part sizes. Tests: `tests/align.rs` checks every count against FastGA's on two small genomes cut from
 napi (`tests/data/align`), pairs both ways, with itself at 1, 2 and 4 threads, other `-f -c -s`,
 and with the index and seeds forced to temp files.
+
+## Stage 3: FastGA's aligner (plan, 6 Dec 2026)
+
+From a chain ("hit") to a PAF line, ported from FastGA v1.2. `notes/fastga_code_review.md` has the
+porting map (each step with FastGA's source lines), the constants, the PAF columns and the
+findings FG-05 to FG-20; FastGA's quirks that change output are copied, as in stage 2: the real
+filter is an A-span of 50 and diffs up to 0.35 of it, not `-l 100 -i .7` (FG-05); bucket edges move
+with the longest contig (FG-06); a self chain across the main diagonal is never aligned (FG-07)
+and leaves the previous end point in place (FG-08; for a thread's first, FastGA reads
+uninitialised memory, so mmat takes 0 and lists it as a divergence); of two identical alignments
+the first found is kept (FG-09). The gate compares PAFs sorted with `LC_ALL=C sort` (the line order
+depends on `-T`, FG-12) and reads FastGA's exit 1 with no alignments as an empty PAF (FG-13).
+
+Speed budget: FastGA's last phase (seed sort, chains, alignment, dedup, merge) took 1:49 for napi
+(308% CPU) and 4:17 for the bats (515%, 21:23 of CPU), and its PAF step 2 to 9 s. 2x faster than
+FastGA's 7:46 on the bats leaves mmat 3:53 in all, of which stage 2 now takes about 3:00, so the
+aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, each with its gate:
+
+1. Profile FastGA's last phase (perf, the v1.2 source build, napi and bats): how its time splits
+   between seed sorting, chaining, the waves, dedup and la_merge. Sets the budget per step.
+2. Align_Spec from f32 base frequencies (FG-19): every integer and all 2 x 32,768 TABLE and SCORE
+   entries equal to align.c's, through a C driver, in every bias bin.
+3. Local_Alignment with both waves, the short-path reruns and the complement flip: differential
+   fuzzing against the unmodified align.c (C driver; an LSF array), random and planted pairs at
+   0-35% divergence with indels, tube widths 1-128, borders, complement, ends of either sequence,
+   low complexity, Mb-long alignments. Gate: end points, diffs and trace equal on every case.
+4. The hit loop (tube conversion, 128-step windows, blocking, filter, end anti-diagonal, FG-07/08):
+   the per (A, B, strand) list of calls equal to an instrumented FastGA's
+   (`bench/s3/review/instr.patch`, extended) on the fixtures; `-v` "aln's" equal (a x b 129, a
+   with itself 837).
+5. Duplicate removal (both loops, entwine, fusion, BOX_ELIM): the same survivors on FastGA's own
+   dumped lists before removal (which also reach fusion, never seen in generated data); `-v`
+   "non-redundant / ave len" equal (106 / 1,465 and 512 / 812).
+6. PAF writer: equal to ALNtoPAF on FastGA's own .1aln.
+7. End to end: sorted PAF equal to FastGA's on the fixtures (both ways, each with itself, -t 1, 2,
+   4), the inputs of `bench/s3/review/repro_s3.sh`, then napi, pieris, napiself and the bats; then
+   wall time against FastGA's, its PAF step included.
 
 ## Builds
 

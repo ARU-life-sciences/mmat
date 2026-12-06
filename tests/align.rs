@@ -69,16 +69,20 @@ fn options_match_fastga() {
 fn spilled_seeds_count_the_same() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mmat-align-spill-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let opts = AlignOptions { threads: 2, memory: 4096, temp_dir: Some(dir.clone()), ..Default::default() };
     let ga = Genome::open(data("a.fa.gz")).unwrap();
     let gb = Genome::open(data("b.fa.gz")).unwrap();
-    let n = counts(&ga, Some(&gb), &opts).unwrap();
-    assert!(n.seeds_spilled > 10_000, "{} seeds spilled", n.seeds_spilled);
-    assert!(n.entries_spilled > 100_000, "{} entries spilled", n.entries_spilled);
-    assert_eq!(n.fastga_report(&opts), fastga()["pairT2"]);
-    let n = counts(&ga, None, &opts).unwrap();
-    assert!(n.seeds_spilled > 10_000);
-    assert_eq!(n.fastga_report(&opts), fastga()["selfaT2"]);
+    // 4 kB: every part over the memory limit, so each runs alone; 128 kB:
+    // parts of every size against it, run beside each other as they fit
+    for (t, memory) in [(2, 4096), (4, 4096), (4, 128 << 10)] {
+        let opts = AlignOptions { threads: t, memory, temp_dir: Some(dir.clone()), ..Default::default() };
+        let n = counts(&ga, Some(&gb), &opts).unwrap();
+        assert!(n.seeds_spilled > 10_000, "{} seeds spilled", n.seeds_spilled);
+        assert!(n.entries_spilled > 100_000, "{} entries spilled", n.entries_spilled);
+        assert_eq!(n.fastga_report(&opts), fastga()[&format!("pairT{t}")]);
+        let n = counts(&ga, None, &opts).unwrap();
+        assert!(n.seeds_spilled > 10_000);
+        assert_eq!(n.fastga_report(&opts), fastga()[&format!("selfaT{t}")]);
+    }
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "temp files left in {}", dir.display());
     std::fs::remove_dir(&dir).unwrap();
 }
