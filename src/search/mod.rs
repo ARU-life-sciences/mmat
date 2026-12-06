@@ -264,30 +264,69 @@ where
     F: FnMut(usize, Vec<Hit>) -> Result<()>,
 {
     let p = Prep::new(queries, genome, opts)?;
+    let per_query = prelim_stage(&p, genome, opts, false)?;
+    // the traceback stage, as BLAST runs it: per query strand and genome
+    // sequence, on the preliminary alignments from all of the sequence
+    let groups = per_query.into_iter().enumerate().flat_map(|(qi, mut list)| {
+        list.sort_by_key(|&(seq, ci, _)| (seq, ci));
+        let mut groups: Vec<(usize, usize, u32, Vec<Hsp>)> = Vec::new();
+        for (seq, ci, h) in list {
+            match groups.last_mut() {
+                Some(g) if (g.1, g.2) == (seq, ci) => g.3.push(h),
+                _ => groups.push((qi, seq, ci, vec![h])),
+            }
+        }
+        groups
+    });
+    let mut next = 0;
+    let mut found: Vec<(usize, Found)> = Vec::new();
+    par::ordered_window(
+        opts.threads,
+        16,
+        groups,
+        Worker::for_traceback,
+        |w, (qi, seq, ci, prelim)| Ok((qi, seq, w.traceback(&p, genome, seq, ci, prelim))),
+        |(qi, seq, fs)| {
+            while next < qi {
+                each(next, finish(&p, next, std::mem::take(&mut found), opts)?)?;
+                next += 1;
+            }
+            found.extend(fs.into_iter().map(|f| (seq, f)));
+            Ok(true)
+        },
+    )?;
+    while next < queries.len() {
+        each(next, finish(&p, next, std::mem::take(&mut found), opts)?)?;
+        next += 1;
+    }
+    Ok(())
+}
+
+/// The preliminary stage on every piece of the genome, on all threads: per
+/// query, its alignments by score only, each with its genome sequence and
+/// query strand, in genome order.
+fn prelim_stage(p: &Prep, genome: &Genome, opts: &SearchOptions, from_ends: bool) -> Result<Vec<Vec<(usize, u32, Hsp)>>> {
     let chunks = (0..genome.len()).flat_map(|s| {
         let n = genome.seq_len(s);
         (0..n.div_ceil(CHUNK)).map(move |k| Chunk { seq: s, start: k * CHUNK, end: ((k + 1) * CHUNK).min(n) })
     });
-    let mut per_query: Vec<Vec<(usize, Found)>> = (0..queries.len()).map(|_| Vec::new()).collect();
+    let mut per_query: Vec<Vec<(usize, u32, Hsp)>> = (0..p.ctx.len() / 2).map(|_| Vec::new()).collect();
     // every result is kept to the end anyway, so many chunks may be in
     // flight: a chunk dense in repeats then holds up no other thread
     par::ordered_window(
         opts.threads,
         256,
         chunks,
-        || Worker::new(&p),
-        |w, c| Ok((c.seq, w.run(&p, genome, c))),
+        || Worker::new(p),
+        |w, c| Ok((c.seq, w.run_prelim(p, genome, c, from_ends))),
         |(seq, found)| {
-            for f in found {
-                per_query[p.ctx[f.ctx as usize].query].push((seq, f));
+            for (ci, h) in found {
+                per_query[p.ctx[ci as usize].query].push((seq, ci, h));
             }
             Ok(true)
         },
     )?;
-    for (qi, list) in per_query.into_iter().enumerate() {
-        each(qi, finish(&p, qi, list, opts)?)?;
-    }
-    Ok(())
+    Ok(per_query)
 }
 
 /// Where a query goes in the genome, from [`place`].
@@ -314,24 +353,7 @@ where
     F: FnMut(usize, Placement) -> Result<()>,
 {
     let p = Prep::new(queries, genome, opts)?;
-    let chunks = (0..genome.len()).flat_map(|s| {
-        let n = genome.seq_len(s);
-        (0..n.div_ceil(CHUNK)).map(move |k| Chunk { seq: s, start: k * CHUNK, end: ((k + 1) * CHUNK).min(n) })
-    });
-    let mut per_query: Vec<Vec<(usize, u32, Hsp)>> = (0..queries.len()).map(|_| Vec::new()).collect();
-    par::ordered_window(
-        opts.threads,
-        256,
-        chunks,
-        || Worker::new(&p),
-        |w, c| Ok((c.seq, w.run_prelim(&p, genome, c))),
-        |(seq, found)| {
-            for (ci, h) in found {
-                per_query[p.ctx[ci as usize].query].push((seq, ci, h));
-            }
-            Ok(true)
-        },
-    )?;
+    let per_query = prelim_stage(&p, genome, opts, true)?;
     par::ordered(
         opts.threads,
         per_query.into_iter().enumerate(),
@@ -472,39 +494,19 @@ fn evalue_cmp(a: f64, b: f64) -> std::cmp::Ordering {
     if a < 1.0e-180 && b < 1.0e-180 { std::cmp::Ordering::Equal } else { a.total_cmp(&b) }
 }
 
-/// One query's alignments from all pieces of the genome to hits: the
-/// clean-up repeated across pieces, e-values, the order of
-/// [`search`].
+/// One query's alignments, per genome sequence, to hits: e-values, the
+/// cut-off, and the order of [`search`].
 fn finish(p: &Prep, qi: usize, list: Vec<(usize, Found)>, opts: &SearchOptions) -> Result<Vec<Hit>> {
     let mut subjects: Vec<Vec<Hit>> = Vec::new();
     let mut it = list.into_iter().peekable();
     while let Some((seq, first)) = it.next() {
-        let mut strands: [Vec<Found>; 2] = [Vec::new(), Vec::new()];
-        strands[p.ctx[first.ctx as usize].minus as usize].push(first);
-        while let Some((_, f)) = it.next_if(|(s, _)| *s == seq) {
-            strands[p.ctx[f.ctx as usize].minus as usize].push(f);
-        }
         let mut kept: Vec<(f64, Found)> = Vec::new();
-        for fs in strands {
-            if fs.is_empty() {
-                continue;
-            }
-            let (mut fs, _) = engine::purge_common(fs, true, |_, _, _, _| {});
-            fs.sort_by(engine::score_cmp);
-            let mut done: BoxIndex<Found> = BoxIndex::new();
-            for f in fs {
-                if !done.contains_any(&f, p.min_diag_sep) {
-                    done.push(f);
-                }
-            }
-            for f in done.into_vec() {
-                let ctx = &p.ctx[f.ctx as usize];
-                // BLAST rounds odd scores down to even for the e-value only
-                // (round_down, for match scores 2 and 3)
-                let evalue = p.kbp_gap.evalue(f.score & !1, ctx.searchsp);
-                if evalue <= opts.evalue {
-                    kept.push((evalue, f));
-                }
+        for f in std::iter::once(first).chain(std::iter::from_fn(|| it.next_if(|(s, _)| *s == seq).map(|(_, f)| f))) {
+            // BLAST rounds odd scores down to even for the e-value only
+            // (round_down, for match scores 2 and 3)
+            let evalue = p.kbp_gap.evalue(f.score & !1, p.ctx[f.ctx as usize].searchsp);
+            if evalue <= opts.evalue {
+                kept.push((evalue, f));
             }
         }
         if kept.is_empty() {
@@ -591,6 +593,66 @@ mod tests {
             })
             .unwrap();
             assert!(found, "{threads} threads");
+        }
+    }
+
+    /// Regression: alignments found from different pieces were traced
+    /// apart, so where a weaker one's traceback ran into a better one
+    /// across a piece's edge, it was dropped rather than cut back and
+    /// rescored as BLAST does (9 lines of the 2,000-piece comparison, all
+    /// at piece edges). One of them: P. rapae LR990593.1:9555001-9556000
+    /// against P. napi FR997716.1:9436885-9437484 (ilPieNapi1.2), where
+    /// blastn finds query 613-704 at 9437120-9437207 beside a better hit
+    /// at 9437263-9437355, and a piece started at 9437184.
+    const EDGE_QUERY: &str = concat!(
+        "TCGAATTAACGAGAGTCGACTgtaattactataatttaattttccctAAGATGACGGTATGCACTGGCGACTTTTGACGCATTaagttattatctaaata",
+        "tatataaatgacgtgtcacgttgtttgtccgctatggactcctaaactaccgaactaATGTCAATGAAATTTGCACACCAAAGTGGTTCTTTGTTCAAAT",
+        "TGTGGTTTTTGGTGAAATTGTAAACAGGTTGTCCACAAcatgataataacaataacaaatgaaataatcatGATGGAGTCGACCGAGTGATCGGTAATAA",
+        "CTGAGAGCATGGAAATtccttgttttgttttattgtaaatggttaggttaggttagtattgTTGCCTTTAGGAAACTCGTTAAACGTTTCGCTTACTCAC",
+        "TTGTCTGACGGAATTTTAGCGACTTGATagaatctttaattaactgccTATGGATTCAAACAACGCTCTGATTAAACTACTTTACTgcaacatatataaa",
+        "attctttcgTTCCCATACTCCTCTGAAATGGCTCGACcaattcttatgaaattttttatgcatatttattAAGGTGTGAGAATAGGCTGTCTATCTTTCG",
+        "CACccaaaaaagtttttcttattttattatgatacagcatacaaaaatacatacatccCTTAATTGTCACCCCCTTAAAAAGTAAcccctattttaattt",
+        "gttaattacttGAACTGGGAGGTTTTCTGGAGAAAAATTCTCAGAACAACCTACCGAATAGTGTCTGGGGtggcatagcaaaatgttccatgttggtatg",
+        "tactaactGAAAAGGTAGGCATttaggagaaacgaagttcgtgGAGGCAGCTAGTctctatatatttgtatagatattttattcagaGTTGTTCAGGTCG",
+        "GTATGACGAATAATCTTATCAGAATTGCAGAACGGTATCGTGACCTAGGTGAATGTCGATGTTATTTATACTACTACTGTTTTCTTTGTTGtatacaaat",
+    );
+    const EDGE_GENOME: &str = concat!(
+        "GTGTCACCATCACTGGGGCTATACAAAACGTGTACGCCGCTAGACAGCAGTTGGTGGTGAGTTTTTAGTCTaccctttttatattttaggtgCCTAAATA",
+        "TGTCTACCCTCCAGTTTGTAAGAGGCAATatcatttcataattaatgCTAGGTGTGTAGGGACACCTGTCATCGGCTACAAATTAGTGCGATGGCGTCAT",
+        "ACCCTTAAACGCGGTAAAGATCAGATATAAcgctataacaaaaaataggggttgatcgtagaggcgtgaaaattaagggttgtatgtatttttgtatgtt",
+        "gtatcagaaaaaaaaacaaaaaaaattatctaaaaatatttttttttggtgtggacaccccttatcacttaaaggtttgaaagatagatagtagccgatt",
+        "ctcagacttactgaatatgcataaatttcataagaatcggtcgagccgtttcggaggagtatgggaacgaacattgtgacacgagaattttatatataaa",
+        "ttttctaaattctcgagcttctaaatttacatttactgccggttctcaaatcaagggcttGGAACATACGAGAAGTGGCATAAAtctctccgtcactctt",
+    );
+
+    /// The genome window in Ns, with the same hits wherever the second
+    /// piece starts in it.
+    #[test]
+    fn hits_do_not_depend_on_where_pieces_start() {
+        let queries = Genome::from_seqs([("q", EDGE_QUERY)]);
+        let hits_at = |at: usize| {
+            let mut chr = "N".repeat(at);
+            chr.push_str(EDGE_GENOME);
+            chr.push_str(&"N".repeat(2 * CHUNK as usize - chr.len()));
+            let genome = Genome::from_seqs([("chr", chr.as_str())]);
+            let mut out = Vec::new();
+            search(&queries, &genome, &SearchOptions { evalue: 1e-10, threads: 2, ..Default::default() }, |_, hits| {
+                for mut h in hits {
+                    h.aln.target.start -= at as u64;
+                    h.aln.target.end -= at as u64;
+                    out.push(h);
+                }
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        let alone = hits_at(CHUNK as usize / 2);
+        let spans: Vec<_> = alone.iter().map(|h| (h.aln.query.start, h.aln.query.end, h.aln.target.start, h.aln.target.end, h.score)).collect();
+        // blastn's two hits (minus strand; 0-based, in the window)
+        assert_eq!(spans, [(505, 599, 378, 471, 111), (612, 704, 235, 323, 83)]);
+        for edge in [0, 100, 200, 235, 299, 300, 323, 400, 600] {
+            assert_eq!(hits_at(CHUNK as usize - edge), alone, "piece edge {edge} letters into the window");
         }
     }
 

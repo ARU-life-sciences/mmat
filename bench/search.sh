@@ -6,7 +6,9 @@
 # the outputs with compare_search.py. Submit from the Lustre bench directory:
 #   bq -n 8 -m 24G -t 2h -J mmat_search -- /software/team301/mmat/bench/search.sh BINARY [REPS] [blast]
 # BINARY is a frozen copy of target/release/mmat; give 'blast' to rerun blastn (else reuse
-# query/blastn_dcmega.out, and time only mmat).
+# query/blastn_dcmega.out, and time only mmat). With REF=OTHER_BINARY in the environment, OTHER_BINARY
+# is timed too, before BINARY in each round (ref.N in times.tsv), and its output compared with
+# BINARY's (ref_vs_mmat in compare.tsv).
 set -uo pipefail
 export TMPDIR=/tmp
 H=/lustre/scratch122/tol/teams/blaxter/users/mb39/mmat/bench
@@ -36,9 +38,12 @@ timed() {
   echo -e "$name\texit $rc\twall $wall\tcpu_s $cpu\tmaxrss_GB $mem" | tee -a $O/times.tsv >&2
 }
 
+REF=${REF:-}
 for r in $(seq $R); do
+  [ -n "$REF" ] && timed ref.$r $REF search -e 1e-10 -t $T $Q/queries.fa $G > $W/ref.out
   timed mmat.$r $M search -e 1e-10 -t $T $Q/queries.fa $G > $W/mmat.out
 done
+[ -n "$REF" ] && echo "ref $REF ($($REF --version))" >> $O/env.txt
 B=$Q/blastn_dcmega.out
 if [ "$RUN_BLAST" = blast ]; then
   zcat $G > $W/B.fa
@@ -57,4 +62,8 @@ else
   cp $W/mmat.out $O/mmat.out   # kept to look into the differences
 fi
 python3 -I $HERE/compare_search.py $W/mmat.out $B $Q/queries.fa >> $O/compare.tsv 2> $O/differences.txt
+if [ -n "$REF" ]; then
+  cmp -s $W/ref.out $W/mmat.out && echo -e "ref_vs_mmat\tidentical" >> $O/compare.tsv \
+    || echo -e "ref_vs_mmat\tdiffer" >> $O/compare.tsv
+fi
 cat $O/compare.tsv

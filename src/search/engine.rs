@@ -1,7 +1,9 @@
-//! The search of one piece of the genome: seeds, two hits on a diagonal,
-//! ungapped extension, then BLAST's preliminary gapped stage, traceback and
-//! clean-up (`BLAST_GetGappedScore`, `Blast_TracebackFromHSPList`), for
-//! every query strand at once.
+//! The search proper. Each piece of the genome is searched for every
+//! query strand at once: seeds, two hits on a diagonal, ungapped extension
+//! and BLAST's preliminary gapped stage (`BLAST_GetGappedScore`). Then,
+//! as BLAST does, the traceback stage (`Blast_TracebackFromHSPList`) runs
+//! per query strand and genome sequence on the preliminary alignments from
+//! all of the sequence's pieces, reading the sequence where they lie.
 
 use std::cmp::Ordering;
 
@@ -21,7 +23,7 @@ pub(crate) struct Chunk {
 }
 
 /// An ungapped alignment that passed the gap trigger (`BlastInitHSP`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Init {
     ctx: u32,
     /// the word hit it came from (query strand, absolute subject)
@@ -47,6 +49,8 @@ pub(crate) struct Hsp {
     gq: i64,
     gs: i64,
     ops: Vec<(Edit, u32)>,
+    /// the ungapped alignment it was extended from
+    seed: Init,
 }
 
 /// A finished alignment of a query strand from one chunk.
@@ -76,6 +80,38 @@ impl Boxed for Found {
     fn b(&self) -> (i64, i64, i64, i64, i32) {
         (self.q0, self.q1, self.s0, self.s1, self.score)
     }
+}
+
+impl Boxed for Init {
+    fn b(&self) -> (i64, i64, i64, i64, i32) {
+        let (q0, s0) = (self.q0 as i64, self.s0 as i64);
+        (q0, q0 + self.len as i64, s0, s0 + self.len as i64, self.score)
+    }
+}
+
+/// `score_compare_match`, the order in which the preliminary gapped stage
+/// takes ungapped alignments: score down, subject start, length down,
+/// query start, then (where BLAST's sort leaves the order open) the word.
+fn seed_cmp(a: &Init, b: &Init) -> Ordering {
+    b.score.cmp(&a.score).then(a.s0.cmp(&b.s0)).then(b.len.cmp(&a.len)).then(a.q0.cmp(&b.q0)).then(a.so.cmp(&b.so))
+}
+
+/// One query strand's preliminary alignments against one genome sequence,
+/// from all its pieces, as one pass along the sequence would leave them:
+/// those whose ungapped alignment lies in a better alignment found from
+/// another piece are dropped (the containment test of `BLAST_GetGappedScore`,
+/// in its order), then, of alignments with a common end, all but the best
+/// (`blast_engine.c`, after the gapped stage). Within one piece the
+/// containment test was done already.
+pub(crate) fn join_pieces(p: &Prep, mut hs: Vec<Hsp>) -> Vec<Hsp> {
+    hs.sort_by(|a, b| seed_cmp(&a.seed, &b.seed));
+    let mut kept: BoxIndex<Hsp> = BoxIndex::new();
+    for h in hs {
+        if !kept.contains_any(&h.seed, p.min_diag_sep) {
+            kept.push(h);
+        }
+    }
+    purge_common(kept.into_vec(), true, |_, _, _, _| {}).0
 }
 
 /// `ScoreCompareHSPs`: score down, subject start up, subject end down,
@@ -387,6 +423,8 @@ pub(crate) struct Worker {
     off: u32,
     /// the subject around the chunk, as blastna
     subj: Vec<u8>,
+    /// for the traceback: the genome sequence and range `subj` holds
+    window: Option<(usize, i64, i64)>,
     inits: Vec<Init>,
     dp: Dp,
     ops_l: Vec<Edit>,
@@ -458,6 +496,7 @@ impl Worker {
             mask: (size - 1) as u32,
             off: size as u32,
             subj: Vec::new(),
+            window: None,
             inits: Vec::new(),
             dp: Dp::default(),
             ops_l: Vec::new(),
@@ -469,32 +508,26 @@ impl Worker {
         }
     }
 
-    /// Searches one chunk for every query strand.
-    pub fn run(&mut self, p: &Prep, genome: &Genome, c: Chunk) -> Vec<Found> {
-        let seq_len = genome.seq_len(c.seq);
-        let rs = c.start.saturating_sub(p.margin);
-        let re = (c.end + p.margin).min(seq_len);
-        self.subj.clear();
-        score::decode(genome, c.seq, rs, re, &mut self.subj);
-        self.inits.clear();
-        self.scan(p, &c, rs, seq_len);
-        let out = self.gapped(p, rs as i64, re as i64, seq_len as i64);
-        self.next_chunk(p, &c);
-        out
-    }
-
-    /// Searches one chunk as [`Worker::run`] does, up to the preliminary
+    /// Searches one chunk for every query strand up to the preliminary
     /// gapped stage: its alignments, by score only, with their query
-    /// strands.
-    pub fn run_prelim(&mut self, p: &Prep, genome: &Genome, c: Chunk) -> Vec<(u32, Hsp)> {
+    /// strands. With `from_ends` (for [`place`](super::place)) they are
+    /// extended from the ends of their ungapped alignments
+    /// ([`Worker::prelims`]) and those with a common end purged here;
+    /// without, as BLAST does, and left for [`join_pieces`].
+    pub fn run_prelim(&mut self, p: &Prep, genome: &Genome, c: Chunk, from_ends: bool) -> Vec<(u32, Hsp)> {
         let seq_len = genome.seq_len(c.seq);
         let rs = c.start.saturating_sub(p.margin);
         let re = (c.end + p.margin).min(seq_len);
         self.subj.clear();
+        self.window = None;
         score::decode(genome, c.seq, rs, re, &mut self.subj);
         self.inits.clear();
         self.scan(p, &c, rs, seq_len);
-        let out = self.prelims(p, rs as i64, re as i64, true).into_iter().flat_map(|(ci, hs)| hs.into_iter().map(move |h| (ci, h))).collect();
+        let mut out = Vec::new();
+        for (ci, hs) in self.prelims(p, rs as i64, re as i64, from_ends) {
+            let hs = if from_ends { purge_common(hs, true, |_, _, _, _| {}).0 } else { hs };
+            out.extend(hs.into_iter().map(|h| (ci, h)));
+        }
         self.next_chunk(p, &c);
         out
     }
@@ -510,30 +543,94 @@ impl Worker {
         }
     }
 
-    /// The traceback of one preliminary alignment of query strand `ci`
-    /// against genome sequence `seq`, as [`Worker::run`] would do it, from
-    /// just the part of the sequence the traceback can reach.
-    pub fn trace(&mut self, p: &Prep, genome: &Genome, seq: usize, ci: u32, h: Hsp) -> Option<Found> {
-        let seq_len = genome.seq_len(seq);
-        let ctx = &p.ctx[ci as usize];
-        let qlen = ctx.len as i64;
-        // a whole sequence below AdjustSubjectRange's 90,000 letters (it is
-        // inside one chunk), else the query and 3,000 letters of gaps on
-        // either side of wherever the traceback starts within h
-        let (rs, re) = if seq_len < 90_000 {
-            (0, seq_len)
-        } else {
-            ((h.s0 - qlen - 3100).max(0) as u64, ((h.s1 + qlen + 3100).max(0) as u64).min(seq_len))
-        };
+    /// Puts letters `s0 - pad .. s1 + pad` of genome sequence `seq` (all of
+    /// it if shorter than AdjustSubjectRange's 90,000 letters, which the
+    /// traceback then reads whole) in `subj`, unless it holds them already;
+    /// returns the range it holds.
+    fn load(&mut self, genome: &Genome, seq: usize, s0: i64, s1: i64, pad: i64) -> (i64, i64) {
+        let n = genome.seq_len(seq) as i64;
+        let (lo, hi) = if n < 90_000 { (0, n) } else { ((s0 - pad).max(0), (s1 + pad).min(n)) };
+        if let Some((s, a, b)) = self.window
+            && s == seq
+            && a <= lo
+            && hi <= b
+        {
+            return (a, b);
+        }
         self.subj.clear();
-        score::decode(genome, seq, rs, re, &mut self.subj);
+        score::decode(genome, seq, lo as u64, hi as u64, &mut self.subj);
+        self.window = Some((seq, lo, hi));
+        (lo, hi)
+    }
+
+    /// The traceback of one preliminary alignment of query strand `ci`
+    /// against genome sequence `seq`, alone.
+    pub fn trace(&mut self, p: &Prep, genome: &Genome, seq: usize, ci: u32, mut h: Hsp) -> Option<Found> {
+        let ctx = &p.ctx[ci as usize];
         let q = &p.seq[ctx.start..ctx.start + ctx.len];
-        let h = self.traceback(p, q, vec![h], rs as i64, re as i64, seq_len as i64).pop()?;
-        if h.score <= 0 || h.ops.is_empty() {
+        let seq_len = genome.seq_len(seq) as i64;
+        // the query and 3,000 letters of gaps on either side of wherever
+        // the traceback starts within h
+        let (rs, re) = self.load(genome, seq, h.s0, h.s1, ctx.len as i64 + 3100);
+        if !self.trace_one(p, q, &mut h, rs, re, seq_len) || h.score <= 0 || h.ops.is_empty() {
             return None;
         }
-        let cigar = self.cigar(q, rs as i64, &h);
+        let cigar = self.cigar(q, rs, &h);
         Some(Found { ctx: ci, q0: h.q0, q1: h.q1, s0: h.s0, s1: h.s1, score: h.score, cigar })
+    }
+
+    /// The traceback stage (`Blast_TracebackFromHSPList`) for query strand
+    /// `ci` against genome sequence `seq`, on its preliminary alignments
+    /// from every piece of the sequence: each, best first, unless an
+    /// alignment already found contains it, is redone with traceback; of
+    /// those with a common end, the worse are cut back to where the better
+    /// ends and rescored (`Blast_HSPReevaluateWithAmbiguitiesGapped`);
+    /// then those inside a better one are dropped.
+    pub fn traceback(&mut self, p: &Prep, genome: &Genome, seq: usize, ci: u32, prelim: Vec<Hsp>) -> Vec<Found> {
+        let ctx = &p.ctx[ci as usize];
+        let q = &p.seq[ctx.start..ctx.start + ctx.len];
+        let qlen = ctx.len as i64;
+        let seq_len = genome.seq_len(seq) as i64;
+        let sep = p.min_diag_sep;
+        let mut prelim = join_pieces(p, prelim);
+        prelim.sort_by(score_cmp);
+        let mut done: BoxIndex<Hsp> = BoxIndex::new();
+        for mut h in prelim {
+            if done.contains_any(&h, sep) {
+                continue;
+            }
+            let (rs, re) = self.load(genome, seq, h.s0, h.s1, qlen + 3100);
+            if self.trace_one(p, q, &mut h, rs, re, seq_len) {
+                done.push(h);
+            }
+        }
+        let (mut list, extras) = purge_common(done.into_vec(), false, cut_ops);
+        for mut h in extras {
+            // what is left of it, and room to extend that over exact
+            // matches to either end of the query
+            let (rs, _) = self.load(genome, seq, h.s0, h.s1, qlen + 1);
+            if reevaluate(&mut h, q, &self.subj, rs, ctx.cutoff, &p.scoring) {
+                list.push(h);
+            }
+        }
+        let (mut list, _) = purge_common(list, true, cut_ops);
+        list.sort_by(score_cmp);
+        let mut done: BoxIndex<Hsp> = BoxIndex::new();
+        for h in list {
+            if !done.contains_any(&h, sep) {
+                done.push(h);
+            }
+        }
+        let mut out = Vec::new();
+        for h in done.into_vec() {
+            if h.score <= 0 || h.ops.is_empty() {
+                continue;
+            }
+            let (rs, _) = self.load(genome, seq, h.s0, h.s1, 0);
+            let cigar = self.cigar(q, rs, &h);
+            out.push(Found { ctx: ci, q0: h.q0, q1: h.q1, s0: h.s0, s1: h.s1, score: h.score, cigar });
+        }
+        out
     }
 
     /// Scans the words starting in the chunk for pairs, after a warm-up
@@ -669,17 +766,9 @@ impl Worker {
     /// work, as most hits are not extended far.
     fn prelims(&mut self, p: &Prep, rs: i64, re: i64, from_ends: bool) -> Vec<(u32, Vec<Hsp>)> {
         let mut inits = std::mem::take(&mut self.inits);
-        // score_compare_match: score down, subject start, length down,
-        // query start (per query strand: containment is only within one)
-        inits.sort_unstable_by(|a, b| {
-            a.ctx
-                .cmp(&b.ctx)
-                .then(b.score.cmp(&a.score))
-                .then(a.s0.cmp(&b.s0))
-                .then(b.len.cmp(&a.len))
-                .then(a.q0.cmp(&b.q0))
-                .then(a.so.cmp(&b.so))
-        });
+        // per query strand (containment is only within one), in BLAST's
+        // order
+        inits.sort_unstable_by(|a, b| a.ctx.cmp(&b.ctx).then_with(|| seed_cmp(a, b)));
         let mut out = Vec::new();
         let sep = p.min_diag_sep;
         for group in inits.chunk_by(|a, b| a.ctx == b.ctx) {
@@ -688,8 +777,7 @@ impl Worker {
             let q = &p.seq[ctx.start..ctx.start + ctx.len];
             let mut prelim: BoxIndex<Hsp> = BoxIndex::new();
             for init in group {
-                let tmp = (init.q0 as i64, (init.q0 + init.len) as i64, init.s0 as i64, (init.s0 + init.len as u64) as i64, init.score);
-                if prelim.contains_any(&Tmp(tmp), sep) {
+                if prelim.contains_any(init, sep) {
                     continue;
                 }
                 let h = if from_ends { self.prelim_from_ends(p, ctx.len, q, init, rs, re) } else { self.prelim(p, ctx.len, q, init, rs, re) };
@@ -698,47 +786,10 @@ impl Worker {
                 }
             }
             if !prelim.is_empty() {
-                // blast_engine.c, after each subject chunk's gapped stage:
-                // of alignments with a common end, only the best is traced
-                let (kept, _) = purge_common(prelim.into_vec(), true, |_, _, _, _| {});
-                out.push((ci as u32, kept));
+                out.push((ci as u32, prelim.into_vec()));
             }
         }
         self.inits = inits;
-        out
-    }
-
-    fn gapped(&mut self, p: &Prep, rs: i64, re: i64, seq_len: i64) -> Vec<Found> {
-        let mut out = Vec::new();
-        let sep = p.min_diag_sep;
-        for (ci, prelim) in self.prelims(p, rs, re, false) {
-            let ci = ci as usize;
-            let ctx = &p.ctx[ci];
-            let q = &p.seq[ctx.start..ctx.start + ctx.len];
-            let traced = self.traceback(p, q, prelim, rs, re, seq_len);
-            let (kept, extras) = purge_common(traced, false, cut_ops);
-            let mut list = kept;
-            for mut h in extras {
-                if reevaluate(&mut h, q, &self.subj, rs, ctx.cutoff, &p.scoring) {
-                    list.push(h);
-                }
-            }
-            let (mut list, _) = purge_common(list, true, cut_ops);
-            list.sort_by(score_cmp);
-            let mut done: BoxIndex<Hsp> = BoxIndex::new();
-            for h in list {
-                if !done.contains_any(&h, sep) {
-                    done.push(h);
-                }
-            }
-            for h in done.into_vec() {
-                if h.score <= 0 || h.ops.is_empty() {
-                    continue;
-                }
-                let cigar = self.cigar(q, rs, &h);
-                out.push(Found { ctx: ci as u32, q0: h.q0, q1: h.q1, s0: h.s0, s1: h.s1, score: h.score, cigar });
-            }
-        }
         out
     }
 
@@ -761,7 +812,7 @@ impl Worker {
         let q_rev = p.strand_rev(init.ctx as usize);
         let Worker { dp, subj, .. } = self;
         let subj: &[u8] = subj;
-        let mut h = Hsp { q0: ql, q1: ql, s0: sl, s1: sl, score: 0, gq: qo, gs: so, ops: Vec::new() };
+        let mut h = Hsp { q0: ql, q1: ql, s0: sl, s1: sl, score: 0, gq: qo, gs: so, ops: Vec::new(), seed: *init };
         if ql < 0 || ql > qlen as i64 || sl < rs || sl > re {
             return h;
         }
@@ -810,82 +861,57 @@ impl Worker {
             gq: init.qo as i64,
             gs: init.so as i64,
             ops: Vec::new(),
+            seed: *init,
         }
     }
 
-    /// The traceback stage of `Blast_TracebackFromHSPList` for one query
-    /// strand: each preliminary alignment, best first, unless an alignment
-    /// already found contains it, is redone with traceback from a start
-    /// inside it (`BLAST_GappedAlignmentWithTraceback`).
-    fn traceback(&mut self, p: &Prep, q: &[u8], mut prelim: Vec<Hsp>, rs: i64, re: i64, seq_len: i64) -> Vec<Hsp> {
-        prelim.sort_by(score_cmp);
+    /// `BLAST_GappedAlignmentWithTraceback` for one preliminary alignment,
+    /// from a start inside it, on the subject in `subj` (letters `rs..re`
+    /// of a sequence of `seq_len`); false if no start is found.
+    fn trace_one(&mut self, p: &Prep, q: &[u8], h: &mut Hsp, rs: i64, re: i64, seq_len: i64) -> bool {
         let sc = &p.scoring;
         let qlen = q.len() as i64;
-        let mut done: BoxIndex<Hsp> = BoxIndex::new();
         let Worker { dp, subj, ops_l, ops_r, rev, .. } = self;
         let subj: &[u8] = subj;
-        for mut h in prelim {
-            if done.contains_any(&h, p.min_diag_sep) {
-                continue;
-            }
-            let (mut gq, mut gs) = (h.gq, h.gs);
-            align::start_nucl(q, subj, rs, h.q0, h.q1, h.s0, h.s1, &mut gq, &mut gs);
-            if gq < 0 || gq >= qlen || gs < rs || gs >= re {
-                continue;
-            }
-            // AdjustSubjectRange: at most the rest of the query plus 3,000
-            // letters of gaps on either side
-            let (mut lo, mut hi) = (rs, re);
-            if seq_len >= 90_000 {
-                lo = lo.max(gs - (gq + 3000));
-                hi = hi.min(gs + (qlen - gq + 3000));
-            }
-            let gsr = (gs - rs) as usize;
-            let gqu = gq as usize;
-            ops_l.clear();
-            ops_r.clear();
-            // B to the left: the subject backwards from the start letter
-            rev.clear();
-            rev.extend(subj[(lo - rs) as usize..=gsr].iter().rev());
-            let (left, pq_l, ps_l) = dp.traceback(
-                gqu + 1,
-                |i| q[gqu + 1 - i],
-                rev,
-                &sc.m,
-                sc.open,
-                sc.extend,
-                p.gap_x_final,
-                ops_l,
-            );
-            let n_r = (hi - gs - 1).max(0) as usize;
-            let (right, pq_r, ps_r) = dp.traceback(
-                (qlen - gq - 1) as usize,
-                |i| q[gqu + i],
-                &subj[gsr + 1..gsr + 1 + n_r],
-                &sc.m,
-                sc.open,
-                sc.extend,
-                p.gap_x_final,
-                ops_r,
-            );
-            h.q0 = gq - pq_l as i64 + 1;
-            h.s0 = gs - ps_l as i64 + 1;
-            h.q1 = gq + pq_r as i64 + 1;
-            h.s1 = gs + ps_r as i64 + 1;
-            h.score = left + right;
-            h.gq = gq;
-            h.gs = gs;
-            let mut ops: Vec<(Edit, u32)> = Vec::new();
-            for &e in ops_l.iter().chain(ops_r.iter().rev()) {
-                match ops.last_mut() {
-                    Some((op, n)) if *op == e => *n += 1,
-                    _ => ops.push((e, 1)),
-                }
-            }
-            h.ops = ops;
-            done.push(h);
+        let (mut gq, mut gs) = (h.gq, h.gs);
+        align::start_nucl(q, subj, rs, h.q0, h.q1, h.s0, h.s1, &mut gq, &mut gs);
+        if gq < 0 || gq >= qlen || gs < rs || gs >= re {
+            return false;
         }
-        done.into_vec()
+        // AdjustSubjectRange: at most the rest of the query plus 3,000
+        // letters of gaps on either side
+        let (mut lo, mut hi) = (rs, re);
+        if seq_len >= 90_000 {
+            lo = lo.max(gs - (gq + 3000));
+            hi = hi.min(gs + (qlen - gq + 3000));
+        }
+        let gsr = (gs - rs) as usize;
+        let gqu = gq as usize;
+        ops_l.clear();
+        ops_r.clear();
+        // B to the left: the subject backwards from the start letter
+        rev.clear();
+        rev.extend(subj[(lo - rs) as usize..=gsr].iter().rev());
+        let (left, pq_l, ps_l) = dp.traceback(gqu + 1, |i| q[gqu + 1 - i], rev, &sc.m, sc.open, sc.extend, p.gap_x_final, ops_l);
+        let n_r = (hi - gs - 1).max(0) as usize;
+        let (right, pq_r, ps_r) =
+            dp.traceback((qlen - gq - 1) as usize, |i| q[gqu + i], &subj[gsr + 1..gsr + 1 + n_r], &sc.m, sc.open, sc.extend, p.gap_x_final, ops_r);
+        h.q0 = gq - pq_l as i64 + 1;
+        h.s0 = gs - ps_l as i64 + 1;
+        h.q1 = gq + pq_r as i64 + 1;
+        h.s1 = gs + ps_r as i64 + 1;
+        h.score = left + right;
+        h.gq = gq;
+        h.gs = gs;
+        let mut ops: Vec<(Edit, u32)> = Vec::new();
+        for &e in ops_l.iter().chain(ops_r.iter().rev()) {
+            match ops.last_mut() {
+                Some((op, n)) if *op == e => *n += 1,
+                _ => ops.push((e, 1)),
+            }
+        }
+        h.ops = ops;
+        true
     }
 
     /// The path of `h` as a CIGAR with = and X.
@@ -913,15 +939,6 @@ impl Worker {
             }
         }
         c
-    }
-}
-
-/// An ungapped alignment's box, for the containment test.
-struct Tmp((i64, i64, i64, i64, i32));
-
-impl Boxed for Tmp {
-    fn b(&self) -> (i64, i64, i64, i64, i32) {
-        self.0
     }
 }
 

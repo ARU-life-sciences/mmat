@@ -29,7 +29,7 @@ One pure-Rust library and one command, `mmat`, for two jobs:
 |---|---|---|---|
 | 0 | Harness: blastn runner and BLAST-table comparison; FastGA runner and sorted-PAF comparison; simulated pairs; profile of FastGA's last phase | — | search half next; FastGA half before stage 2 |
 | 1 | Core: `Genome`, `Alignment`/`Cigar`/`Hit`, PAF and BLAST writers, ordered parallel driver, command skeleton | round trips; same output at any `-t` | **done** (5 Dec 2026) |
-| 4 | Search: query seed tables, two-hit, X-drop, e-values; `search`, `place` | ≥ 1,964 of 2,000 pieces; same best place ≥ 99%; e-values within 2x; poa's ≥ 132 of 143; ≥ 10x faster than dc-megablast | **gate met** (5 Dec 2026); search's last 9 lines at chunk edges to do |
+| 4 | Search: query seed tables, two-hit, X-drop, e-values; `search`, `place` | ≥ 1,964 of 2,000 pieces; same best place ≥ 99%; e-values within 2x; poa's ≥ 132 of 143; ≥ 10x faster than dc-megablast | **gate met** (5 Dec 2026); search identical to blastn, all lines (6 Dec) |
 | 2 | Genome seeds: syncmer tables in memory in parts, adaptive merge, chains | seed and chain counts = `FastGA -v` | |
 | 3 | FastGA's aligner, tracepoints, PAF and PSL; `align`, `compat` | sorted PAF = FastGA's on all pairs; fuzzing clean; ≥ 2x faster | |
 | 5 | `index`, SAM/CRAM through mmst, docs, release | relcheck | |
@@ -66,24 +66,39 @@ the 11-of-18 coding template, two hits within 40 on a diagonal, BLAST's ungapped
 (`s_BlastAlignPackedNucl` for the preliminary score, `ALIGN_EX` for the traceback), its containment
 tests, purges of common endpoints, re-evaluation, Karlin-Altschul values and length adjustment, the
 round-down of odd scores (reward 2: the e-value uses `score & !1`, bits the raw score), and its orders
-for hits (`s_EvalueCompareHSPLists`, `s_EvalueCompareHSPs`). The genome is searched in 1 Mb chunks on
-all threads; each chunk first rebuilds the two-hit state of the stretch before it, so a chunk sees
-what one pass along the sequence would.
+for hits (`s_EvalueCompareHSPLists`, `s_EvalueCompareHSPs`). The genome is searched in 1 Mb pieces on
+all threads up to the preliminary (score-only) gapped stage; each piece first rebuilds the two-hit
+state of the stretch before it, so a piece sees what one pass along the sequence would. Then, as
+BLAST does, the traceback stage runs once per query strand and genome sequence, on the preliminary
+alignments from all of the sequence's pieces, after redoing across piece edges what BLAST does within
+a chunk (the containment test, in BLAST's order of ungapped alignments, then the purge of common
+endpoints). It reads the sequence in windows around each alignment: the query and 3,000 letters
+either side, all that `AdjustSubjectRange` lets the traceback use.
 
-Results (job 22098, node-14-26, 8 threads, blastn 2.16.0 rerun in the same job):
-4,260,824 of 4,260,830 lines identical, 1,994 of 2,000 pieces identical; found, same best place and
-e-values agree for all 1,984 pieces both find. 3:04 to 3:18 wall against blastn's 8:42.
-poa's plastid-to-mitochondrion set (five species, `bench/mtpt.sh`, job 22157): output identical to
-blastn's for all five, so poa's 132 of 143 genes holds.
+Results (job 69283, node-14-15, 8 threads, against blastn 2.16.0's output, which its rerun in job
+22098 reproduced byte for byte): **byte-identical, all 4,260,830 lines of all 2,000 pieces**. 3:39
+and 3:45 wall (1,495 and 1,533 CPU seconds, 1.22 GB) against 4:00 (1,551 and 1,574, 1.78 GB) for the
+build before, run alternately on the same node. That build took 3:04 to 3:18 against blastn's 8:42 on
+node-14-26 (job 22098). poa's plastid-to-mitochondrion set (five species, `bench/mtpt.sh`, jobs 22157
+and 69285): output identical to blastn's for all five, so poa's 132 of 143 genes holds.
 
-**The 9 differing lines** (6 only in blastn, 3 only in mmat) all lie at mmat's 1 Mb chunk edges.
-BLAST runs the traceback once per subject sequence, on the preliminary alignments merged from all of
-its chunks (`Blast_HSPListsMerge`; its chunks are `MAX_DBSEQ_LEN` long with a 100-letter overlap; the
-value, believed 5,000,000, is not in the source excerpt at hand). mmat traces per 1 Mb chunk. Where a
-weaker alignment's traceback runs into a stronger one, BLAST cuts it back and re-scores it (score 83
-for LR990593.1_9555001-9556000 at FR997716.1:9437120-9437207); mmat meets the two only when merging
-chunks, and drops the weaker. The fix: the preliminary stage per chunk, then the traceback stage per
-query and sequence on the merged list, as BLAST does (and check its chunk edges and two-hit resets).
+**Piece edges** (fixed 6 Dec 2026). mmat used to trace per piece, and 9 lines differed, all at piece
+edges. Where a weaker alignment's traceback runs into a better one, BLAST cuts it back and rescores
+it (score 83 for LR990593.1_9555001-9556000 at FR997716.1:9437120-9437207); mmat met the two only
+when merging pieces, and dropped the weaker. And an alignment seeded in two pieces could be traced
+from another start (same score, another path). The test `hits_do_not_depend_on_where_pieces_start`
+holds the first case (the query and 600 letters of FR997716.1); it fails on the per-piece code. The
+first build of this used 21% more CPU than the one before (run alternately on one node): decoding each
+traceback's window a letter at a time took 14% of the time, until `Genome::codes` unpacked a word
+at a time.
+
+Two differences from BLAST remain, neither seen in the data. An ungapped alignment skipped in its
+piece because it lies in an alignment that a better one from the next piece then removes is not
+brought back (BLAST would extend it). BLAST's own subject chunks are not imitated (`MAX_DBSEQ_LEN`,
+believed 5,000,000, overlapping by 100; `s_GetNextSubjectChunk`): each starts its two-hit table
+afresh, bounds its extensions, and its alignments in the overlap are merged with the previous
+chunk's (`Blast_HSPListsMerge`, `s_BlastMergeTwoHSPs`). 10 of blastn's hits cross the first overlap
+(4,999,900 on a sequence) and mmat's equal them.
 
 **`mmat place`** gives each piece's best place, the bits of its best place elsewhere and how many
 places pass `-e` (preliminary alignments over the cutoff), fast:

@@ -262,12 +262,16 @@ impl Genome {
         assert!(start <= end && end <= e.len, "{start}..{end} is outside sequence {seq} (length {})", e.len);
         out.reserve((end - start) as usize);
         let mut p = start;
+        // a word at a time, all 32 of its bases unpacked at once
+        let mut buf = [0u8; 32];
         while p < end {
             let w = self.words[e.word + (p / 32) as usize];
             let stop = end.min((p / 32 + 1) * 32);
-            for i in p..stop {
-                out.push(((w >> (62 - 2 * (i % 32))) & 3) as u8);
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = ((w >> (62 - 2 * i)) & 3) as u8;
             }
+            let off = (p % 32) as usize;
+            out.extend_from_slice(&buf[off..off + (stop - p) as usize]);
             p = stop;
         }
     }

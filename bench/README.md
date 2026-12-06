@@ -18,7 +18,10 @@ On one node: `mmat search -e 1e-10` three times (reading the gzipped genome itse
 `blast`, `makeblastdb` and `blastn -task dc-megablast` on the decompressed genome in node-local
 /tmp, as the baseline ran. Results go to `search/JOBID/`: `times.tsv` (wall, CPU, peak memory),
 `env.txt` (node, CPU, versions), `compare.tsv`, and `differences.txt` with the first differing lines;
-mmat's output is kept (`mmat.out`) only if it differs from blastn's.
+mmat's output is kept (`mmat.out`) only if it differs from blastn's. To time a change, give the
+binary before it as `REF` (`bq ... -- env REF=$PWD/bin/mmat-OLD .../search.sh $PWD/bin/mmat-NEW 2`):
+each round runs `REF` then the new binary on the same node (`ref.N` in `times.tsv`), and
+`compare.tsv` says whether their outputs are the same (`ref_vs_mmat`).
 
 `compare_search.py MMAT BLAST QUERIES` reads both outputs a query at a time and reports whether they
 are byte-identical, lines in common and apart, and the stage-4 gate: pieces found (a hit of at least
