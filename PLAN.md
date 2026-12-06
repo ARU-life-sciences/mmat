@@ -228,6 +228,23 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    fuzzing against the unmodified align.c (C driver; an LSF array), random and planted pairs at
    0-35% divergence with indels, tube widths 1-128, borders, complement, ends of either sequence,
    low complexity, Mb-long alignments. Gate: end points, diffs and trace equal on every case.
+   **Done** (6 Dec 2026): `src/align/wave.rs`, a line-for-line port, gives align.c's end points,
+   diffs and trace (`bench/fastga_wave.sh`, FastGA's own C and compiler flags) on the 300 cases
+   in the tests and on 264,200 random ones in jobs 106458-106459: 264,000 at full and three times
+   the usual lengths (planted homologues at 0 to 40% substitutions and 0 to 6% indels, tandem
+   repeats and low complexity, sequences against themselves with FastGA's borders, unrelated
+   pairs, sequences of 1 to 60 bases, tubes up to 9,000 diagonals, both strands) and 200 with
+   Mb-long alignments (112 over 1 Mb, the longest 1.79 Mb). Every case where FastGA's answer is
+   defined is equal. It is not in 61, all FG-23: a wave loses every diagonal and align.c goes on
+   from outside the matrix, reading outside its buffers, and FastGA's build hung or crashed on 54
+   of them. FG-22 (a read one byte past A) and FG-23 are in `notes/fastga_review.md`; mmat stops
+   the wave, which is FastGA's answer wherever it finishes. The tests fail if the fixture stops
+   reaching a rare branch the fuzzing reached; three (a forward path ending on a trace point,
+   with or without a pair, and a reverse path starting on one) were never taken in 264,200 cases.
+   Each of nine deliberate slips makes the fixture fail (in 1 to 161 of the 300 cases); the lag
+   constants off by one (WAVE_LAG 69, TRIM_MLAG 249) do not. Speed: the port runs at align.c's
+   speed, 1.46 s against 1.40 s (medians of five rounds in turn, 2,999 cases, one EPYC 7713
+   node, job 105352). Step 4 must count FG-22 and FG-23 in FastGA's own runs.
 4. The hit loop (tube conversion, 128-step windows, blocking, filter, end anti-diagonal, FG-07/08):
    the per (A, B, strand) list of calls equal to an instrumented FastGA's
    (`bench/s3/review/instr.patch`, extended) on the fixtures; `-v` "aln's" equal (a x b 129, a

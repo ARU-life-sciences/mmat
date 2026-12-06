@@ -27,6 +27,7 @@ mod index;
 mod seeds;
 mod spec;
 mod store;
+mod wave;
 
 use std::ops::Range;
 use std::path::PathBuf;

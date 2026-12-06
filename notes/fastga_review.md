@@ -99,3 +99,62 @@ FG-05 to FG-20, from a critical reading of FastGA's path from a hit to a PAF lin
 - Recommendation: treat them as N (split, or never match).
 - Repro: `notes/fastga_repros.md`, FG-04. A 2 kb sequence against itself with every A (477)
   written as Y aligns end to end as identical: `df:i:0`, `cg:Z:2000=`.
+
+### FG-22 The forward wave can read one byte past A's end
+- Where: align.c:559 (forward_wave, after the first wave: `aseq[besta - besty] != 4`), and again
+  at align.c:849 in later waves while nothing has passed the start.
+- Category: bug (an out-of-bounds read). Severity: low. *Confirmed* through FastGA's own align.c in
+  `bench/fastga_wave.c` (AddressSanitizer: "READ of size 1 ... 0 bytes to the right of" A's
+  buffer); not yet looked for in FastGA's own runs (stage 3, step 4 will count it).
+- What happens: when a diagonal of the first wave reaches an end of A or B, align.c asks whether
+  its best point is at an end, to decide whether to go on. If no diagonal got past the starting
+  anti-diagonal, the best point is still the initial `(anti, (anti-hgh)>>1)`, which for odd
+  `anti - hgh` lies on diagonal hgh+1, outside the tube; when the tube's top diagonal starts at
+  A's end, that point's A position is A's length plus one, one past the 4 that ends A. In FastGA
+  that byte is inside the contig buffer (`New_Contig_Buffer`, maxctg+4 bytes) but stale: what an
+  earlier, longer contig left there, or fresh memory, so nearly always a base (the wave goes on),
+  and a 4 only after a contig exactly one base longer. In the 264,200 fuzz cases of jobs 106458
+  and 106459 the check read past A 242 times.
+- mmat now: `src/align/wave.rs` keeps a base (0) after A's closing 4, so it decides as FastGA
+  nearly always does. On the FG-22 case FastGA gives the same answer with a base or a 4 there;
+  where the read leads into FG-23, a 4 makes it stop and a base can make it read outside the
+  matrix, loop or crash (`fastga_wave.sh repro`).
+- Recommendation: start besty from the tube's top diagonal (`(mida-hgh+1)>>1` for odd parity),
+  or skip the check when nothing has moved.
+- Repro: `bash bench/fastga_wave.sh FASTGA_SRC repro` (case FG-22 of
+  `tests/data/align/fastga_wave_fg.fa`: A of 33 bases, tube 15..17 on anti-diagonal 50, so A[34]
+  is read); test `align::wave::tests::fg22_reads_one_past_a`.
+
+### FG-23 A wave with no diagonals left goes on from outside the matrix, and can run forever
+- Where: align.c:556-583 and 840-880 (forward_wave; reverse_wave alike): the clip after a wave
+  reaches an end (`hgh = aclip-1`, `low = bclip+1`) can drop every diagonal, and the loop goes on
+  if `more` was set again.
+- Category: bug (out-of-bounds reads, an endless loop, a crash). Severity: medium if FastGA's own
+  hit loop can reach it (a thread would spin for ever, or FastGA crash), else low; stage 3 step 4
+  will look. *Confirmed* through align.c in `bench/fastga_wave.c` (AddressSanitizer: "READ of
+  size 1 ... 7 bytes to the left of" A's buffer at align.c:756 in one case; in another, reads 1
+  and 2 bytes before B at align.c:749 and no end).
+- What happens: the clip drops every diagonal from the lowest one that reached A's end upwards,
+  including ones that did not reach it, so the band can be left empty while the best point is
+  not at an end (or FG-22's byte says it is not). The next wave then grows two new diagonals from
+  the sentinels (-1, or INT32_MAX in reverse_wave) and starts at anti-diagonal 1 (in reverse, near
+  2^31), with the history its vectors last held, reading A or B before its start (FastGA's
+  malloc header, or an earlier page). In one case found it read 7 bytes before A and then
+  stopped, with the answer it gives when it stops at once; in another it reads B before its start
+  and loops for ever (the 1-minute watchdog of `fastga_wave.c` stops it); in a third it reads A
+  far outside it, so that a sanitizer build crashes (SEGV at align.c:756) and FastGA's own build
+  loops; in reverse it would read about 2^30 bytes away. All three begin with FG-22's read. In
+  the 264,200 fuzz cases of jobs 106458 and 106459 a wave lost every diagonal and went on in 62:
+  FastGA's own build hung or crashed on 54 of them (the sanitizer build on 2 more), the sanitizer
+  saw reads outside the buffers in 58, and in the 8 that FastGA's build finished its answer was
+  the port's. Of the 61 set apart, 43 were unrelated pairs and 14 sequences under 60 bases, only
+  4 homologues, so it may be rare where FastGA aligns, from inside seed chains.
+- mmat now: ends a wave when no diagonal is left (counted as `EmptiedGoesOn` in the tests, which
+  set such cases apart). In all three cases that is FastGA's answer when FG-22's byte is a 4, and
+  in the first also its answer with a base there.
+- Recommendation: stop the wave (`if (low > hgh) break;`) after each clip.
+- Repro: as FG-22 (case FG-23: A of 24 bases complemented, tube -17..-16 on anti-diagonal 65;
+  case FG-23-loop: A of 25 bases complemented, B of 59, tube 7..8 on anti-diagonal 43, which
+  FastGA never finishes; case FG-23-crash: A of 3 bases complemented, B of 2,978, diagonal -2869
+  on anti-diagonal 2876); tests `align::wave::tests::fg23_stops_with_no_diagonals`,
+  `fg23_loop_stops` and `fg23_crash_stops`.

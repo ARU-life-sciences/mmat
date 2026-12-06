@@ -108,6 +108,49 @@ and a larger random count (third argument), it writes a file for the ignored tes
 `MMAT_SPEC_CASES=FILE cargo test --release --lib spec -- --ignored` (job 98597: the five genomes of
 `counts.sh` and 2,000 random cases).
 
+## fastga_wave.sh: FastGA's local aligner, from its own C
+
+`bash bench/fastga_wave.sh FASTGA_SRC fixture` builds `fastga_wave.c` against FastGA v1.2's `align.c`
+(FastGA's compiler flags) and writes `tests/data/align/fastga_wave.fa.gz` and `fastga_wave.tsv`:
+300 random cases from `fastga_wave.py` (seed 1, lengths at 0.3) and FastGA's answer to each, the
+A path's end points, differences and trace, which `src/align/wave.rs`'s tests must reproduce. Each
+case is a pair of sequences, a tube of diagonals on an anti-diagonal, the borders FastGA passes,
+the strand, and genome A's base frequencies with an `-i` value. The kinds are planted homologues
+at 0 to 40% substitutions and 0 to 6% indels with flanks of 0 to 2 kb (so alignments end inside
+or at either end of either sequence), the same from tandem repeats and low-complexity sequence, a
+sequence against itself with copies apart or in tandem (FastGA's borders on either side of the
+main diagonal), unrelated pairs, sequences of 1 to 60 bases, tubes up to 9,000 diagonals wide,
+and long alignments. The test also counts how often the port takes each of its rare branches
+(an end of A or B reached, the borders, the band emptied, the short-side reruns, trace points at
+either end) and fails if the fixture stops reaching one. Five are left out: FG-22's and FG-23's
+paths, which have tests of their own on `fastga_wave_fg.fa`, and three that the fuzzing below
+never reached.
+
+```sh
+cd /lustre/scratch122/tol/teams/blaxter/users/mb39/mmat/bench/s3/wave
+cp $(cargo test --release --lib --no-run 2>&1 | grep -o '/[^ ]*target/release/build/mmat/[^)]*') mmat-wave-test
+mkdir -p snap/bench && cp /software/team301/mmat/bench/fastga_wave.{sh,py,c} snap/bench/
+bq -a 1-32 -m 1G -t 3h -J wave_fuzz -- bash -c 'export TMPDIR=/tmp; bash $PWD/snap/bench/fastga_wave.sh \
+   FASTGA_SRC fuzz $((1000 + LSB_JOBINDEX)) 10000 1 $PWD/run1 $PWD/mmat-wave-test'
+```
+
+In `fuzz` mode each job makes N cases from its seed, runs them through the driver built with
+FastGA's flags and again built with AddressSanitizer (FastGA's sequences sit in buffers of
+exactly their length plus the two 4s around them, so a read beyond those shows), then through the
+frozen test binary. Where FastGA reads outside its buffers (the sanitizer names the cases), its
+answer is not defined, so those cases are set apart and counted; so are cases it never finishes
+(a minute on one case; the driver is stopped and started again after it) or crashes on, and those
+where a wave loses every diagonal and align.c would go on (FG-23, counted by the port). The two
+builds must agree on the rest, and the port must match on every other case. Each job appends a
+line to `OUT/summary.tsv` (seed, cases, cases outside the buffers, cases hung or crashed, whether
+the builds agree, the port's result, and its report with the branch counts) and keeps the port's
+output as `OUT/test.SEED.out`; failing cases go to `OUT/fail.SEED`, cases set apart to
+`OUT/undefined.SEED.fa.gz`. `KINDS=long` with a larger scale makes Mb-long alignments. `repro`
+mode runs the four cases of `tests/data/align/fastga_wave_fg.fa` (FG-22, and FG-23 three ways:
+reading before A, an endless loop, a crash) with A's buffer exact, then with a base and with a 4
+after it, and prints the answers and the sanitizer's reports; `speed SEED N SCALE TESTBIN
+[ROUNDS]` times the aligner alone, FastGA's C against the port, on the same cases in turn.
+
 ## The baselines
 
 `bench.sh CASE` (in the Lustre directory) made the scoping numbers in `docs/scope.pdf`: FastGA and
