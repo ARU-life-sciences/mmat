@@ -96,6 +96,18 @@ come from `make_align_fixtures.py` (slices of the 3 Mb pairs in `s2/pairs`), and
 `tests/align.rs` expects from `fastga_expected.py`, which reads the reports of the FastGA runs listed
 at its top.
 
+## fastga_spec.sh: FastGA's alignment scoring, from its own C
+
+`bash bench/fastga_spec.sh FASTGA_SRC` builds `fastga_spec.c` against FastGA v1.2's source (its
+`align.c`, `GDB.c` and helpers, with FastGA's compiler flags), runs `New_Align_Spec` on 572 cases
+and writes `tests/data/align/fastga_spec.tsv`. The cases are every bias bin at every `-i`, a few
+ulps either side of each bin edge, no bases, random frequencies, and the test genomes' base
+frequencies as FAtoGDB stores them. Each line holds the integers and FNV-1a hashes of the two
+32,768-entry tables, which `src/align/spec.rs`'s tests must reproduce. With `GENOMES="x.fa.gz ..."`
+and a larger random count (third argument), it writes a file for the ignored test instead:
+`MMAT_SPEC_CASES=FILE cargo test --release --lib spec -- --ignored` (job 98597: the five genomes of
+`counts.sh` and 2,000 random cases).
+
 ## The baselines
 
 `bench.sh CASE` (in the Lustre directory) made the scoping numbers in `docs/scope.pdf`: FastGA and

@@ -217,7 +217,13 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
 
 1. Profile FastGA's last phase: **done**, see below.
 2. Align_Spec from f32 base frequencies (FG-19): every integer and all 2 x 32,768 TABLE and SCORE
-   entries equal to align.c's, through a C driver, in every bias bin.
+   entries equal to align.c's, through a C driver, in every bias bin. **Done** (6 Dec 2026):
+   `src/align/spec.rs` equals FastGA's own align.c (`bench/fastga_spec.sh`) on the 572 cases in
+   the tests and on 2,477 in job 98597, among them the base frequencies FAtoGDB stores for the
+   test genomes and the five genomes of `counts.sh`, bit for bit. The test fails on each of three
+   deliberate slips (adding the frequencies in f64, another multiplication order, the table's
+   bits reversed). The butterflies fall in bias bin 6 (a match scores 270 thousandths), the bats
+   in bin 8 (289).
 3. Local_Alignment with both waves, the short-path reruns and the complement flip: differential
    fuzzing against the unmodified align.c (C driver; an LSF array), random and planted pairs at
    0-35% divergence with indels, tube widths 1-128, borders, complement, ends of either sequence,

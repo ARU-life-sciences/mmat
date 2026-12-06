@@ -25,6 +25,7 @@ mod chain;
 mod contig;
 mod index;
 mod seeds;
+mod spec;
 mod store;
 
 use std::ops::Range;
