@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes tests/data/align/fastga.txt, FastGA 1.2's -v counts on the align test fixtures, from the
 reports bench/fastga_pairs.sh kept (NAME.log): for each NAME, its Kept, Dropped, Total seeds and
-Total hits lines, the last cut after the alignment count (mmat removes no duplicates yet).
+Total hits lines.
 mmat's `align --counts` must print exactly these lines.
 
 The fixture runs (from bench/, with F=tests/data/align of the repo):
@@ -19,7 +19,7 @@ import sys
 def lines(path):
     t = open(path, errors='replace').read().replace('\r', '\n')
     out = [l for l in t.split('\n') if re.match(r'  (Kept|Dropped):|  Total seeds =', l)]
-    hits = re.search(r"^(  Total hits over \d+bp = \d+, \d+ aln's),", t, re.M)
+    hits = re.search(r"^(  Total hits over \d+bp = .*)$", t, re.M)
     if not out or not hits:
         sys.exit(f'{path}: no counts')
     return out + [hits.group(1)]
@@ -28,7 +28,7 @@ def lines(path):
 def main(logs, out, *names):
     with open(out, 'w') as f:
         f.write('# FastGA 1.2 (module fastga/1.2-c1) -v counts on a.fa.gz and b.fa.gz, by\n'
-                "# bench/fastga_expected.py; the hits line is cut after the alignment count.\n")
+                "# bench/fastga_expected.py.\n")
         for n in names:
             f.write(f'>{n}\n' + '\n'.join(lines(f'{logs}/{n}.log')) + '\n')
 

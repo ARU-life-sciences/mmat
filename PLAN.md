@@ -278,6 +278,28 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
 5. Duplicate removal (both loops, entwine, fusion, BOX_ELIM): the same survivors on FastGA's own
    dumped lists before removal (which also reach fusion, never seen in generated data); `-v`
    "non-redundant / ave len" equal (106 / 1,465 and 512 / 812).
+   **Done** (7 Dec 2026): `src/align/dedup.rs` removes the duplicates of each (A, B, strand) as
+   FastGA.c:2597-2880 does, FG-09, FG-10 and FG-11 included, and `mmat align --counts` reports
+   "non-redundant aln's of ave len". `bench/fastga_calls.patch` now also logs, after each pair's
+   removal, the alignments left (end points, diffs, a hash of the byte trace) and counts of each
+   kind of removal, and the list before removal where a fusion or FG-10 happened. The `-v` lines
+   are equal on the fixtures at -t 1, 2 and 4 and with `-f4 -c60 -s400` (a x b 106 / 1,465, a with
+   itself 512 / 812), and so are the logs. On whole genomes (job 166256, 4 threads) every pair's
+   survivors equal FastGA's: napi 578,204 of 756,210 (164,378 dropped for the same start or end,
+   727 fusions, 13,044 boxed in, 159 FG-10), pieris 270,888 of 429,283 (154,440 / 2,501 / 1,485 /
+   34), napi with itself 1,827,888 of 1,947,537 (78,713 / 262 / 41,704 / 1,038) and the bats
+   1,228,430 of 1,818,298 (570,229 / 2,568 / 17,201 / 134); without logs at 8 threads all four `-v`
+   reports equal FastGA's, ave len included (job 167435). So real genomes do fuse (6,058 times);
+   FG-09 decided 194,711 ties; FG-10 lost 14 alignments in all (`bench/dedup_fg10.py`).
+   `tests/data/align/fastga_dedup.txt.gz` holds 257 of FastGA's lists before removal from the four
+   cases (7,720 alignments: 254 fusions, 39 FG-10, 412 boxed in), which the unit test runs through
+   mmat's removal (`bench/dedup_fixture.py`). Of ten deliberate slips the tests catch nine (FG-09
+   or FG-10 fixed, an unstable sort, BOX_FUZZ 11, FG-11 fixed, fused diffs added rather than
+   summed from the trace, fusing at the first meeting point, the same-end rule reversed, boxing in
+   only paths that cross); FG-11 fixed and the first meeting point only on FastGA's whole-genome
+   lists, the fused diffs on those and a hand-made fusion. The tenth, dropping the test for disjoint B intervals, changes
+   nothing: such paths can neither meet nor box each other in. The removal costs no measurable
+   time: napi 60 s against step 4's 61, the bats 326 against 343, napiself 568 against 575.
 6. PAF writer: equal to ALNtoPAF on FastGA's own .1aln.
 7. End to end: sorted PAF equal to FastGA's on the fixtures (both ways, each with itself, -t 1, 2,
    4), the inputs of `bench/s3/review/repro_s3.sh`, then napi, pieris, napiself and the bats; then

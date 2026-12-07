@@ -2,8 +2,8 @@
 //! 1.2 makes it.
 //!
 //! Under construction: so far its seeds, chains and the alignments found
-//! along them (stages 2 and 3), which [`counts`] reports with the numbers
-//! FastGA's `-v` prints. FastGA builds
+//! along them, duplicates removed (stages 2 and 3), which [`counts`]
+//! reports with the numbers FastGA's `-v` prints. FastGA builds
 //! an index of each genome on disk (GIXmake); mmat builds the same index in
 //! 1,024 parts by first 5 bases, kept in memory up to a limit (`--memory`) and
 //! beyond it in a temp file, and sorts and merges a part at a time:
@@ -26,9 +26,14 @@
 //!    the first genome's base composition); those of 50 bases or more with
 //!    at most 0.35 differences per base are kept (FastGA's real cut-offs,
 //!    not its documented 100 and 0.7).
+//! 6. **Duplicates.** Of the alignments of a contig pair and strand, those
+//!    with the same start or end as another, fused with another where both
+//!    pass the same point on a multiple of 100 bases of A, or boxed in by
+//!    another, are dropped.
 
 mod chain;
 mod contig;
+mod dedup;
 mod hits;
 mod index;
 mod seeds;
@@ -84,8 +89,7 @@ impl Default for AlignOptions {
     }
 }
 
-/// FastGA's `-v` counts for a pair of genomes, or a genome with itself, up
-/// to its chains.
+/// FastGA's `-v` counts for a pair of genomes, or a genome with itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     /// The first genome's index.
@@ -99,6 +103,11 @@ pub struct Counts {
     /// Alignments found along them, before duplicates are removed
     /// ("aln's").
     pub alns: u64,
+    /// Alignments left once duplicates are removed ("non-redundant aln's").
+    pub live: u64,
+    /// The sum of their lengths on the first genome ("ave len" is this over
+    /// `live`).
+    pub cover: u64,
     /// Seeds that went to the temp file.
     pub seeds_spilled: u64,
     /// Index entries that went to the temp file.
@@ -113,13 +122,15 @@ impl Counts {
             seeds = seeds.replace("per genome position", "per G1 position");
         }
         format!(
-            "{}{}{}  Total hits over {}bp = {}, {} aln's\n",
+            "{}{}{}  Total hits over {}bp = {}, {} aln's, {} non-redundant aln's of ave len {}\n",
             self.index_a.fastga_lines(),
             self.index_b.map(|b| b.fastga_lines()).unwrap_or_default(),
             seeds,
             opts.chain_min,
             self.hits,
-            self.alns
+            self.alns,
+            self.live,
+            self.cover.checked_div(self.live).unwrap_or(0)
         )
     }
 }
@@ -336,6 +347,7 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
         None => None,
     };
     let logging = calls.is_some();
+    let mut events = dedup::Events::default();
     let sizes = (0..2 * nb).map(|bi| (bi, store.len(bi) as u64 * std::mem::size_of::<Placed>() as u64)).collect();
     par::sized(
         threads,
@@ -358,11 +370,14 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
                 let x = s[r.start];
                 w.pair(chain::a_ctg(x), chain::b_ctg(x), comp, &s[r], &p);
             }
-            Ok((w.hits, w.kept, w.log))
+            Ok((w.hits, w.kept, w.live, w.cover, w.events, w.log))
         },
-        |(h, k, log)| {
+        |(h, k, l, c, e, log)| {
             n.hits += h;
             n.alns += k;
+            n.live += l;
+            n.cover += c;
+            events.add(&e);
             if let (Some(f), Some(log)) = (&mut calls, log) {
                 f.write_all(&log)?;
             }
@@ -372,7 +387,10 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
     if let Some(mut f) = calls {
         f.flush()?;
     }
-    clock.lap(&format!("chains ({} seeds spilled)", n.seeds_spilled));
+    clock.lap(&format!(
+        "chains ({} seeds spilled; duplicates: {} with the same start or end ({} FG-09), {} fused, {} boxed in, {} FG-10)",
+        n.seeds_spilled, events.same, events.fg09, events.fused, events.boxed, events.fg10
+    ));
     Ok(n)
 }
 

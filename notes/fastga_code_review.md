@@ -128,33 +128,46 @@ and asymmetries, not proved correct line by line; the plan is to port them verba
   is dropped. The container's glibc 2.35 implements qsort as a stable merge sort unless the array
   is too large for its memory limit (glibc's code, not tested), so "later" means found later. In the four fixture runs, 28 duplicate pairs had different diffs and the copy
   kept had more in 19 (e.g. kept 48, dropped 47); its trace is also the one used afterwards.
+  FastGA's own runs on whole genomes (`bench/fastga_calls.sh`, job 166256) met two alignments with
+  the same ends and different diffs 194,711 times: napi 31,103, pieris 21,382, napi with itself
+  11,891, the bats 130,335.
 - Implication for mmat: stable sort by abpos over alignments in discovery order (bucket pair,
-  chain, call) and keep the first; df depends on it.
+  chain, call) and keep the first; df depends on it. Done (`src/align/dedup.rs`).
 
 ### FG-10 After BOX_ELIM removes o, the loop still compares o with later alignments
 - Where: FastGA.c:2773-2778 (`o->flags |= ELIMINATED; continue;`; the first loop breaks in the same
   situation, FastGA.c:2653-2655); fusion FastGA.c:2716-2761, BOX_ELIM FastGA.c:2764-2779.
-- Category: bug. Severity: low. *Code* (not seen).
+- Category: bug. Severity: low. *Confirmed* (FastGA's own runs, job 166256).
 - What happens: an eliminated o can still fuse with a later w (w is dropped and o, which carries
   w's extent, is not written: both are lost) or drop w by BOX_ELIM. The instrumented build saw no
   fusion at all in 14 runs (fixtures, diverged blocks with and without divergent patches,
   inversions, a synthetic TE genome; about 2,700 output lines), no eliminated o dropping a w, and
-  one eliminated o eliminated again.
-- Implication for mmat: replicate (continue, not break); since generated data does not reach it,
-  test fusion and this path with FastGA's own pre-dedup lists (Part 2, step 4).
+  one eliminated o eliminated again. Whole genomes do reach both: FastGA's runs on napi, pieris,
+  napi with itself and the bats (`bench/fastga_calls.sh`, job 166256) fused alignments 6,058 times
+  (727, 2,501, 262, 2,568) and met FG-10 1,365 times (159, 34, 1,038, 134): 1,334 times an
+  eliminated o was eliminated again (no harm), 25 times it dropped a later w, and 6 times it fused
+  with one, losing both. Its lists before removal, through a Python port (`bench/dedup_fg10.py`) that leaves all 1,609 as
+  FastGA does and then with a `break` there instead (job 169041), would keep 14 more alignments
+  (6, 1, 3, 4) and 19,382 more bases of A, of 3,905,410 alignments left.
+- Implication for mmat: replicate (continue, not break). Done (`src/align/dedup.rs`, tested on
+  FastGA's own lists before removal: `tests/data/align/fastga_dedup.txt.gz`).
 
 ### FG-11 entwine interpolates partial trace intervals as if they were 100 bases long
 - Where: FastGA.c:2010-2152; the tests `kpath->aepos >= ac` and `jpath->aepos >= ac`
   (FastGA.c:2087, 2094) are always true (ac < ae there), so their else branches are dead; first
   interval at FastGA.c:2037-2040.
-- Category: quirk. Severity: low. *Code.*
+- Category: quirk. Severity: low. *Confirmed* (it changes which alignments are left on FastGA's
+  own lists).
 - What happens: the b positions of the two paths at the start and end of their A overlap are
   interpolated with integer division by TSPACE even when the interval is a shorter last one, and
   when the overlap lies within one 100-bp panel the end interpolation starts from ac rather than
   kpath's abpos. Only `min` (do the paths cross?) is affected, which gates BOX_ELIM; `where` (the
   fusion point) is set only at exact trace points. BOX_ELIM is common (instrumented fixture runs:
-  10, 19, 135, 204 eliminations).
-- Implication for mmat: port with the same integer arithmetic and branches.
+  10, 19, 135, 204 eliminations; FastGA's runs on napi, pieris, napi with itself and the bats,
+  13,044, 1,485, 41,704 and 17,201). Interpolating the end interval by its true length instead
+  leaves the test genomes' alignments as they were but changes those left from FastGA's own lists
+  of the four genome pairs (`tests/data/align/fastga_dedup.txt.gz`).
+- Implication for mmat: port with the same integer arithmetic and branches. Done.
 
 ### FG-12 The order of PAF lines depends on -T
 - Where: FastGA.c:3098-3110 (MAPARE: aread, abpos, then the thread's slot address),

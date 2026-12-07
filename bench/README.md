@@ -151,7 +151,7 @@ reading before A, an endless loop, a crash) with A's buffer exact, then with a b
 after it, and prints the answers and the sanitizer's reports; `speed SEED N SCALE TESTBIN
 [ROUNDS]` times the aligner alone, FastGA's C against the port, on the same cases in turn.
 
-## fastga_calls.sh: FastGA's search along each hit, call by call
+## fastga_calls.sh: FastGA's search along each hit and its removal of duplicates, call by call
 
 `fastga_calls.patch` instruments FastGA v1.2 (`bash bench/fastga_calls.sh build FASTGA_SRC DIR`):
 with `FASTGA_CALLS=FILE` it writes a line per hit (`H`: A contig, B contig, strand, band, whether
@@ -159,10 +159,15 @@ the band above is in its pair, the tube's diagonals and anti-diagonals in alignm
 and the blocking point) and per local alignment (`C`: the diagonals, anti-diagonal and borders it
 is called with, or `S` for a step FastGA skips on the main diagonal of a contig with itself (FG-07),
 then the end points, differences, trace length and FNV-1a hash, whether the alignment is kept, and
-flags for FG-22 (1), FG-23 (2) and a reverse-wave read before A (4)). It also puts ONElib's temp
-files in `$TMPDIR`. `mmat align --counts --calls FILE` writes the same lines without the flags, and
-`compare_calls.py FASTGA MMAT` compares them by (A contig, B contig, strand), in order, which
-threads do not change. `fixtures DIR WORK` writes `tests/data/align/fastga_calls.txt.gz`, the logs
+flags for FG-22 (1), FG-23 (2) and a reverse-wave read before A (4)). After each contig pair and
+strand's removal of duplicates it writes a line per alignment left (`L`: end points, differences,
+trace length and hash of the trace's bytes) and one of counts (`D`: before, after, dropped for the
+same start or end, of those with different differences (FG-09), fused, boxed in, FG-10); where it
+fused alignments or FG-10 happened (or always, with `FASTGA_PRE` set), also the list before removal
+with whole traces (`P`), which `src/align/dedup.rs`'s test runs through mmat's removal. It also puts
+ONElib's temp files in `$TMPDIR`. `mmat align --counts --calls FILE` writes the same lines without
+the flags and `P`, and `compare_calls.py FASTGA MMAT` compares them by (A contig, B contig,
+strand), in order, which threads do not change. `fixtures DIR WORK` writes `tests/data/align/fastga_calls.txt.gz`, the logs
 at one thread on the test genomes, which `tests/align.rs` compares with; FastGA's `-P` must be
 under 75 characters (FG-21), so WORK must be short. On whole genomes, from the Lustre bench
 directory with a frozen binary and a copy of the scripts:
@@ -174,7 +179,11 @@ bq -a 1-4 -n 8 -m 24G -t 3h -J calls -- bash -c 'c=(napi pieris napiself bats); 
 
 Each job runs DIR's FastGA `-v` and mmat on one node and writes `CASE.cmp`, `CASE.counts` (the `-v`
 counts side by side) and a line in `summary.txt`; the call logs are kept, gzipped, only if they
-differ.
+differ, and FastGA's `P`, `L` and `D` lines of the pairs with `P` lines always (`CASE.dedup.gz`).
+`dedup_fixture.py OUT FIXTURE [MAX] CASE...` writes `tests/data/align/fastga_dedup.txt.gz` from them:
+each case's shortest lists up to 2,000 alignments (job 166256: 257 lists, 254 fusions, 39 FG-10).
+`dedup_fg10.py CASE.dedup.gz...` runs the lists through a Python port of the removal, as FastGA
+does it and with FG-10 fixed, to count what FG-10 costs (job 169041: 14 alignments in all).
 
 ## The baselines
 

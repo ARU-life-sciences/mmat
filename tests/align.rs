@@ -122,11 +122,15 @@ fn command_line_counts() {
 
 /// A call log's lines by (A contig, B contig, strand), in order; FastGA's
 /// FG-22/FG-23 flags (the last column of its steps) must be 0 and are left
-/// out.
+/// out, as are its lists before duplicates are removed (P lines, which
+/// src/align/dedup.rs tests).
 fn by_pair(text: &str, flags: bool) -> BTreeMap<(u32, u32, u8), Vec<String>> {
     let mut out: BTreeMap<_, Vec<String>> = BTreeMap::new();
     for line in text.lines() {
         let mut f: Vec<&str> = line.split('\t').collect();
+        if f[0] == "P" {
+            continue;
+        }
         if flags && f[0] == "C" {
             assert_eq!(f.pop(), Some("0"), "{line}");
         }
@@ -137,9 +141,10 @@ fn by_pair(text: &str, flags: bool) -> BTreeMap<(u32, u32, u8), Vec<String>> {
 }
 
 /// Each hit, its tube and every local alignment along it (with its end
-/// points, differences, trace and whether it is kept) as FastGA 1.2's
-/// instrumented build logs them at one thread, for each contig pair, in
-/// order: FG-07's skipped steps and FG-08's stale end points included.
+/// points, differences, trace and whether it is kept), then the alignments
+/// left once duplicates are removed and what the removal did, as FastGA
+/// 1.2's instrumented build logs them at one thread, for each contig pair,
+/// in order: FG-07's skipped steps and FG-08's stale end points included.
 #[test]
 fn calls_match_fastga() {
     let mut gz = String::new();

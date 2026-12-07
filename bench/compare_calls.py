@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Compares the call logs of FastGA's hit loop (bench/fastga_calls.sh's instrumented build,
-FASTGA_CALLS=FILE) and mmat's (MMAT_CALLS=FILE): a line per hit (H) and per local alignment (C),
-tab-separated, starting with the A contig, the B contig and the strand.
+"""Compares the call logs of FastGA's hit loop and duplicate removal (bench/fastga_calls.sh's
+instrumented build, FASTGA_CALLS=FILE) and mmat's (`mmat align --calls FILE`): a line per hit (H)
+and per local alignment (C), then per alignment left once duplicates are removed (L) and the
+removal's counts (D), tab-separated, starting with the A contig, the B contig and the strand.
+FastGA's lists before removal (P lines, where a fusion or FG-10 happened) are counted and left
+out.
 
   python3 compare_calls.py FASTGA.calls MMAT.calls [MAX_SHOWN]
 
@@ -18,6 +21,12 @@ def read(path, flags):
     n = defaultdict(int)
     for line in open(path):
         f = line.rstrip('\n').split('\t')
+        if f[0] == 'P':
+            n['P'] += 1
+            continue
+        if f[0] == 'D':
+            for i, k in enumerate(('same', 'fg09', 'fused', 'boxed', 'fg10')):
+                n[k] += int(f[6 + i])
         if flags and f[0] == 'C':
             ev = int(f.pop())
             if ev:
@@ -38,6 +47,9 @@ def main(fg, mm, shown=10):
     for name, n in (('FastGA', na), ('mmat', nb)):
         print(f'{name}: {n["H"]} hits, {n["C"]} steps ({n["straddle"]} on the main diagonal), '
               f'{n["kept"]} alignments kept' + ''.join(f', {v} {k}' for k, v in sorted(n.items()) if k.startswith('flag')))
+        print(f'  {n["L"]} left once duplicates are removed ({n["same"]} with the same start or end, '
+              f'{n["fg09"]} of them FG-09; {n["fused"]} fused; {n["boxed"]} boxed in; {n["fg10"]} FG-10)'
+              + (f'; {n["P"]} lines before removal' if n['P'] else ''))
     keys = sorted(set(a) | set(b))
     bad = [k for k in keys if a.get(k) != b.get(k)]
     print(f'{len(keys) - len(bad)} of {len(keys)} pairs the same (A contig, B contig, strand)')

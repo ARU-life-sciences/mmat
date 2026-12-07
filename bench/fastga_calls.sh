@@ -1,12 +1,17 @@
 #!/bin/bash
-# mmat's search along each hit (src/align/hits.rs) against FastGA 1.2's own, call by call: an
-# instrumented FastGA (fastga_calls.patch on its v1.2 source) writes, to the file FASTGA_CALLS
-# names, a line per hit (H: the contigs, strand, band, tube and blocking point) and per local
-# alignment (C: the tube, anti-diagonal and borders it was called with, the end points,
-# differences, trace length and hash it gave, whether it was kept, and FastGA's FG-22/FG-23
-# flags: 1 a read one past A, 2 a wave with no diagonals going on, 4 a reverse read before A);
-# `mmat align --counts --calls FILE` writes the same lines but the flags, and compare_calls.py
-# compares the two pair by pair. The patch also puts ONElib's temp files in $TMPDIR, not /tmp.
+# mmat's search along each hit (src/align/hits.rs) and removal of duplicates (dedup.rs) against
+# FastGA 1.2's own, call by call: an instrumented FastGA (fastga_calls.patch on its v1.2 source)
+# writes, to the file FASTGA_CALLS names, a line per hit (H: the contigs, strand, band, tube and
+# blocking point) and per local alignment (C: the tube, anti-diagonal and borders it was called
+# with, the end points, differences, trace length and hash it gave, whether it was kept, and
+# FastGA's FG-22/FG-23 flags: 1 a read one past A, 2 a wave with no diagonals going on, 4 a
+# reverse read before A); then for each contig pair and strand a line per alignment left once
+# duplicates are removed (L: end points, differences, trace length and hash) and the removal's
+# counts (D: before, after, dropped with the same start or end, of those FG-09's, fused, boxed
+# in, FG-10). Where a fusion or FG-10 happened (or always, with FASTGA_PRE set) it also writes the
+# list before removal with whole traces (P). `mmat align --counts --calls FILE` writes the same
+# lines but the flags and P, and compare_calls.py compares the two pair by pair. The patch also
+# puts ONElib's temp files in $TMPDIR, not /tmp.
 #
 #   bash fastga_calls.sh build FASTGA_SRC DIR
 #       copies FastGA's source to DIR, applies the patch and builds FastGA and its helpers there
@@ -21,7 +26,8 @@
 #       (totals, pairs the same, the first differing line of the first pairs that differ),
 #       OUT/CASE.counts (the -v counts side by side), the FG flags, times; the logs are kept
 #       gzipped (OUT/CASE.{fastga,mmat}.calls.gz) only if they differ (FastGA's, and mmat's
-#       stderr, if mmat fails).
+#       stderr, if mmat fails); FastGA's P, L and D lines of the pairs with P lines always
+#       (OUT/CASE.dedup.gz), for src/align/dedup.rs's test.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 mode=${1:-}; shift || true
@@ -89,6 +95,9 @@ run)
       gzip -c "$W/fastga.calls" > "$OUT/$c.fastga.calls.gz"
       gzip -c "$W/mmat.calls" > "$OUT/$c.mmat.calls.gz"
     fi
+    awk -F'\t' 'NR == FNR { if ($1 == "P") p[$2 "\t" $3 "\t" $4] = 1; next }
+      ($1 == "P" || $1 == "L" || $1 == "D") && (($2 "\t" $3 "\t" $4) in p)' \
+      "$W/fastga.calls" "$W/fastga.calls" | gzip -c > "$OUT/$c.dedup.gz"
     echo "$c: FastGA ${fs} s, mmat ${ms} s; $(tail -1 "$OUT/$c.counts"); $(sed -n 3p "$OUT/$c.cmp")" | tee -a "$OUT/summary.txt"
     rm -rf "$W"
   done

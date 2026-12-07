@@ -1,6 +1,6 @@
 diff -ru orig/align.c src/align.c
---- orig/align.c	2026-12-06 20:14:18.000000000 +0000
-+++ src/align.c	2026-12-06 20:15:17.000000000 +0000
+--- orig/align.c	2026-12-07 08:40:02.000000000 +0000
++++ src/align.c	2026-12-07 08:40:02.000000000 +0000
 @@ -348,6 +348,8 @@
      int mark;
    } Pebble;
@@ -85,8 +85,8 @@ diff -ru orig/align.c src/align.c
  #ifdef WAVE_STATS
        k = (hgh-low)+1;
 diff -ru orig/align.h src/align.h
---- orig/align.h	2026-12-06 20:14:18.000000000 +0000
-+++ src/align.h	2026-12-06 20:15:17.000000000 +0000
+--- orig/align.h	2026-12-07 08:40:02.000000000 +0000
++++ src/align.h	2026-12-07 08:40:02.000000000 +0000
 @@ -124,6 +124,8 @@
       whether or not the chain concept applies to a given collection or not.
  ***/
@@ -97,8 +97,8 @@ diff -ru orig/align.h src/align.h
  #define ACOMP_FLAG 0x2   //  A-sequence is complemented, not B !  Only Local_Alignment notices
  
 diff -ru orig/FastGA.c src/FastGA.c
---- orig/FastGA.c	2026-12-06 20:14:18.000000000 +0000
-+++ src/FastGA.c	2026-12-06 20:15:17.000000000 +0000
+--- orig/FastGA.c	2026-12-07 08:40:02.000000000 +0000
++++ src/FastGA.c	2026-12-07 08:40:36.000000000 +0000
 @@ -64,6 +64,7 @@
  static int    VERBOSE;     //  -v: Verbose output
  static int    CHAIN_BREAK; //  -s
@@ -154,7 +154,145 @@ diff -ru orig/FastGA.c src/FastGA.c
                              if (rlen >= alnMin && alnRate*rlen >= path->diffs)
                                { Compress_TraceTo8(ovl,0);
                                  if (fwrite(ovl,OVL_SIZE,1,tfile) != 1)
-@@ -3608,7 +3635,9 @@
+@@ -2602,6 +2629,8 @@
+       int      j, k, where, dist;
+       Path     tpath;
+       void    *tcopy;
++      int      fg_dup = 0, fg_09 = 0, fg_fuse = 0, fg_box = 0, fg_10 = 0;   //  mmat
++      void    *fg_pre = NULL;
+ 
+       oblock = Malloc(nmem,"Allocating overlap block");
+       perm   = Malloc(nlas*sizeof(Overlap *),"Allocating permutation array");
+@@ -2614,6 +2643,10 @@
+                          Prog_Name,SORT_PATH,ALGN_PAIR,pair->tid);
+           Clean_Exit(1);
+         }
++      if (CALL_LOG)
++        { fg_pre = Malloc(nmem,"mmat: the list before removal");
++          memcpy(fg_pre,oblock,nmem);
++        }
+ 
+       { void *off;
+ 
+@@ -2645,23 +2678,24 @@
+ 
+               if (op->abpos == wp->abpos && op->bbpos == wp->bbpos)
+                 if (op->aepos == wp->aepos && op->bepos == wp->bepos)
+-                  { if (op->diffs < wp->aepos)    //  = endpoints
+-                      { w->flags |= ELIMINATED;
++                  { if (op->diffs != wp->diffs) fg_09 += 1;
++                    if (op->diffs < wp->aepos)    //  = endpoints
++                      { w->flags |= ELIMINATED; fg_dup += 1;
+                         continue;
+                       }
+                     else
+-                      { o->flags |= ELIMINATED;
++                      { o->flags |= ELIMINATED; fg_dup += 1;
+                         break;
+                       }
+                   }
+                 else
+                   { if (op->aepos > wp->aepos)    //  a-interval of one contained in the other
+-                      { w->flags |= ELIMINATED;
++                      { w->flags |= ELIMINATED; fg_dup += 1;
+                         // printf("  START - %d %d\n",op->aepos-wp->aepos,op->diffs-wp->diffs);
+                         continue;
+                       }
+                     else
+-                      { o->flags |= ELIMINATED;
++                      { o->flags |= ELIMINATED; fg_dup += 1;
+                         // printf("  START . %d %d\n",wp->aepos-op->aepos,wp->diffs-op->diffs);
+                         break;
+                       }
+@@ -2669,12 +2703,12 @@
+               else
+                 if (op->aepos == wp->aepos && op->bepos == wp->bepos) 
+                   { if (op->abpos < wp->abpos)   //  a-interval of one contained in the other
+-                      { w->flags |= ELIMINATED;
++                      { w->flags |= ELIMINATED; fg_dup += 1;
+                         // printf("  END - %d %d\n",wp->abpos-op->abpos,op->diffs-wp->diffs);
+                         continue;
+                       }
+                     else
+-                      { o->flags |= ELIMINATED;
++                      { o->flags |= ELIMINATED; fg_dup += 1;
+                         // printf("  END . %d %d\n",op->abpos-wp->abpos,wp->diffs-op->diffs);
+                         break;
+                       }
+@@ -2719,6 +2753,7 @@
+                   int    d, h, g;
+ 
+                   //  Fuse here
++                  fg_fuse += 1; if (o->flags & ELIMINATED) fg_10 += 1;
+ 
+                   // printf("FUSE %d %d\n",(wp->abpos-op->abpos)+(wp->aepos-op->aepos),
+                                        //  op->aepos-wp->abpos);
+@@ -2765,14 +2800,16 @@
+                 { if ((op->aepos - op->abpos) + BOX_FUZZ >= wp->aepos - wp->abpos)
+                     { if (wp->aepos <= op->aepos+BOX_FUZZ && wp->bbpos >= op->bbpos-BOX_FUZZ &&
+                           wp->bepos <= op->bepos+BOX_FUZZ)
+-                        { w->flags |= ELIMINATED;
++                        { if (o->flags & ELIMINATED) fg_10 += 1; fg_box += 1;
++                          w->flags |= ELIMINATED;
+                           continue;
+                         }
+                     }
+                   else
+                     { if (op->aepos <= wp->aepos+BOX_FUZZ && op->bbpos >= wp->bbpos-BOX_FUZZ &&
+                           op->bepos <= wp->bepos+BOX_FUZZ && op->abpos >= wp->abpos-BOX_FUZZ)
+-                        { o->flags |= ELIMINATED;
++                        { if (o->flags & ELIMINATED) fg_10 += 1; fg_box += 1;
++                          o->flags |= ELIMINATED;
+                           continue;
+                         }
+                     }
+@@ -2845,6 +2882,16 @@
+           if (o->flags & ELIMINATED)
+             continue;
+           hasmem = (o->flags & OWNS_MEMORY);
++          if (CALL_LOG)
++            { uint8 *t = hasmem ? (uint8 *) o->path.trace : (uint8 *) (o+1);
++              uint64 h = 0xcbf29ce484222325ull;
++              int    q;
++              for (q = 0; q < o->path.tlen; q++)
++                h = (h ^ t[q]) * 0x100000001b3ull;
++              fprintf(CALL_LOG,"L\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%016llx\n",
++                      ctg1,ctg2,comp,o->path.abpos,o->path.aepos,o->path.bbpos,o->path.bepos,
++                      o->path.diffs,o->path.tlen,(unsigned long long) h);
++            }
+           o->flags &= RESET_FLAGS;
+           if (fwrite( ((char *) o)+PTR_SIZE, EXO_SIZE, 1, ofile) != 1)
+             { fprintf(stderr,"%s: Could not write to overlap block file %s/%s.%d.las\n",
+@@ -2871,6 +2918,28 @@
+           nmem += EXO_SIZE + o->path.tlen;
+         }
+ 
++      if (CALL_LOG)
++        { fprintf(CALL_LOG,"D\t%d\t%d\t%d\t%lld\t%lld\t%d\t%d\t%d\t%d\t%d\n",
++                  ctg1,ctg2,comp,nlas,nliv,fg_dup,fg_09,fg_fuse,fg_box,fg_10);
++          if (fg_fuse > 0 || fg_10 > 0 || getenv("FASTGA_PRE") != NULL)
++            { void *off = fg_pre;
++              flockfile(CALL_LOG);
++              for (j = 0; j < nlas; j++)
++                { Overlap *o = (Overlap *) off;
++                  uint8   *t = (uint8 *) (o+1);
++                  int      q;
++                  fprintf(CALL_LOG,"P\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t",ctg1,ctg2,comp,
++                          o->path.abpos,o->path.aepos,o->path.bbpos,o->path.bepos,o->path.diffs);
++                  for (q = 0; q < o->path.tlen; q++)
++                    fprintf(CALL_LOG,q ? ",%d" : "%d",t[q]);
++                  fprintf(CALL_LOG,"\n");
++                  off += OVL_SIZE + o->path.tlen;
++                }
++              funlockfile(CALL_LOG);
++            }
++          free(fg_pre);
++        }
++
+       rewind (tfile);
+       free(perm);
+       free(oblock);
+@@ -3608,7 +3677,9 @@
  }
  
  int main(int argc, char *argv[])
@@ -166,8 +304,8 @@ diff -ru orig/FastGA.c src/FastGA.c
    GDB _gdb1, *gdb1 = &_gdb1;
    GDB _gdb2, *gdb2 = &_gdb2;
 diff -ru orig/ONElib.c src/ONElib.c
---- orig/ONElib.c	2026-12-06 20:14:19.000000000 +0000
-+++ src/ONElib.c	2026-12-06 20:15:17.000000000 +0000
+--- orig/ONElib.c	2026-12-07 08:40:02.000000000 +0000
++++ src/ONElib.c	2026-12-07 08:40:02.000000000 +0000
 @@ -305,10 +305,10 @@
    // first load the universal header and footer (non-alphabetic) line types 
    // do this by writing their schema into a temporary file and parsing it into the base schema

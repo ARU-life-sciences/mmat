@@ -16,9 +16,13 @@
 //! reads what its contig buffer holds past the contig's closing 4 (FG-24):
 //! what contigs loaded earlier left there. A [`Searcher`] keeps the history
 //! of its buffers (`Buffer`), so that it reads the same.
+//!
+//! The alignments of each contig pair and strand then lose their
+//! duplicates ([`dedup`](super::dedup)).
 
 use super::chain::{ChainParams, Hit, Placed, pair_chains};
 use super::contig::Contig;
+use super::dedup::{Events, Rec, dedup, log_left};
 use super::spec::Spec;
 use super::wave::{Path, Seq, Work, local_alignment};
 use crate::Genome;
@@ -40,7 +44,7 @@ pub(crate) fn ave_corr() -> f64 {
     1. - ALIGN_RATE
 }
 
-/// An alignment found along a hit, before duplicates are removed.
+/// An alignment left once duplicates are removed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Aln {
     pub actg: u32,
@@ -48,7 +52,7 @@ pub(crate) struct Aln {
     /// B against A's reverse complement (the path is in A's forward
     /// coordinates and B's reverse-complement ones)
     pub comp: bool,
-    pub path: Path,
+    pub rec: Rec,
 }
 
 /// The two genomes as FastGA aligns them: contigs, and the frame of its
@@ -79,10 +83,18 @@ pub(crate) struct Searcher<'g> {
     abuf: Buffer,
     bbuf: Buffer,
     keep: bool,
-    /// the alignments kept, if `keep`
+    /// the alignments of the pair being searched
+    found: Vec<Rec>,
+    /// the alignments left, if `keep`
     pub alns: Vec<Aln>,
-    /// alignments kept (FastGA's "aln's")
+    /// alignments kept along the hits (FastGA's "aln's")
     pub kept: u64,
+    /// alignments left once duplicates are removed ("non-redundant"), and
+    /// the sum of their lengths on A
+    pub live: u64,
+    pub cover: u64,
+    /// what the removal of duplicates did
+    pub events: Events,
     /// hits
     pub hits: u64,
     /// the call log: a line per hit and per step
@@ -101,14 +113,19 @@ impl<'g> Searcher<'g> {
             abuf: Buffer::new(g.a_max),
             bbuf: Buffer::new(g.b_max),
             keep,
+            found: Vec::new(),
             alns: Vec::new(),
             kept: 0,
+            live: 0,
+            cover: 0,
+            events: Events::default(),
             hits: 0,
             log: log.then(Vec::new),
         }
     }
 
-    /// Searches the hits of one contig pair, from its sorted seeds.
+    /// Searches the hits of one contig pair, from its sorted seeds, and
+    /// removes the duplicates among the alignments found.
     pub(crate) fn pair(&mut self, actg: u32, bctg: u32, comp: bool, seeds: &[Placed], p: &ChainParams) {
         let alen = self.g.ca[actg as usize].len as i64;
         let blen = self.g.cb[bctg as usize].len as i64;
@@ -122,6 +139,22 @@ impl<'g> Searcher<'g> {
             }
             self.hit(actg, bctg, comp, selfish, alen, blen, h, &mut alast);
         });
+        if self.found.is_empty() {
+            return;
+        }
+        let found = std::mem::take(&mut self.found);
+        let nlas = found.len();
+        let mut ev = Events::default();
+        let left = dedup(found, &mut ev);
+        self.live += left.len() as u64;
+        self.cover += left.iter().map(|r| (r.aepos - r.abpos) as u64).sum::<u64>();
+        self.events.add(&ev);
+        if let Some(log) = &mut self.log {
+            log_left(log, (actg, bctg, comp), nlas, &left, &ev);
+        }
+        if self.keep {
+            self.alns.extend(left.into_iter().map(|rec| Aln { actg, bctg, comp, rec }));
+        }
     }
 
     /// One hit: its tube in alignment coordinates, then the steps along it
@@ -226,9 +259,7 @@ impl<'g> Searcher<'g> {
             }
             if keep {
                 self.kept += 1;
-                if self.keep {
-                    self.alns.push(Aln { actg, bctg, comp, path: p.clone() });
-                }
+                self.found.push(Rec::new(p));
             }
             let eant = if comp { (alen + blen) - (p.abpos + p.bbpos) as i64 } else { (p.aepos + p.bepos) as i64 };
             alow = if eant <= alow { amid } else { eant };
