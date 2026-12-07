@@ -6,7 +6,7 @@
 #       writes tests/data/align/fastga_wave.fa.gz (300 cases from seed 1, lengths at 0.3)
 #       and fastga_wave.tsv, which `cargo test` checks
 #   bash bench/fastga_wave.sh FASTGA_SRC repro
-#       FG-22 and FG-23 on tests/data/align/fastga_wave_fg.fa: AddressSanitizer's report of
+#       FG-22, FG-23 and FG-24 on tests/data/align/fastga_wave_fg.fa: AddressSanitizer's report of
 #       align.c's reads outside A and B, cases FastGA never finishes or crashes on, and FastGA's
 #       answers with a base or a 4 after A's end
 #   bash bench/fastga_wave.sh FASTGA_SRC speed SEED N SCALE TESTBIN [ROUNDS]

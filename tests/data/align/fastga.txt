@@ -1,86 +1,86 @@
 # FastGA 1.2 (module fastga/1.2-c1) -v counts on a.fa.gz and b.fa.gz, by
-# bench/fastga_expected.py; the hits line is cut after the hit count.
+# bench/fastga_expected.py; the hits line is cut after the alignment count.
 >pairT1
   Kept:         244820 kmers,      265098( 96.6%) positions
   Dropped:         122 kmers,        9261(  3.4%) positions
   Kept:         217229 kmers,      209657( 87.9%) positions
   Dropped:          67 kmers,       28938( 12.1%) positions
   Total seeds = 32777, ave. len = 24.8, seeds per genome position = 1.3
-  Total hits over 85bp = 121
+  Total hits over 85bp = 121, 129 aln's
 >swapT1
   Kept:         217229 kmers,      209657( 87.9%) positions
   Dropped:          67 kmers,       28938( 12.1%) positions
   Kept:         244820 kmers,      265098( 96.6%) positions
   Dropped:         122 kmers,        9261(  3.4%) positions
   Total seeds = 34402, ave. len = 24.9, seeds per genome position = 1.3
-  Total hits over 85bp = 138
+  Total hits over 85bp = 138, 150 aln's
 >selfaT1
   Kept:         244820 kmers,      265098( 96.6%) positions
   Dropped:         122 kmers,        9261(  3.4%) positions
   Total seeds = 73184, ave. len = 17.2, seeds per G1 position = 0.3
-  Total hits over 85bp = 711
+  Total hits over 85bp = 711, 837 aln's
 >selfbT1
   Kept:         217229 kmers,      209657( 87.9%) positions
   Dropped:          67 kmers,       28938( 12.1%) positions
   Total seeds = 59949, ave. len = 18.5, seeds per G1 position = 0.3
-  Total hits over 85bp = 826
+  Total hits over 85bp = 826, 923 aln's
 >pairT2
   Kept:         244820 kmers,      265098( 96.6%) positions
   Dropped:         122 kmers,        9261(  3.4%) positions
   Kept:         217229 kmers,      209657( 87.9%) positions
   Dropped:          67 kmers,       28938( 12.1%) positions
   Total seeds = 32777, ave. len = 24.8, seeds per genome position = 1.3
-  Total hits over 85bp = 121
+  Total hits over 85bp = 121, 129 aln's
 >swapT2
   Kept:         217229 kmers,      209657( 87.9%) positions
   Dropped:          67 kmers,       28938( 12.1%) positions
   Kept:         244820 kmers,      265098( 96.6%) positions
   Dropped:         122 kmers,        9261(  3.4%) positions
   Total seeds = 34402, ave. len = 24.9, seeds per genome position = 1.3
-  Total hits over 85bp = 138
+  Total hits over 85bp = 138, 150 aln's
 >selfaT2
   Kept:         244820 kmers,      265098( 96.6%) positions
   Dropped:         122 kmers,        9261(  3.4%) positions
   Total seeds = 73183, ave. len = 17.2, seeds per G1 position = 0.3
-  Total hits over 85bp = 711
+  Total hits over 85bp = 711, 837 aln's
 >selfbT2
   Kept:         217229 kmers,      209657( 87.9%) positions
   Dropped:          67 kmers,       28938( 12.1%) positions
   Total seeds = 59949, ave. len = 18.5, seeds per G1 position = 0.3
-  Total hits over 85bp = 826
+  Total hits over 85bp = 826, 923 aln's
 >pairT4
   Kept:         244820 kmers,      265098( 96.6%) positions
   Dropped:         122 kmers,        9261(  3.4%) positions
   Kept:         217229 kmers,      209657( 87.9%) positions
   Dropped:          67 kmers,       28938( 12.1%) positions
   Total seeds = 32777, ave. len = 24.8, seeds per genome position = 1.3
-  Total hits over 85bp = 121
+  Total hits over 85bp = 121, 129 aln's
 >swapT4
   Kept:         217229 kmers,      209657( 87.9%) positions
   Dropped:          67 kmers,       28938( 12.1%) positions
   Kept:         244820 kmers,      265098( 96.6%) positions
   Dropped:         122 kmers,        9261(  3.4%) positions
   Total seeds = 34402, ave. len = 24.9, seeds per genome position = 1.3
-  Total hits over 85bp = 138
+  Total hits over 85bp = 138, 150 aln's
 >selfaT4
   Kept:         244820 kmers,      265098( 96.6%) positions
   Dropped:         122 kmers,        9261(  3.4%) positions
   Total seeds = 73183, ave. len = 17.2, seeds per G1 position = 0.3
-  Total hits over 85bp = 711
+  Total hits over 85bp = 711, 837 aln's
 >selfbT4
   Kept:         217229 kmers,      209657( 87.9%) positions
   Dropped:          67 kmers,       28938( 12.1%) positions
   Total seeds = 59948, ave. len = 18.5, seeds per G1 position = 0.3
-  Total hits over 85bp = 826
+  Total hits over 85bp = 826, 923 aln's
 >pairopts
   Kept:         243347 kmers,      252538( 94.2%) positions
   Dropped:        1595 kmers,       15541(  5.8%) positions
   Kept:         216386 kmers,      201689( 86.0%) positions
   Dropped:         910 kmers,       32922( 14.0%) positions
   Total seeds = 28281, ave. len = 25.2, seeds per genome position = 1.1
-  Total hits over 60bp = 141
+  Total hits over 60bp = 141, 142 aln's
 >selfopts
   Kept:         243347 kmers,      252538( 94.2%) positions
   Dropped:        1595 kmers,       15541(  5.8%) positions
   Total seeds = 54120, ave. len = 17.0, seeds per G1 position = 0.2
-  Total hits over 60bp = 611
+  Total hits over 60bp = 611, 625 aln's

@@ -105,7 +105,9 @@ FG-05 to FG-20, from a critical reading of FastGA's path from a hit to a PAF lin
   at align.c:849 in later waves while nothing has passed the start.
 - Category: bug (an out-of-bounds read). Severity: low. *Confirmed* through FastGA's own align.c in
   `bench/fastga_wave.c` (AddressSanitizer: "READ of size 1 ... 0 bytes to the right of" A's
-  buffer); not yet looked for in FastGA's own runs (stage 3, step 4 will count it).
+  buffer). Not seen in FastGA's own runs: an instrumented FastGA (`bench/fastga_calls.sh`) flagged
+  it in none of the 5,521,123 local alignments of napi, pieris, napiself and the bats (jobs
+  111824 and 114667).
 - What happens: when a diagonal of the first wave reaches an end of A or B, align.c asks whether
   its best point is at an end, to decide whether to go on. If no diagonal got past the starting
   anti-diagonal, the best point is still the initial `(anti, (anti-hgh)>>1)`, which for odd
@@ -114,7 +116,8 @@ FG-05 to FG-20, from a critical reading of FastGA's path from a hit to a PAF lin
   that byte is inside the contig buffer (`New_Contig_Buffer`, maxctg+4 bytes) but stale: what an
   earlier, longer contig left there, or fresh memory, so nearly always a base (the wave goes on),
   and a 4 only after a contig exactly one base longer. In the 264,200 fuzz cases of jobs 106458
-  and 106459 the check read past A 242 times.
+  and 106459 the best point's A position was past A's end 242 times (align.c reads it there
+  unless B's base is a 4).
 - mmat now: `src/align/wave.rs` keeps a base (0) after A's closing 4, so it decides as FastGA
   nearly always does. On the FG-22 case FastGA gives the same answer with a base or a 4 there;
   where the read leads into FG-23, a 4 makes it stop and a base can make it read outside the
@@ -129,11 +132,13 @@ FG-05 to FG-20, from a critical reading of FastGA's path from a hit to a PAF lin
 - Where: align.c:556-583 and 840-880 (forward_wave; reverse_wave alike): the clip after a wave
   reaches an end (`hgh = aclip-1`, `low = bclip+1`) can drop every diagonal, and the loop goes on
   if `more` was set again.
-- Category: bug (out-of-bounds reads, an endless loop, a crash). Severity: medium if FastGA's own
-  hit loop can reach it (a thread would spin for ever, or FastGA crash), else low; stage 3 step 4
-  will look. *Confirmed* through align.c in `bench/fastga_wave.c` (AddressSanitizer: "READ of
-  size 1 ... 7 bytes to the left of" A's buffer at align.c:756 in one case; in another, reads 1
-  and 2 bytes before B at align.c:749 and no end).
+- Category: bug (out-of-bounds reads, an endless loop, a crash). Severity: low: FastGA's own hit
+  loop did not reach it in 5,521,123 local alignments on napi, pieris, napiself and the bats
+  (flagged by `bench/fastga_calls.sh`'s instrumented FastGA, jobs 111824 and 114667), though if
+  it did a thread would spin for ever or FastGA crash. *Confirmed* through align.c in
+  `bench/fastga_wave.c` (AddressSanitizer: "READ of size 1 ... 7 bytes to the left of" A's
+  buffer at align.c:756 in one case; in another, reads 1 and 2 bytes before B at align.c:749 and
+  no end).
 - What happens: the clip drops every diagonal from the lowest one that reached A's end upwards,
   including ones that did not reach it, so the band can be left empty while the best point is
   not at an end (or FG-22's byte says it is not). The next wave then grows two new diagonals from
@@ -158,3 +163,39 @@ FG-05 to FG-20, from a critical reading of FastGA's path from a hit to a PAF lin
   FastGA never finishes; case FG-23-crash: A of 3 bases complemented, B of 2,978, diagonal -2869
   on anti-diagonal 2876); tests `align::wave::tests::fg23_stops_with_no_diagonals`,
   `fg23_loop_stops` and `fg23_crash_stops`.
+
+### FG-24 A tube can start past a contig's end, where the waves read what earlier contigs left
+- Where: FastGA.c:2427-2452 (align_contigs: each step's tube, diagonals dgmin..dgmax on
+  anti-diagonal amid, is clipped at B's start, `dgmin = -amid`, but not at either contig's end);
+  align.c:479 and 749 (forward_wave follows each diagonal until B gives a 4 or a mismatch, so a
+  diagonal that starts past B's closing 4 never meets it; reverse_wave alike).
+- Category: bug (reads outside the contig; for the longest contig, outside the buffer). Severity:
+  low. *Confirmed* in FastGA's own runs (instrumented by `bench/fastga_calls.sh`, job 111824): 3 of
+  5,521,123 local alignments start with part of the tube past a contig's end: by up to 20 bases
+  past B's (napiself, A contig 72 against B contig 54), 11 past B's (bats, A 711 reversed against
+  B 664) and 14 past A's (bats, A 1099 reversed against B 954); none in napi or pieris (counted
+  on mmat's call logs, which equal FastGA's, job 116974).
+- What happens: at a hit's last step amid is its highest anti-diagonal, and on that anti-diagonal
+  the tube's lower diagonals lie at B positions up to half its width (64) beyond the top one's;
+  near B's end they start past it (and the top ones past A's end). The waves read on into what
+  FastGA's contig buffer holds there: it is as long as the longest contig, new for each thread,
+  strand and part (0s, as the system gives memory this large to malloc), and never cleared, so past a contig's closing 4 lie the bases, 4 and
+  padding of the last longer contig the thread loaded (A's complemented on the reverse strand),
+  or 0s. B contigs come longest first for each A contig, so B's bytes there are those of the B
+  contig before; A's are those of the A contig before in the thread's share, which depends on
+  the thread count. On bytes unlike A those diagonals die at once, and in all three cases
+  FastGA's answer is the same with 0s there (job 114951). Where they resemble A, align.c follows
+  them: with 40 bytes matching A, it reports B 201..242 of a 200-base B; with all 64 bytes given
+  matching A, it runs past them and never finishes.
+- mmat now: `src/align/hits.rs` replays each search's buffers (`Buffer`): each sequence carries
+  the 1,024 bytes FastGA's buffer would hold past its closing 4, from the contigs loaded before
+  in the same search, then reads 4s. It reads what FastGA reads wherever the contigs loaded
+  before are the same, which holds for B within each A contig in self comparisons (all of an A
+  contig's pairs are in one search) but not always at the start of mmat's searches. On the four
+  genome pairs its call lists equal FastGA's (job 114667).
+- Recommendation: clip each step's tube to both contigs, as it is clipped at B's start.
+- Repro: `bash bench/fastga_wave.sh FASTGA_SRC repro` (cases FG-24-zero, -rand, -diag20 and
+  -diag40 of `tests/data/align/fastga_wave_fg.fa`: B is A's first 200 bases with 6 changed, the
+  tube diagonals -30..30 on anti-diagonal 400, and B's buffer holds after its 4 0s, random
+  bases, or bases matching A along diagonal -10 for 20 or 40 then random); test
+  `align::wave::tests::fg24_reads_past_b_end`.

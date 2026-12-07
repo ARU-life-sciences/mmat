@@ -1,0 +1,194 @@
+diff -ru orig/align.c src/align.c
+--- orig/align.c	2026-12-06 20:14:18.000000000 +0000
++++ src/align.c	2026-12-06 20:15:17.000000000 +0000
+@@ -348,6 +348,8 @@
+     int mark;
+   } Pebble;
+ 
++__thread int FG_EV = 0;
++
+ static int VectorEl = 6*sizeof(int) + sizeof(BVEC);
+ 
+ static int forward_wave(_Work_Data *work, _Align_Spec *spec, Alignment *align, Path *bpath,
+@@ -556,7 +558,8 @@
+   }
+ 
+   if (more == 0)
+-    { if (bseq[besty] != 4 && aseq[besta - besty] != 4)
++    { if (bseq[besty] != 4 && besta - besty > align->alen) FG_EV |= 1;
++      if (bseq[besty] != 4 && aseq[besta - besty] != 4)
+         more = 1;
+       if (hgh >= aclip)
+         { hgh = aclip-1;
+@@ -589,6 +592,8 @@
+ 
+   /* Compute successive waves until no furthest reaching points remain */
+ 
++  if (hgh < low && more) FG_EV |= 2;
++
+   while (more && lasta >= besta - TRIM_MLAG)
+     { int     k, n;
+       int     ua, ub;
+@@ -846,7 +851,8 @@
+         }
+ 
+       if (more == 0)
+-        { if (bseq[besty] != 4 && aseq[besta-besty] != 4)
++        { if (bseq[besty] != 4 && besta - besty > align->alen) FG_EV |= 1;
++          if (bseq[besty] != 4 && aseq[besta-besty] != 4)
+             more = 1;
+           if (hgh >= aclip)
+             { hgh = aclip-1;
+@@ -883,6 +889,7 @@
+               low += 1;
+             break;
+           }
++      if (hgh < low && more && lasta >= besta - TRIM_MLAG) FG_EV |= 2;
+ 
+ #ifdef WAVE_STATS
+       k = (hgh-low)+1;
+@@ -1214,7 +1221,8 @@
+   }
+ 
+   if (more == 0)
+-    { if (bseq[besty] != 4 && aseq[besta - besty] != 4)
++    { if (bseq[besty] != 4 && besta - besty < -1) FG_EV |= 4;
++      if (bseq[besty] != 4 && aseq[besta - besty] != 4)
+         more = 1;
+       if (low <= aclip)
+         { low = aclip+1;
+@@ -1245,6 +1253,8 @@
+   print_wave(V,M,low,hgh,besta);
+ #endif
+ 
++  if (hgh < low && more) FG_EV |= 2;
++
+   while (more && lasta <= besta + TRIM_MLAG)
+     { int    k, n;
+       int    ua, ub;
+@@ -1500,7 +1510,8 @@
+         }
+ 
+       if (more == 0)
+-        { if (bseq[besty] != 4 && aseq[besta - besty] != 4)
++        { if (bseq[besty] != 4 && besta - besty < -1) FG_EV |= 4;
++      if (bseq[besty] != 4 && aseq[besta - besty] != 4)
+             more = 1;
+           if (low <= aclip)
+             { low = aclip+1;
+@@ -1537,6 +1548,7 @@
+               low += 1;
+             break;
+           }
++      if (hgh < low && more && lasta <= besta + TRIM_MLAG) FG_EV |= 2;
+ 
+ #ifdef WAVE_STATS
+       k = (hgh-low)+1;
+diff -ru orig/align.h src/align.h
+--- orig/align.h	2026-12-06 20:14:18.000000000 +0000
++++ src/align.h	2026-12-06 20:15:17.000000000 +0000
+@@ -124,6 +124,8 @@
+      whether or not the chain concept applies to a given collection or not.
+ ***/
+ 
++extern __thread int FG_EV;   //  mmat: 1 FG-22, 2 FG-23, 4 a reverse read before A
++
+ #define COMP_FLAG  0x1
+ #define ACOMP_FLAG 0x2   //  A-sequence is complemented, not B !  Only Local_Alignment notices
+ 
+diff -ru orig/FastGA.c src/FastGA.c
+--- orig/FastGA.c	2026-12-06 20:14:18.000000000 +0000
++++ src/FastGA.c	2026-12-06 20:15:17.000000000 +0000
+@@ -64,6 +64,7 @@
+ static int    VERBOSE;     //  -v: Verbose output
+ static int    CHAIN_BREAK; //  -s
+ static int    CHAIN_MIN;   //  -c
++static FILE  *CALL_LOG;    //  mmat: the file FASTGA_CALLS names
+ static int    ALIGN_MIN;   //  -a
+ static double ALIGN_RATE;  //  1.-e
+ static int    NTHREADS;    //  -T
+@@ -2416,6 +2417,10 @@
+                         }
+ #endif
+ 
++                      if (CALL_LOG)
++                        fprintf(CALL_LOG,"H\t%d\t%d\t%d\t%lld\t%d\t%d\t%d\t%lld\t%lld\t%lld\n",
++                                ctg1,ctg2,comp,cdiag,aux,dgmin,dgmax,alow,ahgh,alast);
++
+                       if (ahgh > alast)
+                         { int rlen;
+ 
+@@ -2434,6 +2439,7 @@
+                                   }
+                               }
+ 
++                            FG_EV = 0;
+                             if (self)
+                               { if (dgmin > 0)
+                                   { if (Local_Alignment(align,work,spec,
+@@ -2454,6 +2460,27 @@
+                               }
+ 
+                             rlen = path->aepos - path->abpos;
++                            if (CALL_LOG)
++                              { int straddle = (self && dgmin <= 0 && dgmax >= 0);
++                                int lb = -1, hb = -1, q;
++                                uint64 h = 0xcbf29ce484222325ull;
++                                if (self && dgmin > 0) lb = dgmin-1;
++                                if (self && !straddle && dgmax < 0) hb = -(dgmax+1);
++                                if (!straddle)
++                                  for (q = 0; q < path->tlen; q++)
++                                    { h = (h ^ ((uint16 *) path->trace)[q]) * 0x100000001b3ull; }
++                                if (straddle)
++                                  fprintf(CALL_LOG,"C\t%d\t%d\t%d\t%d\t%d\t%lld\tS\tS\t%d\t%d\t%d\t%d\t%d\t-\t-\t%d\t%d\n",
++                                          ctg1,ctg2,comp,dgmin,dgmax,amid,path->abpos,path->aepos,
++                                          path->bbpos,path->bepos,path->diffs,
++                                          rlen >= alnMin && alnRate*rlen >= path->diffs,FG_EV);
++                                else
++                                  fprintf(CALL_LOG,"C\t%d\t%d\t%d\t%d\t%d\t%lld\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%016llx\t%d\t%d\n",
++                                          ctg1,ctg2,comp,dgmin,dgmax,amid,lb,hb,path->abpos,path->aepos,
++                                          path->bbpos,path->bepos,path->diffs,path->tlen,
++                                          (unsigned long long) h,
++                                          rlen >= alnMin && alnRate*rlen >= path->diffs,FG_EV);
++                              }
+                             if (rlen >= alnMin && alnRate*rlen >= path->diffs)
+                               { Compress_TraceTo8(ovl,0);
+                                 if (fwrite(ovl,OVL_SIZE,1,tfile) != 1)
+@@ -3608,7 +3635,9 @@
+ }
+ 
+ int main(int argc, char *argv[])
+-{ Kmer_Stream *T1, *T2;
++{
++  CALL_LOG = getenv("FASTGA_CALLS") ? fopen(getenv("FASTGA_CALLS"),"w") : NULL;
++ Kmer_Stream *T1, *T2;
+   Post_List   *P1, *P2;
+   GDB _gdb1, *gdb1 = &_gdb1;
+   GDB _gdb2, *gdb2 = &_gdb2;
+diff -ru orig/ONElib.c src/ONElib.c
+--- orig/ONElib.c	2026-12-06 20:14:19.000000000 +0000
++++ src/ONElib.c	2026-12-06 20:15:17.000000000 +0000
+@@ -305,10 +305,10 @@
+   // first load the universal header and footer (non-alphabetic) line types 
+   // do this by writing their schema into a temporary file and parsing it into the base schema
+   { errno = 0 ;
+-    static char template[64] ;
++    static char template[1024] ;
+ #define VALGRIND_MACOS
+ #ifdef VALGRIND_MACOS // MacOS valgrind is missing functions to make temp files it seems
+-    sprintf (template, "/tmp/OneSchema.%d", getpid()) ;
++    sprintf (template, "%s/OneSchema.%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", getpid()) ;
+     vf->f = fopen (template, "w+") ;
+     if (errno) die ("failed to open temporary file %s errno %d\n", template, errno) ;
+ #else
+@@ -393,8 +393,8 @@
+   
+ OneSchema *oneSchemaCreateFromText (const char *text) // write to temp file and call CreateFromFile()
+ {
+-  static char template[64] ;
+-  sprintf (template, "/tmp/OneTextSchema-%d.schema", getpid()) ;
++  static char template[1024] ;
++  sprintf (template, "%s/OneTextSchema-%d.schema", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", getpid()) ;
+ 
+   errno = 0 ;
+   FILE *f = fopen (template, "w") ;

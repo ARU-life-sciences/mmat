@@ -244,11 +244,37 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    Each of nine deliberate slips makes the fixture fail (in 1 to 161 of the 300 cases); the lag
    constants off by one (WAVE_LAG 69, TRIM_MLAG 249) do not. Speed: the port runs at align.c's
    speed, 1.46 s against 1.40 s (medians of five rounds in turn, 2,999 cases, one EPYC 7713
-   node, job 105352). Step 4 must count FG-22 and FG-23 in FastGA's own runs.
+   node, job 105352).
 4. The hit loop (tube conversion, 128-step windows, blocking, filter, end anti-diagonal, FG-07/08):
    the per (A, B, strand) list of calls equal to an instrumented FastGA's
    (`bench/s3/review/instr.patch`, extended) on the fixtures; `-v` "aln's" equal (a x b 129, a
    with itself 837).
+   **Done** (6 Dec 2026): `src/align/hits.rs` (with the chain merge's hit test in
+   `src/align/chain.rs`) runs each hit's steps in FastGA's order, and `mmat align --counts` now
+   reports "aln's". `bench/fastga_calls.patch` makes FastGA write a line per hit and per step (the
+   tube and borders it calls Local_Alignment with, the end points, diffs, a hash of the trace,
+   kept or not, and flags for FG-22 and FG-23), and `mmat align --calls` writes the same lines.
+   On the fixtures they are equal pair by pair at -t 1 and 4 (`tests/align.rs`: a x b 27 pairs,
+   121 hits, 150 steps, 129 kept; b x a 138/167/150; a with itself 711/1,223/837, 22 steps on
+   the main diagonal; b with itself 826/1,134/923), and FastGA's logs are the same at -T 1, 2
+   and 4. On whole genomes (`bench/fastga_calls.sh run`, 4 threads, job 114667) every pair's list
+   equals FastGA's, with the `-v` counts: napi 6,979 pairs (660,750 hits, 838,584 steps, 756,210
+   kept), pieris 3,681 (289,433 / 559,450 / 429,283), napiself 9,864 (1,922,581 / 2,007,224 with
+   5,351 on the main diagonal / 1,947,537) and the bats 157,105 (1,489,163 / 2,121,216 /
+   1,818,298). FastGA's own runs flag neither FG-22 nor FG-23 in their 5,521,123 local
+   alignments. They found FG-24: 3 tubes (napiself 1, bats 2) start partly past a contig's end,
+   where align.c reads what earlier contigs left in its buffer; mmat panicked there, and now
+   replays FastGA's buffers (`notes/fastga_review.md`); with 0s there instead the answers are the
+   same (job 114951). Mutations caught by the fixtures: a straddle forgetting the last path, no
+   blocking, a keep rate of 0.34, the reverse strand's end anti-diagonal. Pairs in genome order
+   rather than FastGA's change nothing, there or on napiself (job 119313): the order only reaches
+   FG-08's path carried from one pair to the next and FG-24's buffers, and neither made a
+   difference in these data. Wall time at 4 threads, with call logs (FastGA's includes its PAF):
+   napi 164 s against 242, pieris 134 against 212, the bats 776 against 1,061, but napiself 561
+   against 277; without logs its chain and hit phase alone takes 566 s, after 18.6 s of seeds (job
+   117298; 450 million seeds spilled). The aligner's calls are FastGA's and run at align.c's
+   speed, so step 7 should look first at how the work is shared: with itself mmat puts all of a
+   contig's pairs in one bucket, 32 buckets in all.
 5. Duplicate removal (both loops, entwine, fusion, BOX_ELIM): the same survivors on FastGA's own
    dumped lists before removal (which also reach fusion, never seen in generated data); `-v`
    "non-redundant / ave len" equal (106 / 1,465 and 512 / 812).

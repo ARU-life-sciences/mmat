@@ -1,12 +1,15 @@
 //! `mmat align --counts` against FastGA 1.2's `-v` counts on two small
 //! genomes cut from ilPieNapi1.2 and ilPieNapi4.1 (tests/data/align, made
-//! by bench/make_align_fixtures.py; the counts by bench/fastga_expected.py).
+//! by bench/make_align_fixtures.py; the counts by bench/fastga_expected.py),
+//! and the search along each hit against FastGA's own, call by call
+//! (bench/fastga_calls.sh).
 //! They have soft-masking, IUPAC letters, N and n runs, a contig too short
 //! for a 40-mer, telomeric repeats (40-mers dropped as too frequent) and a
 //! reverse-complemented duplicate. A genome with itself is run at 1, 2 and
 //! 4 threads, since FastGA's self seed count depends on its thread count.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -115,4 +118,56 @@ fn command_line_counts() {
     let out = Command::new(mmat).args(["align", "--counts", "--memory", "lots"]).arg(&a).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a size"));
+}
+
+/// A call log's lines by (A contig, B contig, strand), in order; FastGA's
+/// FG-22/FG-23 flags (the last column of its steps) must be 0 and are left
+/// out.
+fn by_pair(text: &str, flags: bool) -> BTreeMap<(u32, u32, u8), Vec<String>> {
+    let mut out: BTreeMap<_, Vec<String>> = BTreeMap::new();
+    for line in text.lines() {
+        let mut f: Vec<&str> = line.split('\t').collect();
+        if flags && f[0] == "C" {
+            assert_eq!(f.pop(), Some("0"), "{line}");
+        }
+        let key = (f[1].parse().unwrap(), f[2].parse().unwrap(), f[3].parse().unwrap());
+        out.entry(key).or_default().push(f.join("\t"));
+    }
+    out
+}
+
+/// Each hit, its tube and every local alignment along it (with its end
+/// points, differences, trace and whether it is kept) as FastGA 1.2's
+/// instrumented build logs them at one thread, for each contig pair, in
+/// order: FG-07's skipped steps and FG-08's stale end points included.
+#[test]
+fn calls_match_fastga() {
+    let mut gz = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(data("fastga_calls.txt.gz")).unwrap())
+        .read_to_string(&mut gz)
+        .unwrap();
+    let mut want = HashMap::new();
+    for block in gz.split('>').skip(1) {
+        let (name, lines) = block.split_once('\n').unwrap();
+        want.insert(name, lines);
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    for (case, a, b) in
+        [("pair", "a.fa.gz", Some("b.fa.gz")), ("swap", "b.fa.gz", Some("a.fa.gz")), ("selfa", "a.fa.gz", None), ("selfb", "b.fa.gz", None)]
+    {
+        let ga = Genome::open(data(a)).unwrap();
+        let gb = b.map(|b| Genome::open(data(b)).unwrap());
+        for t in [1, 4] {
+            let log = dir.join(format!("mmat-calls-{case}-{t}-{}", std::process::id()));
+            let opts = AlignOptions { threads: t, calls: Some(log.clone()), ..Default::default() };
+            counts(&ga, gb.as_ref(), &opts).unwrap();
+            let got = std::fs::read_to_string(&log).unwrap();
+            std::fs::remove_file(&log).unwrap();
+            let (x, y) = (by_pair(want[case], true), by_pair(&got, false));
+            assert_eq!(x.len(), y.len(), "{case}: pairs");
+            for (k, v) in &x {
+                assert_eq!(Some(v), y.get(k), "{case} at {t} threads, pair {k:?}");
+            }
+        }
+    }
 }

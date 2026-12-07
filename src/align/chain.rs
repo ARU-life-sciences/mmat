@@ -76,6 +76,11 @@ fn anti(s: Placed) -> i64 {
 fn len(s: Placed) -> i64 {
     (s & 63) as i64
 }
+/// The diagonal within its band (0 to 63).
+#[inline]
+fn dg(s: Placed) -> i64 {
+    ((s >> 6) & 63) as i64
+}
 
 /// Chain settings in anti-diagonal units (two per base), as FastGA keeps
 /// them: `-c` and `-s` doubled.
@@ -88,31 +93,58 @@ pub(crate) struct ChainParams {
     pub max_gap: i64,
 }
 
+/// A chain covering `min_cover` anti-diagonals: a hit, where FastGA looks
+/// for alignments. Its tube is in FastGA's seed coordinates: diagonals
+/// `dgmin..=dgmax` counted from the start of band `band` (0 to 127, the
+/// band above holding 64 to 127), anti-diagonals `alow` (its first seed's)
+/// to `ahgh` (the furthest a seed reached).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hit {
+    pub band: u64,
+    /// whether the band above is in its pair of bands (FastGA's `aux`)
+    pub aux: bool,
+    pub dgmin: i64,
+    pub dgmax: i64,
+    pub alow: i64,
+    pub ahgh: i64,
+}
+
 /// Counts the chains in sorted seeds (all of one strand) that cover
 /// `min_cover` anti-diagonals: FastGA's "hits".
+#[cfg(test)]
 pub(crate) fn count_hits(seeds: &[Placed], p: &ChainParams) -> u64 {
     let mut hits = 0;
+    for r in pairs(seeds) {
+        pair_chains(&seeds[r], p, |_, _| hits += 1);
+    }
+    hits
+}
+
+/// The contig pairs in sorted seeds: the ranges of seeds of each.
+pub(crate) fn pairs(seeds: &[Placed]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
     let mut i = 0;
     while i < seeds.len() {
         let mut j = i + 1;
         while j < seeds.len() && pair(seeds[j]) == pair(seeds[i]) {
             j += 1;
         }
-        hits += pair_hits(&seeds[i..j], p);
+        out.push(i..j);
         i = j;
     }
-    hits
+    out
 }
 
-/// `align_contigs` for one contig pair, counting chains instead of
-/// aligning them. Each band is merged by anti-diagonal with the band above
-/// it; a chain ends where a seed starts `max_gap` or more past the
-/// furthest anti-diagonal reached. A chain of seeds from the lower band
-/// alone counts only when that band was not the upper band of the pair
-/// before (`new`), where it was counted already.
-fn pair_hits(s: &[Placed], p: &ChainParams) -> u64 {
+/// `align_contigs`' chains for one contig pair: `each(pairs_of_bands,
+/// hit)` for each hit, in FastGA's order, with the number of pairs of
+/// bands examined so far (FastGA starts its blocking afresh with each).
+/// Each band is merged by anti-diagonal with the band above it; a chain
+/// ends where a seed starts `max_gap` or more past the furthest
+/// anti-diagonal reached. A chain of seeds from the lower band alone
+/// counts only when that band was not the upper band of the pair before
+/// (`new`), where it was counted already.
+pub(crate) fn pair_chains(s: &[Placed], p: &ChainParams, mut each: impl FnMut(u32, Hit)) {
     let n = s.len();
-    let mut hits = 0;
     let mut b = 0;
     let mut cdiag = band(s[0]);
     let mut e = b;
@@ -120,6 +152,7 @@ fn pair_hits(s: &[Placed], p: &ChainParams) -> u64 {
         e += 1;
     }
     let mut new = true;
+    let mut triple = 0;
     loop {
         let m = e;
         let mut aux = false;
@@ -128,12 +161,16 @@ fn pair_hits(s: &[Placed], p: &ChainParams) -> u64 {
             aux = true;
         }
         if new || aux {
+            triple += 1;
             // merge [b, m) (the lower band) and [m, e) by anti-diagonal,
-            // the lower band first on ties
+            // the lower band first on ties; FastGA's starting values,
+            // which only a first seed with no cover (-c 0) would keep
             let (mut si, mut ti) = (b, m);
             let mut ahgh = -p.max_gap;
             let mut cov = 0;
             let mut mix = 0u8;
+            let (mut dgmin, mut dgmax) = (128, 0);
+            let mut alow = if aux { anti(s[b]).min(anti(s[m])) } else { anti(s[b]) };
             loop {
                 let lower = ti >= e || (si < m && anti(s[si]) <= anti(s[ti]));
                 let (x, wch) = if si >= m && ti >= e {
@@ -145,13 +182,15 @@ fn pair_hits(s: &[Placed], p: &ChainParams) -> u64 {
                     ti += 1;
                     (Some(s[ti - 1]), 2)
                 };
+                let hit = |cov: i64, mix: u8| cov >= p.min_cover && (mix != 1 || new);
                 let Some(x) = x else {
-                    if cov >= p.min_cover && (mix != 1 || new) {
-                        hits += 1;
+                    if hit(cov, mix) {
+                        each(triple, Hit { band: cdiag, aux, dgmin, dgmax, alow, ahgh });
                     }
                     break;
                 };
                 let (a, l) = (anti(x), 2 * len(x));
+                let d = dg(x) + if wch == 2 { 64 } else { 0 };
                 if a < ahgh + p.max_gap {
                     let cps = a + l;
                     if cps > ahgh {
@@ -159,13 +198,21 @@ fn pair_hits(s: &[Placed], p: &ChainParams) -> u64 {
                         ahgh = cps;
                     }
                     mix |= wch;
+                    if d < dgmin {
+                        dgmin = d;
+                    } else if d > dgmax {
+                        dgmax = d;
+                    }
                 } else {
-                    if cov >= p.min_cover && (mix != 1 || new) {
-                        hits += 1;
+                    if hit(cov, mix) {
+                        each(triple, Hit { band: cdiag, aux, dgmin, dgmax, alow, ahgh });
                     }
                     cov = l;
                     ahgh = a + l;
                     mix = wch;
+                    alow = a;
+                    dgmin = d;
+                    dgmax = d;
                 }
             }
         }
@@ -185,7 +232,6 @@ fn pair_hits(s: &[Placed], p: &ChainParams) -> u64 {
             new = true;
         }
     }
-    hits
 }
 
 #[cfg(test)]

@@ -42,39 +42,49 @@ const PATH_INT: u64 = PATH_TOP - 1;
 
 /// A sequence as the waves read it: codes 0 to 3, with 4 just before the
 /// first base and just after the last, where the waves stop, as in FastGA's
-/// contig buffers. One more byte follows, a base (0): align.c can read one
-/// past A's closing 4 (FG-22), where FastGA's buffer holds what an earlier
-/// contig left there, or fresh memory, which is a base unless a contig of
-/// exactly one base more was the last to reach that far.
+/// contig buffers. A tail follows: what FastGA's buffer holds past the
+/// closing 4, where align.c reads one past A's (FG-22) and, from a tube that
+/// starts beyond a contig's end, many (FG-24); FastGA's buffer holds there
+/// what earlier contigs left, or fresh memory (0s). [`Seq::new`] gives a
+/// tail of one base (0), nearly always what is there for FG-22; the hit
+/// search gives what FastGA's buffer would hold (`hits::Buffer`). Reads
+/// past the tail, or before the first 4, give 4.
 #[derive(Clone, Debug)]
 pub(crate) struct Seq {
     buf: Vec<u8>,
+    len: i32,
 }
 
 impl Seq {
     /// From two-bit codes.
     pub(crate) fn new(codes: &[u8]) -> Seq {
-        let mut buf = Vec::with_capacity(codes.len() + 3);
+        Seq::with_tail(codes, &[0])
+    }
+
+    /// From two-bit codes and what follows the closing 4.
+    pub(crate) fn with_tail(codes: &[u8], tail: &[u8]) -> Seq {
+        let mut buf = Vec::with_capacity(codes.len() + 2 + tail.len());
         buf.push(4);
         buf.extend_from_slice(codes);
-        buf.extend_from_slice(&[4, 0]);
-        Seq { buf }
+        buf.push(4);
+        buf.extend_from_slice(tail);
+        Seq { buf, len: codes.len() as i32 }
     }
 
     pub(crate) fn len(&self) -> i32 {
-        (self.buf.len() - 3) as i32
+        self.len
     }
 
-    /// Base `i`, or 4 at `-1` and at the length (and a base one past it).
+    /// Base `i`, or 4 at `-1` and at the length, then the tail.
     #[inline]
     fn at(&self, i: i32) -> u8 {
-        self.buf[(i + 1) as usize]
+        self.buf.get((i + 1) as usize).copied().unwrap_or(4)
     }
 
-    /// Reverses and complements it in place (`Complement_Seq`).
+    /// Reverses and complements it in place (`Complement_Seq`), the tail
+    /// left as it is.
     pub(crate) fn complement(&mut self) {
-        let n = self.buf.len();
-        let s = &mut self.buf[1..n - 2];
+        let s = &mut self.buf[1..=self.len as usize];
         s.reverse();
         for c in s {
             *c = 3 - *c;
@@ -893,6 +903,29 @@ mod tests {
         corr: f64,
         a: Vec<u8>,
         b: Vec<u8>,
+        /// what the buffers hold past the closing 4s, if given (after a
+        /// '|' in the sequence line, as fastga_wave.c reads it)
+        atail: Option<Vec<u8>>,
+        btail: Option<Vec<u8>>,
+    }
+
+    impl Case {
+        /// A, complemented if `acomp`, and B, as fastga_wave.c lays them out.
+        fn seqs(&self) -> (Seq, Seq) {
+            let mut a = Seq::with_tail(&self.a, self.atail.as_deref().unwrap_or(&[0]));
+            if self.acomp {
+                a.complement();
+            }
+            (a, Seq::with_tail(&self.b, self.btail.as_deref().unwrap_or(&[0])))
+        }
+    }
+
+    /// A sequence line's bases, and those after a '|'.
+    fn split(s: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+        match s.iter().position(|&c| c == b'|') {
+            Some(i) => (codes(&s[..i]), Some(codes(&s[i + 1..]))),
+            None => (codes(s), None),
+        }
     }
 
     fn codes(s: &[u8]) -> Vec<u8> {
@@ -912,9 +945,9 @@ mod tests {
         let mut out = Vec::new();
         while let Some(ra) = r.next().unwrap() {
             let head = String::from_utf8(ra.id().to_vec()).unwrap();
-            let a = codes(&ra.bases());
+            let (a, atail) = split(&ra.bases());
             let rb = r.next().unwrap().expect("a case without B");
-            let b = codes(&rb.bases());
+            let (b, btail) = split(&rb.bases());
             let f: Vec<&str> = head.split(',').collect();
             assert_eq!(f.len(), 12, "{head}");
             let int = |i: usize| f[i].parse::<i32>().unwrap();
@@ -927,6 +960,8 @@ mod tests {
                 corr: f64::from_bits(u64::from_str_radix(f[11], 16).unwrap()),
                 a,
                 b,
+                atail,
+                btail,
             });
         }
         out
@@ -1020,11 +1055,7 @@ mod tests {
                 spec = Some((key, Spec::new(c.corr, c.freq)));
             }
             let s = &spec.as_ref().unwrap().1;
-            let mut a = Seq::new(&c.a);
-            if c.acomp {
-                a.complement();
-            }
-            let b = Seq::new(&c.b);
+            let (a, b) = c.seqs();
             let [low, hgh, anti, lbord, hbord] = c.args;
             let before = fg23_count();
             let t0 = std::time::Instant::now();
@@ -1101,12 +1132,9 @@ mod tests {
         let c = read_cases(&data(file)).into_iter().find(|c| c.name == name).unwrap();
         CENSUS.with(|c| *c.borrow_mut() = [0; BRANCHES]);
         let s = Spec::new(c.corr, c.freq);
-        let mut a = Seq::new(&c.a);
-        if c.acomp {
-            a.complement();
-        }
+        let (a, b) = c.seqs();
         let [low, hgh, anti, lbord, hbord] = c.args;
-        let p = local_alignment(&mut Work::default(), &s, &a, &Seq::new(&c.b), c.acomp, low, hgh, anti, lbord, hbord);
+        let p = local_alignment(&mut Work::default(), &s, &a, &b, c.acomp, low, hgh, anti, lbord, hbord);
         (line(&c.name, &p), CENSUS.with(|c| *c.borrow()))
     }
 
@@ -1152,6 +1180,32 @@ mod tests {
         let (got, census) = run_one("fastga_wave_fg.fa", "FG-23-crash");
         assert_eq!(got, "FG-23-crash\t0\t0\t106\t106\t0\t0\t-");
         assert!(census[Branch::EmptiedGoesOn as usize] > 0);
+    }
+
+    /// FG-24: a tube that starts past B's end (B of 200 bases, A's first 200
+    /// with 6 changed; diagonals -30..30 on anti-diagonal 400, so those
+    /// below -3 start at B 202 or later) reads what B's buffer holds there.
+    /// With 0s or random bases the answer is the alignment of the two; where
+    /// those bytes match A along diagonal -10 for 20 or 40 bases, align.c
+    /// answers with alignments to B positions past its end. mmat reads the
+    /// same bytes and gives fastga_wave.c's answers.
+    #[test]
+    fn fg24_reads_past_b_end() {
+        for (name, want) in [
+            ("FG-24-zero", "0\t200\t0\t200\t6\t4\t4,100,2,100"),
+            ("FG-24-rand", "0\t200\t0\t200\t6\t4\t4,100,2,100"),
+            ("FG-24-diag20", "201\t201\t211\t211\t0\t0\t-"),
+            ("FG-24-diag40", "191\t232\t201\t242\t0\t4\t0,9,0,32"),
+        ] {
+            assert_eq!(run_one("fastga_wave_fg.fa", name).0, format!("{name}\t{want}"));
+        }
+    }
+
+    #[test]
+    fn reads_outside_the_buffer_give_4() {
+        let s = Seq::with_tail(&[0, 1], &[2, 3]);
+        assert_eq!((-3..6).map(|i| s.at(i)).collect::<Vec<_>>(), [4, 4, 4, 0, 1, 4, 2, 3, 4]);
+        assert_eq!(s.len(), 2);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Genome alignment as [FastGA](https://github.com/thegenemyers/FASTGA)
 //! 1.2 makes it.
 //!
-//! Under construction: so far its seeds and chains (stage 2), which
-//! [`counts`] reports with the numbers FastGA's `-v` prints. FastGA builds
+//! Under construction: so far its seeds, chains and the alignments found
+//! along them (stages 2 and 3), which [`counts`] reports with the numbers
+//! FastGA's `-v` prints. FastGA builds
 //! an index of each genome on disk (GIXmake); mmat builds the same index in
 //! 1,024 parts by first 5 bases, kept in memory up to a limit (`--memory`) and
 //! beyond it in a temp file, and sorts and merges a part at a time:
@@ -20,15 +21,22 @@
 //!    each pair of neighbouring bands, a chain ending where the next seed
 //!    starts 1,000 bases (`-s`) past it; a chain covering 85 bases (`-c`)
 //!    is a hit, where FastGA then looks for an alignment.
+//! 5. **Alignments.** Along each hit, a local alignment from every 128
+//!    anti-diagonals not yet passed (FastGA's waves, with its scoring for
+//!    the first genome's base composition); those of 50 bases or more with
+//!    at most 0.35 differences per base are kept (FastGA's real cut-offs,
+//!    not its documented 100 and 0.7).
 
 mod chain;
 mod contig;
+mod hits;
 mod index;
 mod seeds;
 mod spec;
 mod store;
 mod wave;
 
+use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -42,6 +50,7 @@ use chain::{ChainParams, Frame, Placed};
 use contig::{Contig, contigs};
 use index::{Packing, scan_index, table};
 use seeds::SelfRaw;
+use spec::Spec;
 use store::Store;
 
 /// Settings for aligning two genomes. Each is the FastGA option named.
@@ -64,11 +73,14 @@ pub struct AlignOptions {
     pub memory: u64,
     /// Where the temp file goes; `None` for `$TMPDIR` (`-P`).
     pub temp_dir: Option<PathBuf>,
+    /// For testing: a file for a line per hit and per local alignment, as
+    /// the instrumented FastGA of `bench/fastga_calls.sh` writes them.
+    pub calls: Option<PathBuf>,
 }
 
 impl Default for AlignOptions {
     fn default() -> AlignOptions {
-        AlignOptions { freq: 10, chain_min: 85, chain_break: 1000, threads: 0, memory: 0, temp_dir: None }
+        AlignOptions { freq: 10, chain_min: 85, chain_break: 1000, threads: 0, memory: 0, temp_dir: None, calls: None }
     }
 }
 
@@ -84,6 +96,9 @@ pub struct Counts {
     pub seeds: SeedCounts,
     /// Chains covering `chain_min` bases ("Total hits over 85bp").
     pub hits: u64,
+    /// Alignments found along them, before duplicates are removed
+    /// ("aln's").
+    pub alns: u64,
     /// Seeds that went to the temp file.
     pub seeds_spilled: u64,
     /// Index entries that went to the temp file.
@@ -98,12 +113,13 @@ impl Counts {
             seeds = seeds.replace("per genome position", "per G1 position");
         }
         format!(
-            "{}{}{}  Total hits over {}bp = {}\n",
+            "{}{}{}  Total hits over {}bp = {}, {} aln's\n",
             self.index_a.fastga_lines(),
             self.index_b.map(|b| b.fastga_lines()).unwrap_or_default(),
             seeds,
             opts.chain_min,
-            self.hits
+            self.hits,
+            self.alns
         )
     }
 }
@@ -178,7 +194,9 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
         (of, groups.len())
     };
     let (group_a, na) = group_of(&sa.contigs);
-    let (group_b, nbg) = group_of(&other.contigs);
+    // with itself, all of a contig's pairs in one bucket, so that they go
+    // through the aligner in FastGA's order (FG-08)
+    let (group_b, nbg) = if sb.is_none() { (vec![0; sa.contigs.len()], 1) } else { group_of(&other.contigs) };
     let nb = na * nbg;
     let bucket = |comp: bool, s: Placed| {
         group_a[chain::a_ctg(s) as usize] as usize * nbg
@@ -279,7 +297,14 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
         }
     }
     let selfish = sb.is_none();
-    drop((sa.parts, sb.map(|s| s.parts)));
+    let a_max = sa.longest as i64;
+    let b_max = other.longest as i64;
+    let Side { contigs: ca, parts, .. } = sa;
+    drop(parts);
+    let cb = sb.map(|s| {
+        drop(s.parts);
+        s.contigs
+    });
     clock.lap(&format!(
         "tables and merge ({} index entries spilled; thread-seconds: 40-mers {:.1}, sort {:.1}, merge {:.1})",
         n.entries_spilled,
@@ -295,6 +320,22 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
     // the buckets, as many at once as the budget holds: the index is gone
     // by now
     let p = ChainParams { min_cover: 2 * opts.chain_min as i64, max_gap: 2 * opts.chain_break as i64 };
+    let g = hits::Genomes {
+        a,
+        ca: &ca,
+        b: b.unwrap_or(a),
+        cb: cb.as_deref().unwrap_or(&ca),
+        selfish,
+        a_max,
+        b_max,
+    };
+    let spec = Spec::new(hits::ave_corr(), spec::base_freq(a, &ca));
+    let (rank_a, rank_b) = (hits::ranks(g.ca), hits::ranks(g.cb));
+    let mut calls = match &opts.calls {
+        Some(f) => Some(std::io::BufWriter::new(std::fs::File::create(f)?)),
+        None => None,
+    };
+    let logging = calls.is_some();
     let sizes = (0..2 * nb).map(|bi| (bi, store.len(bi) as u64 * std::mem::size_of::<Placed>() as u64)).collect();
     par::sized(
         threads,
@@ -303,13 +344,34 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
         |_, bi| {
             let mut s = store.take(bi)?;
             s.sort_unstable();
-            Ok(chain::count_hits(&s, &p))
+            // the pairs in FastGA's order: A's contigs longest first, and
+            // for each, B's
+            let mut pairs = chain::pairs(&s);
+            let key = |r: &Range<usize>| {
+                let x = s[r.start];
+                (rank_a[chain::a_ctg(x) as usize], rank_b[chain::b_ctg(x) as usize])
+            };
+            pairs.sort_by_key(key);
+            let mut w = hits::Searcher::new(&g, &spec, false, logging);
+            let comp = bi >= nb;
+            for r in pairs {
+                let x = s[r.start];
+                w.pair(chain::a_ctg(x), chain::b_ctg(x), comp, &s[r], &p);
+            }
+            Ok((w.hits, w.kept, w.log))
         },
-        |h| {
+        |(h, k, log)| {
             n.hits += h;
+            n.alns += k;
+            if let (Some(f), Some(log)) = (&mut calls, log) {
+                f.write_all(&log)?;
+            }
             Ok(())
         },
     )?;
+    if let Some(mut f) = calls {
+        f.flush()?;
+    }
     clock.lap(&format!("chains ({} seeds spilled)", n.seeds_spilled));
     Ok(n)
 }

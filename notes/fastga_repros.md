@@ -40,6 +40,7 @@ same counts on the FG-02 and FG-03 genomes.
 | FG-21 | Heap overrun with a -P path over 74 characters | yes | 5 kb | -P of 90 characters: abort, exit 134 | 2 PAF lines, as with -P of 71 |
 | FG-22 | The forward wave reads one byte past A | yes, in align.c (`bench/fastga_wave.sh repro`) | 33 + 18 bases | A[34] read (sanitizer) | A[33], the 4, never passed |
 | FG-23 | A wave with no diagonals goes on from outside the matrix | yes, in align.c (as FG-22) | 24 + 81, 25 + 59, 3 + 2,978 bases | reads 7 bytes before A; reads before B and never ends; reads far from A and crashes (sanitizer) or never ends | the wave stops: (0, 0, 41, 41), (0, 0, 42, 42), (0, 0, 106, 106) |
+| FG-24 | A tube starting past B's end reads what B's buffer holds after it | yes, in align.c (as FG-22); in FastGA's own runs 3 of 5,521,123 tubes start past an end | 400 + 200 bases | with B's buffer matching A for 40 bytes past its end: B 201..242 of a 200-base B | the alignment of A and B, (0, 200, 0, 200), whatever follows B |
 
 ---
 

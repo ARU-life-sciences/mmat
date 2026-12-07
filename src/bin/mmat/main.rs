@@ -97,9 +97,14 @@ struct AlignArgs {
     /// Directory for the temp files [default: $TMPDIR] (FastGA -P)
     #[arg(short = 'P', long, value_name = "DIR")]
     temp_dir: Option<PathBuf>,
-    /// Print FastGA's -v counts of seeds and chains, and no alignments
+    /// Print FastGA's -v counts of seeds, chains and alignments, and no
+    /// alignments
     #[arg(long)]
     counts: bool,
+    /// For testing: write a line per hit and per local alignment to FILE,
+    /// as bench/fastga_calls.sh's instrumented FastGA does
+    #[arg(long, value_name = "FILE", hide = true)]
+    calls: Option<PathBuf>,
     #[command(flatten)]
     common: Common,
 }
@@ -289,7 +294,7 @@ fn run_place(a: PlaceArgs) -> anyhow::Result<()> {
 
 fn run_align(a: AlignArgs) -> anyhow::Result<()> {
     if !a.counts {
-        return not_yet("align", "stage 3 (--counts gives the seed and chain counts)");
+        return not_yet("align", "stage 3 (--counts gives the seed, chain and alignment counts)");
     }
     let opts = AlignOptions {
         freq: a.freq,
@@ -298,6 +303,7 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
         threads: a.common.threads,
         memory: a.memory.unwrap_or(0),
         temp_dir: a.temp_dir.clone(),
+        calls: a.calls.clone(),
     };
     let n = match &a.target {
         Some(target) => {

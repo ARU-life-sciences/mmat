@@ -13,8 +13,10 @@
    FastGA's Get_Contig puts around a contig, so an AddressSanitizer build reports any read
    beyond them, except that A's has one byte more, a base (0): forward_wave can read one past
    A's closing 4 (FG-22, notes/fastga_review.md), where FastGA's buffer holds what an earlier
-   contig left, nearly always a base. One Work_Data serves every case, as one serves a thread in
-   FastGA. Prints, for
+   contig left, nearly always a base. A sequence line may go on after a '|' with the bases its
+   buffer holds after its closing 4 (in place of A's extra byte): what earlier contigs left
+   there, which align.c reads from a tube that starts past a contig's end (FG-24). One
+   Work_Data serves every case, as one serves a thread in FastGA. Prints, for
    each case, a tab-separated line: NAME, abpos, aepos, bbpos, bepos, diffs, the trace length
    and the trace (comma-separated, or - when empty) of the A path, which is all FastGA keeps. */
 
@@ -45,26 +47,34 @@ static void timed_out(int sig)
 #define STALE 0   //  the byte after A's closing 4 (FG-22); -DSTALE=4 for the rare other case
 #endif
 
+static char base_code(char c)
+{ switch (c)
+    { case 'A': case 'a': return 0;
+      case 'C': case 'c': return 1;
+      case 'G': case 'g': return 2;
+      case 'T': case 't': return 3;
+      default:
+        fprintf(stderr, "fastga_wave: not a base: %c\n", c);
+        exit(1);
+    }
+}
+
 static char *seq_buffer(char *line, int *len, int stale)
-{ int   n = (int) strcspn(line, "\r\n");
-  char *b = malloc(n + 2 + stale);
+{ int   n = (int) strcspn(line, "|\r\n");
+  int   t = line[n] == '|' ? (int) strcspn(line + n + 1, "\r\n") : -1;
+  char *b = malloc(n + 2 + (t >= 0 ? t : stale));
   if (b == NULL)
     { fprintf(stderr, "fastga_wave: out of memory\n");
       exit(1);
     }
   b[0] = 4;
   for (int i = 0; i < n; i++)
-    switch (line[i])
-      { case 'A': case 'a': b[i+1] = 0; break;
-        case 'C': case 'c': b[i+1] = 1; break;
-        case 'G': case 'g': b[i+1] = 2; break;
-        case 'T': case 't': b[i+1] = 3; break;
-        default:
-          fprintf(stderr, "fastga_wave: not a base: %c\n", line[i]);
-          exit(1);
-      }
+    b[i+1] = base_code(line[i]);
   b[n+1] = 4;
-  if (stale)
+  if (t >= 0)
+    for (int i = 0; i < t; i++)
+      b[n+2+i] = base_code(line[n+1+i]);
+  else if (stale)
     b[n+2] = STALE;
   *len = n;
   return b;
