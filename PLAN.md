@@ -301,6 +301,18 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    nothing: such paths can neither meet nor box each other in. The removal costs no measurable
    time: napi 60 s against step 4's 61, the bats 326 against 343, napiself 568 against 575.
 6. PAF writer: equal to ALNtoPAF on FastGA's own .1aln.
+   **Done** (7 Dec 2026): `src/align/paf.rs` writes ALNtoPAF's default line for an alignment
+   (names cut at C's white space, contig positions moved to their sequences, B's from its
+   contig's end on the reverse strand, the estimated matches and block, 255, dv and df).
+   `bench/fastga_paf.sh` runs the container FastGA keeping its .1aln, then ONEview and ALNtoPAF,
+   and pairs each record with ALNtoPAF's line; mmat writes every line from its record: the test
+   genomes' 1,302 (`tests/data/align/fastga_paf.txt.gz`) and, at 8 threads (job 174132), napi's
+   578,204, pieris' 270,888, napi with itself 1,827,888 and the bats' 1,228,430, whose headers carry
+   descriptions after a space. Each of eight deliberate slips fails the test (B's ends on the
+   reverse strand from the start or swapped, matches or block rounded up, dv over the block or to
+   three places, the contig's length for the sequence's, names cut at spaces only). One known
+   divergence: a name that is not UTF-8 prints with U+FFFD where FastGA prints its bytes. `mmat
+   align` does not write PAF yet (step 7).
 7. End to end: sorted PAF equal to FastGA's on the fixtures (both ways, each with itself, -t 1, 2,
    4), the inputs of `bench/s3/review/repro_s3.sh`, then napi, pieris, napiself and the bats; then
    wall time against FastGA's, its PAF step included.

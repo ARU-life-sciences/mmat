@@ -446,7 +446,9 @@ the .1aln; for R, B coordinates are on the reverse complement of the B contig).
     checked with rustc 1.100 against gcc 11 / glibc 2.35).
 14. `df:i:` diffs: Local_Alignment's, or the sum of the u8 interval diffs after a fusion.
 
-No other tags. With -pafm or -pafx (not the gate): Compute_Trace_PTS (align.c:5170-5280, iter_np
+No other tags. mmat writes these lines (`src/align/paf.rs`), equal to ALNtoPAF's on FastGA's own
+.1aln for the test genomes and four genome pairs (`bench/fastga_paf.sh`, job 174132).
+With -pafm or -pafx (not the gate): Compute_Trace_PTS (align.c:5170-5280, iter_np
 between trace points, mode GREEDIEST) and Gap_Improver per line; df becomes the recomputed diffs,
 columns 10 and 11 become exact (block = L_a + deletions) and a cg:Z tag is added, reversed for `-`.
 

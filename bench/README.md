@@ -185,6 +185,24 @@ each case's shortest lists up to 2,000 alignments (job 166256: 257 lists, 254 fu
 `dedup_fg10.py CASE.dedup.gz...` runs the lists through a Python port of the removal, as FastGA
 does it and with FG-10 fixed, to count what FG-10 costs (job 169041: 14 alignments in all).
 
+## fastga_paf.sh: mmat's PAF lines against ALNtoPAF's, on FastGA's own alignments
+
+FastGA (module fastga/1.2-c1) keeps its `.1aln` (`-1:`); ONEview prints its records and ALNtoPAF
+their PAF lines, in the same order, and each record (A and B contig, strand, contig coordinates,
+differences) is paired with its line. `fixtures [WORK]` writes `tests/data/align/fastga_paf.txt.gz`
+(the four cases of the test genomes at one thread), which `src/align/paf.rs`'s test reads; WORK must
+be short, as for `fastga_calls.sh`. On whole genomes, with a frozen copy of the lib's release test
+binary (`cargo test --release --lib --no-run` prints its path):
+
+```sh
+bq -a 1-4 -n 8 -m 16G -t 2h -J paf -- bash -c 'c=(napi pieris napiself bats); bash \
+   $PWD/snap/bench/fastga_paf.sh run $PWD/mmat-paf-test $PWD/genomes ${c[$((LSB_JOBINDEX-1))]}'
+```
+
+Each job runs FastGA and ALNtoPAF at its thread count in node-local temp space, then the ignored
+test `lines_are_alntopafs_on_genomes` on every line, and writes `CASE.log` and a line in
+`summary.txt`.
+
 ## The baselines
 
 `bench.sh CASE` (in the Lustre directory) made the scoping numbers in `docs/scope.pdf`: FastGA and

@@ -36,6 +36,9 @@ mod contig;
 mod dedup;
 mod hits;
 mod index;
+// written by `align` from step 7 of stage 3; tested against ALNtoPAF now
+#[allow(dead_code)]
+mod paf;
 mod seeds;
 mod spec;
 mod store;
