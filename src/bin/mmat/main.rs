@@ -101,6 +101,9 @@ struct AlignArgs {
     /// alignments
     #[arg(long)]
     counts: bool,
+    /// Print FastGA's -v counts to stderr as well as the alignments
+    #[arg(short = 'v', long)]
+    verbose: bool,
     /// For testing: write a line per hit and per local alignment to FILE,
     /// as bench/fastga_calls.sh's instrumented FastGA does
     #[arg(long, value_name = "FILE", hide = true)]
@@ -293,8 +296,8 @@ fn run_place(a: PlaceArgs) -> anyhow::Result<()> {
 }
 
 fn run_align(a: AlignArgs) -> anyhow::Result<()> {
-    if !a.counts {
-        return not_yet("align", "stage 3 (--counts gives the seed, chain and alignment counts)");
+    if a.cigar.is_some() {
+        return not_yet("align --cigar", "a later stage (FastGA's -pafx and -pafm)");
     }
     let opts = AlignOptions {
         freq: a.freq,
@@ -305,15 +308,26 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
         temp_dir: a.temp_dir.clone(),
         calls: a.calls.clone(),
     };
-    let n = match &a.target {
+    let mut w = output(&a.common.out)?;
+    let run = |q: &Genome, t: Option<&Genome>, w: &mut dyn Write| -> anyhow::Result<()> {
+        if a.counts {
+            let n = mmat::align::counts(q, t, &opts)?;
+            w.write_all(n.fastga_report(&opts).as_bytes())?;
+        } else {
+            let n = mmat::align::align(q, t, &opts, w)?;
+            if a.verbose {
+                eprint!("{}", n.fastga_report(&opts));
+            }
+        }
+        Ok(())
+    };
+    match &a.target {
         Some(target) => {
             let (qg, tg) = open_both(&a.query, target)?;
-            mmat::align::counts(&qg, Some(&tg), &opts)?
+            run(&qg, Some(&tg), &mut w)?;
         }
-        None => mmat::align::counts(&Genome::open(&a.query)?, None, &opts)?,
-    };
-    let mut w = output(&a.common.out)?;
-    w.write_all(n.fastga_report(&opts).as_bytes())?;
+        None => run(&Genome::open(&a.query)?, None, &mut w)?,
+    }
     w.flush()?;
     Ok(())
 }

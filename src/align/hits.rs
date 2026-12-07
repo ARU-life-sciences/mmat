@@ -44,15 +44,19 @@ pub(crate) fn ave_corr() -> f64 {
     1. - ALIGN_RATE
 }
 
-/// An alignment left once duplicates are removed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An alignment left once duplicates are removed, as the PAF needs it: its
+/// contigs, strand, end points in them and differences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Aln {
     pub actg: u32,
     pub bctg: u32,
-    /// B against A's reverse complement (the path is in A's forward
-    /// coordinates and B's reverse-complement ones)
+    /// on B's reverse complement (B's positions are on it)
     pub comp: bool,
-    pub rec: Rec,
+    pub abpos: i32,
+    pub aepos: i32,
+    pub bbpos: i32,
+    pub bepos: i32,
+    pub diffs: i32,
 }
 
 /// The two genomes as FastGA aligns them: contigs, and the frame of its
@@ -153,7 +157,16 @@ impl<'g> Searcher<'g> {
             log_left(log, (actg, bctg, comp), nlas, &left, &ev);
         }
         if self.keep {
-            self.alns.extend(left.into_iter().map(|rec| Aln { actg, bctg, comp, rec }));
+            self.alns.extend(left.iter().map(|r| Aln {
+                actg,
+                bctg,
+                comp,
+                abpos: r.abpos,
+                aepos: r.aepos,
+                bbpos: r.bbpos,
+                bepos: r.bepos,
+                diffs: r.diffs,
+            }));
         }
     }
 

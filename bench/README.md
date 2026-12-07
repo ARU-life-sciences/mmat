@@ -203,6 +203,23 @@ Each job runs FastGA and ALNtoPAF at its thread count in node-local temp space, 
 test `lines_are_alntopafs_on_genomes` on every line, and writes `CASE.log` and a line in
 `summary.txt`.
 
+## fastga_e2e.sh: stage 3's end-to-end gate and timing
+
+`repro WORK MMAT` makes the small inputs of `notes/fastga_code_review.md`'s repros (FG-05 to FG-08,
+FG-12, FG-13) with the test genomes, and compares MMAT's PAF at `-t` 1, 2 and 4 with the container
+FastGA's at `-T1`, sorted; it takes about a minute inline. `run MMAT OUT CASE...` runs FastGA `-v`
+and `mmat align -v` on the same node, on copies of the genomes in node-local temp space, and
+compares the sorted PAFs and the `-v` counts; `ROUNDS=N` repeats the pair in turn, each round from
+scratch, for timing:
+
+```sh
+bq -a 1-4 -n 8 -m 12G -t 6h -J e2e -- bash -c 'c=(napi pieris napiself bats); export TMPDIR=/tmp ROUNDS=2; \
+   bash $PWD/snap/bench/fastga_e2e.sh run $PWD/mmat-e2e $PWD/genomes ${c[$((LSB_JOBINDEX-1))]}'
+```
+
+`tests/align.rs` holds the fixture part of the gate: FastGA's one-thread PAF, in order, for six
+cases at 1, 2 and 4 threads.
+
 ## The baselines
 
 `bench.sh CASE` (in the Lustre directory) made the scoping numbers in `docs/scope.pdf`: FastGA and

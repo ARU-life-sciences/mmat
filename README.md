@@ -14,12 +14,14 @@ Under construction. Working now:
 - `mmat place QUERIES GENOME`: each query's best place (blastn's best for 99.55% of those
   pieces), the best elsewhere and how many places it has, 18 times faster than blastn.
 
-- `mmat align --counts GENOME_A [GENOME_B]`: FastGA 1.2's seeds and chains between two genomes,
-  or a genome and itself; the counts its `-v` report prints are the same on every pair tried, up to
-  two bat genomes (1.35 billion seeds).
+- `mmat align GENOME_A [GENOME_B]`: FastGA 1.2's PAF between two genomes, or a genome and
+  itself, without its index files: once sorted, the same lines as FastGA's on every pair tried, up
+  to two bat genomes (1.23 million lines), in FastGA's one-thread order at any thread count. At 8
+  threads it is 1.5 to 2 times faster than FastGA on two genomes, but 3 times slower on a genome
+  against itself for now. `--counts` gives the counts FastGA's `-v` prints.
 
-`mmat align` (FastGA's alignments) comes next. See `PLAN.md` for the stages and results, `bench/`
-for the comparisons, and `docs/scope.pdf` for the design.
+See `PLAN.md` for the stages and results, `bench/` for the comparisons, and `docs/scope.pdf` for
+the design.
 
 Licence: MIT. `mmat align` follows FastGA's method and constants (its licence is in
 `LICENSE-FastGA`).

@@ -1,9 +1,9 @@
 //! Genome alignment as [FastGA](https://github.com/thegenemyers/FASTGA)
 //! 1.2 makes it.
 //!
-//! Under construction: so far its seeds, chains and the alignments found
-//! along them, duplicates removed (stages 2 and 3), which [`counts`]
-//! reports with the numbers FastGA's `-v` prints. FastGA builds
+//! [`align`] writes FastGA's PAF, the same lines once sorted (FastGA's
+//! order depends on its threads, FG-12; mmat's is FastGA's at one thread);
+//! [`counts`] gives the numbers FastGA's `-v` prints. FastGA builds
 //! an index of each genome on disk (GIXmake); mmat builds the same index in
 //! 1,024 parts by first 5 bases, kept in memory up to a limit (`--memory`) and
 //! beyond it in a temp file, and sorts and merges a part at a time:
@@ -36,8 +36,6 @@ mod contig;
 mod dedup;
 mod hits;
 mod index;
-// written by `align` from step 7 of stage 3; tested against ALNtoPAF now
-#[allow(dead_code)]
 mod paf;
 mod seeds;
 mod spec;
@@ -173,6 +171,20 @@ impl Side {
 /// count (see [`SeedCounts`]); mmat reports it as FastGA would with
 /// `opts.threads` threads.
 pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Counts> {
+    run(a, b, opts, None)
+}
+
+/// Aligns genome `a` with `b`, or with itself if `b` is `None`, and writes
+/// FastGA's PAF to `out`: its default lines (no CIGAR), by `a`'s contig,
+/// then start, `b`'s contig and strand, and FastGA's order for the rest.
+/// With no alignments it writes nothing (FastGA fails then, FG-13).
+/// Returns FastGA's `-v` counts.
+pub fn align(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: &mut dyn Write) -> Result<Counts> {
+    run(a, b, opts, Some(out))
+}
+
+/// The counts, and the PAF if `paf` is given.
+fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn Write>) -> Result<Counts> {
     if !(1..=255).contains(&opts.freq) {
         return Err(Error::Invalid(format!("the seed frequency cutoff must be 1 to 255, not {}", opts.freq)));
     }
@@ -351,6 +363,8 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
     };
     let logging = calls.is_some();
     let mut events = dedup::Events::default();
+    let mut found: Vec<hits::Aln> = Vec::new();
+    let keep = paf.is_some();
     let sizes = (0..2 * nb).map(|bi| (bi, store.len(bi) as u64 * std::mem::size_of::<Placed>() as u64)).collect();
     par::sized(
         threads,
@@ -367,15 +381,16 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
                 (rank_a[chain::a_ctg(x) as usize], rank_b[chain::b_ctg(x) as usize])
             };
             pairs.sort_by_key(key);
-            let mut w = hits::Searcher::new(&g, &spec, false, logging);
+            let mut w = hits::Searcher::new(&g, &spec, keep, logging);
             let comp = bi >= nb;
             for r in pairs {
                 let x = s[r.start];
                 w.pair(chain::a_ctg(x), chain::b_ctg(x), comp, &s[r], &p);
             }
-            Ok((w.hits, w.kept, w.live, w.cover, w.events, w.log))
+            Ok((w.hits, w.kept, w.live, w.cover, w.events, w.log, w.alns))
         },
-        |(h, k, l, c, e, log)| {
+        |(h, k, l, c, e, log, alns)| {
+            found.extend(alns);
             n.hits += h;
             n.alns += k;
             n.live += l;
@@ -394,6 +409,26 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
         "chains ({} seeds spilled; duplicates: {} with the same start or end ({} FG-09), {} fused, {} boxed in, {} FG-10)",
         n.seeds_spilled, events.same, events.fg09, events.fused, events.boxed, events.fg10
     ));
+    if let Some(out) = paf {
+        // FastGA's order at one thread (SORT_MAP in la_sort, FastGA.c 2992):
+        // A contig, start, B contig, strand, then the order written, which
+        // within a pair (no two share the first four) is the order its
+        // alignments are left in; a stable sort keeps that
+        found.sort_by_key(|x| (x.actg, x.abpos, x.bctg, x.comp));
+        let sa = paf::Side::new(a, &ca);
+        let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
+        let sb = sb.as_ref().unwrap_or(&sa);
+        let mut buf = Vec::with_capacity(1 << 20);
+        for x in &found {
+            paf::line(&mut buf, &sa, sb, x);
+            if buf.len() >= 1 << 20 {
+                out.write_all(&buf)?;
+                buf.clear();
+            }
+        }
+        out.write_all(&buf)?;
+        clock.lap(&format!("PAF ({} lines)", found.len()));
+    }
     Ok(n)
 }
 

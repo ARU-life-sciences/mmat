@@ -1,8 +1,8 @@
-//! `mmat align --counts` against FastGA 1.2's `-v` counts on two small
-//! genomes cut from ilPieNapi1.2 and ilPieNapi4.1 (tests/data/align, made
-//! by bench/make_align_fixtures.py; the counts by bench/fastga_expected.py),
-//! and the search along each hit against FastGA's own, call by call
-//! (bench/fastga_calls.sh).
+//! `mmat align` against FastGA 1.2 on two small genomes cut from
+//! ilPieNapi1.2 and ilPieNapi4.1 (tests/data/align, made by
+//! bench/make_align_fixtures.py): the PAF (bench/fastga_paf.sh), the `-v`
+//! counts (bench/fastga_expected.py), and the search along each hit and
+//! the removal of duplicates, call by call (bench/fastga_calls.sh).
 //! They have soft-masking, IUPAC letters, N and n runs, a contig too short
 //! for a 40-mer, telomeric repeats (40-mers dropped as too frequent) and a
 //! reverse-complemented duplicate. A genome with itself is run at 1, 2 and
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use mmat::Genome;
-use mmat::align::{AlignOptions, counts};
+use mmat::align::{AlignOptions, align, counts};
 
 fn data(f: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/align").join(f)
@@ -59,6 +59,73 @@ fn self_matches_fastga_at_each_thread_count() {
     }
 }
 
+/// FastGA's PAF for each case, in its order at one thread: ALNtoPAF's line
+/// after each of its records in bench/fastga_paf.sh's fixture.
+fn fastga_paf() -> HashMap<String, String> {
+    let mut gz = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(data("fastga_paf.txt.gz")).unwrap())
+        .read_to_string(&mut gz)
+        .unwrap();
+    let mut out = HashMap::new();
+    for block in gz.split('>').skip(1) {
+        let (name, lines) = block.split_once('\n').unwrap();
+        let paf: String = lines.lines().map(|l| l.splitn(9, '\t').nth(8).unwrap().to_string() + "\n").collect();
+        out.insert(name.to_string(), paf);
+    }
+    out
+}
+
+/// The PAF end to end: FastGA's lines in FastGA's order at one thread, at
+/// any thread count (FastGA's own order changes with -T, FG-12), with the
+/// default options and with others.
+#[test]
+fn paf_matches_fastga() {
+    let want = fastga_paf();
+    let ga = Genome::open(data("a.fa.gz")).unwrap();
+    let gb = Genome::open(data("b.fa.gz")).unwrap();
+    let opts = AlignOptions { freq: 4, chain_min: 60, chain_break: 400, ..Default::default() };
+    for (case, a, b, o) in [
+        ("pair", &ga, Some(&gb), AlignOptions::default()),
+        ("swap", &gb, Some(&ga), AlignOptions::default()),
+        ("selfa", &ga, None, AlignOptions::default()),
+        ("selfb", &gb, None, AlignOptions::default()),
+        ("pairopts", &ga, Some(&gb), opts.clone()),
+        ("selfopts", &ga, None, opts.clone()),
+    ] {
+        for t in [1, 2, 4] {
+            let mut out = Vec::new();
+            let n = align(a, b, &AlignOptions { threads: t, ..o.clone() }, &mut out).unwrap();
+            let got = String::from_utf8(out).unwrap();
+            assert_eq!(got, want[case], "{case} at {t} threads");
+            assert_eq!(n.live as usize, got.lines().count());
+        }
+    }
+}
+
+/// With no alignments FastGA fails and writes nothing (FG-13); mmat writes
+/// nothing, and that is all.
+#[test]
+fn no_alignments_no_lines() {
+    let mut x: u64 = 88172645463325252;
+    let mut seq = |n: usize| -> String {
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b"ACGT"[(x >> 30) as usize & 3] as char
+            })
+            .collect()
+    };
+    let (s1, s2) = (seq(50_000), seq(50_000));
+    let (g1, g2) = (Genome::from_seqs([("e1", s1)]), Genome::from_seqs([("e2", s2)]));
+    let mut out = Vec::new();
+    let n = align(&g1, Some(&g2), &AlignOptions { threads: 2, ..Default::default() }, &mut out).unwrap();
+    assert!(out.is_empty());
+    assert_eq!((n.alns, n.live), (0, 0));
+    assert!(n.fastga_report(&AlignOptions::default()).ends_with("0 non-redundant aln's of ave len 0\n"));
+}
+
 #[test]
 fn options_match_fastga() {
     let o = AlignOptions { freq: 4, chain_min: 60, chain_break: 400, threads: 1, ..Default::default() };
@@ -88,6 +155,26 @@ fn spilled_seeds_count_the_same() {
     }
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "temp files left in {}", dir.display());
     std::fs::remove_dir(&dir).unwrap();
+}
+
+/// `mmat align` writes the PAF to stdout or a file, with FastGA's `-v`
+/// counts on stderr if asked.
+#[test]
+fn command_line_paf() {
+    let mmat = env!("CARGO_BIN_EXE_mmat");
+    let (a, b) = (data("a.fa.gz"), data("b.fa.gz"));
+    let out = Command::new(mmat).args(["align", "-t", "2", "-v"]).arg(&a).arg(&b).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga_paf()["pair"]);
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), fastga()["pairT2"]);
+    let f = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mmat-align-{}.paf", std::process::id()));
+    let out = Command::new(mmat).args(["align", "-t", "1", "-o"]).arg(&f).arg(&a).output().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), fastga_paf()["selfa"]);
+    std::fs::remove_file(&f).unwrap();
+    let out = Command::new(mmat).args(["align", "--cigar", "eqx"]).arg(&a).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not written yet"));
 }
 
 #[test]

@@ -7,7 +7,8 @@
 #
 #   bash fastga_paf.sh fixtures [WORK]
 #       writes tests/data/align/fastga_paf.txt.gz (a block per case: a with b, b with a, each with
-#       itself, one thread), which src/align/paf.rs's test reads; FastGA works in a folder made in
+#       itself, then a with b and with itself at -f4 -c60 -s400; one thread), which
+#       src/align/paf.rs's and tests/align.rs's tests read; FastGA works in a folder made in
 #       WORK (default $TMPDIR), whose path FastGA's -P needs under 75 characters (FG-21)
 #   bq -n 8 -m 16G -t 2h -J paf -- bash fastga_paf.sh run TESTBIN OUT CASE...
 #       for each case (napi pieris napiself bats, as counts.sh), the same at the job's thread count
@@ -19,9 +20,10 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 FG=/software/treeoflife/shpc/0.1.26/wrapper/quay.io/sanger-tol/fastga/1.2-c1/bin
 
 # lines W NAME T FILES...: FastGA's alignments of FILES with their PAF lines, to W/NAME.tsv
+# (FastGA's options in FGOPTS)
 lines() {
   local w=$1 name=$2 t=$3; shift 3
-  (cd "$w" && TMPDIR=$w "$FG/FastGA" -T"$t" -P"$w" -1:"$name.1aln" "$@" 2> "$name.err" \
+  (cd "$w" && TMPDIR=$w "$FG/FastGA" -T"$t" -P"$w" ${FGOPTS:-} -1:"$name.1aln" "$@" 2> "$name.err" \
      && TMPDIR=$w "$FG/ALNtoPAF" -T"$t" "$name.1aln" > "$name.paf" \
      && "$FG/ONEview" "$name.1aln" | awk -v OFS='\t' '
           $1 == "A" { if (n) print r, c, p, d; r = $2 OFS $5; p = $3 OFS $4 OFS $6 OFS $7; c = 0; d = ""; n = 1 }
@@ -43,9 +45,11 @@ fixtures)
   fi
   F=$REPO/tests/data/align
   cp "$F/a.fa.gz" "$F/b.fa.gz" "$W/"
-  for c in "pair a.fa.gz b.fa.gz" "swap b.fa.gz a.fa.gz" "selfa a.fa.gz" "selfb b.fa.gz"; do
+  for c in "pair a.fa.gz b.fa.gz" "swap b.fa.gz a.fa.gz" "selfa a.fa.gz" "selfb b.fa.gz" \
+           "pairopts a.fa.gz b.fa.gz" "selfopts a.fa.gz"; do
     set -- $c
     n=$1; shift
+    case $n in *opts) FGOPTS='-f4 -c60 -s400' ;; *) FGOPTS= ;; esac
     lines "$W" "$n" 1 "$@"
     echo ">$n" >> "$W/all"; cat "$W/$n.tsv" >> "$W/all"
   done

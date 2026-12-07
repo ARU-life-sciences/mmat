@@ -22,9 +22,14 @@ What mmat replaces:
 Inputs are FASTA, FASTQ or GenBank/EMBL, plain, gzip, BGZF or zstd (detected from the bytes).";
 
 pub const ALIGN_AFTER: &str = "\
+Output: FastGA's PAF (its default, no CIGAR): the same lines, in FastGA's order at one thread at any
+-t (by the query's contig, then start, the target's contig and strand). Columns 10 and 11 are
+estimates from the differences, as FastGA's; dv:f: is the divergence and df:i: the differences.
+Writes nothing if there are no alignments (FastGA fails then).
+
 Examples:
   mmat align ilPieRapa1.fa.gz ilPieNapi1.fa.gz > rapa_napi.paf   # FastGA A B -paf
-  mmat align --cigar eqx -t 16 A.fa.gz B.fa.gz > out.paf          # FastGA -pafx
+  mmat align -v -t 16 A.fa.gz B.fa.gz > out.paf                   # FastGA -v -T16
   mmat align genome.fa.gz > self.paf                              # a genome against itself";
 
 pub const SEARCH_AFTER: &str = "\

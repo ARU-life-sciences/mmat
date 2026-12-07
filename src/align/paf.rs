@@ -11,7 +11,7 @@
 //! `isspace`).
 
 use super::contig::Contig;
-use super::dedup::Rec;
+use super::hits::Aln;
 use crate::Genome;
 use std::io::Write;
 
@@ -35,10 +35,10 @@ impl<'g> Side<'g> {
     }
 }
 
-/// Appends the PAF line of an alignment between contig `actg` of `a` and
-/// `bctg` of `b`, B reverse-complemented if `comp`.
-pub(crate) fn line(out: &mut Vec<u8>, a: &Side, b: &Side, actg: u32, bctg: u32, comp: bool, r: &Rec) {
-    let (ca, cb) = (a.contigs[actg as usize], b.contigs[bctg as usize]);
+/// Appends the PAF line of an alignment of `a` with `b`.
+pub(crate) fn line(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln) {
+    let comp = r.comp;
+    let (ca, cb) = (a.contigs[r.actg as usize], b.contigs[r.bctg as usize]);
     let (sa, sb) = (ca.seq as usize, cb.seq as usize);
     let (ab, ae, bb, be) = (r.abpos as i64, r.aepos as i64, r.bbpos as i64, r.bepos as i64);
     let a0 = ca.start as i64;
@@ -85,9 +85,18 @@ mod tests {
     fn check(a: &Side, b: &Side, line_: &str) -> bool {
         let f: Vec<&str> = line_.splitn(9, '\t').collect();
         let n = |i: usize| f[i].parse::<i32>().unwrap();
-        let r = Rec { abpos: n(3), aepos: n(4), bbpos: n(5), bepos: n(6), diffs: n(7), trace: Vec::new() };
+        let r = Aln {
+            actg: n(0) as u32,
+            bctg: n(1) as u32,
+            comp: f[2] == "1",
+            abpos: n(3),
+            aepos: n(4),
+            bbpos: n(5),
+            bepos: n(6),
+            diffs: n(7),
+        };
         let mut out = Vec::new();
-        line(&mut out, a, b, n(0) as u32, n(1) as u32, f[2] == "1", &r);
+        line(&mut out, a, b, &r);
         let got = String::from_utf8(out).unwrap();
         assert_eq!(got.trim_end(), f[8], "{line_}");
         true
@@ -98,8 +107,9 @@ mod tests {
     }
 
     /// Every alignment of FastGA's .1aln on the test genomes (a with b, b
-    /// with a, each with itself, one thread) gives ALNtoPAF's line for it
-    /// (`bench/fastga_paf.sh fixtures`).
+    /// with a, each with itself, and a with b and with itself at `-f4 -c60
+    /// -s400`; one thread) gives ALNtoPAF's line for it (`bench/fastga_paf.sh
+    /// fixtures`).
     #[test]
     fn lines_are_alntopafs() {
         let mut s = String::new();
@@ -112,9 +122,9 @@ mod tests {
         for block in s.split('>').skip(1) {
             let (name, lines) = block.split_once('\n').unwrap();
             let (x, y) = match name {
-                "pair" => (&sa, &sb),
+                "pair" | "pairopts" => (&sa, &sb),
                 "swap" => (&sb, &sa),
-                "selfa" => (&sa, &sa),
+                "selfa" | "selfopts" => (&sa, &sa),
                 "selfb" => (&sb, &sb),
                 _ => panic!("{name}"),
             };
@@ -122,8 +132,8 @@ mod tests {
                 n += check(x, y, l) as usize;
             }
         }
-        // 106 + 112 + 512 + 572 alignments
-        assert_eq!(n, 1302);
+        // 106 + 112 + 512 + 572 + 127 + 456 alignments
+        assert_eq!(n, 1885);
     }
 
     /// The same on a pair of genomes or a genome with itself: set

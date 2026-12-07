@@ -31,7 +31,7 @@ One pure-Rust library and one command, `mmat`, for two jobs:
 | 1 | Core: `Genome`, `Alignment`/`Cigar`/`Hit`, PAF and BLAST writers, ordered parallel driver, command skeleton | round trips; same output at any `-t` | **done** (5 Dec 2026) |
 | 4 | Search: query seed tables, two-hit, X-drop, e-values; `search`, `place` | ≥ 1,964 of 2,000 pieces; same best place ≥ 99%; e-values within 2x; poa's ≥ 132 of 143; ≥ 10x faster than dc-megablast | **gate met** (5 Dec 2026); search identical to blastn, all lines (6 Dec) |
 | 2 | Genome seeds: syncmer tables in memory in parts, adaptive merge, chains | seed and chain counts = `FastGA -v` | **gate met** (6 Dec 2026): all counts equal on four genome pairs and the test fixtures; speed and memory still short of stage 3's targets |
-| 3 | FastGA's aligner, tracepoints, PAF and PSL; `align`, `compat` | sorted PAF = FastGA's on all pairs; fuzzing clean; ≥ 2x faster | |
+| 3 | FastGA's aligner, tracepoints, PAF and PSL; `align`, `compat` | sorted PAF = FastGA's on all pairs; fuzzing clean; ≥ 2x faster | steps 1-7 done (7 Dec 2026): sorted PAF = FastGA's on all pairs tried; 1.5 to 2x faster, but 3x slower on a genome with itself |
 | 5 | `index`, SAM/CRAM through mmst, docs, release | relcheck | |
 
 ## Stage 1: what was built, and choices made
@@ -316,6 +316,33 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
 7. End to end: sorted PAF equal to FastGA's on the fixtures (both ways, each with itself, -t 1, 2,
    4), the inputs of `bench/s3/review/repro_s3.sh`, then napi, pieris, napiself and the bats; then
    wall time against FastGA's, its PAF step included.
+   **Done** (7 Dec 2026): `mmat align` writes the PAF (`-v` adds FastGA's counts on stderr;
+   `--cigar` waits for a later stage). It sorts the alignments left as FastGA's SORT_MAP does at
+   one thread (A contig, start, B contig, strand, then the order written), so its order is
+   FastGA's `-T1` at any `-t`. `tests/align.rs` checks FastGA's one-thread PAF, in order, on six
+   cases (a with b, b with a, each with itself, and a with b and with itself at -f4 -c60 -s400; 1,885
+   lines) at 1, 2 and 4 threads; each of four wrong sort orders fails it. The 13 repro inputs
+   (`bench/fastga_e2e.sh repro`: the test pair, a with itself, the poly-A contigs, the tandems,
+   two unrelated sequences) give FastGA's sorted PAF at -t 1, 2 and 4; with no alignments mmat
+   writes nothing, where FastGA exits 1. On whole genomes (job 179844, 8 threads, FastGA and mmat
+   in turn on one node per case, two rounds each from scratch) the sorted PAFs and the `-v`
+   counts are FastGA's: napi 578,204 lines, pieris 270,888, napiself 1,827,888, bats 1,228,430.
+
+   | case | FastGA wall | mmat wall | mmat faster by | peak GB FastGA / mmat |
+   |---|---|---|---|---|
+   | napi | 123.6, 124.1 s | 64.2, 61.8 s | 1.97x | 1.0 / 1.4 |
+   | pieris | 134.1, 126.0 s | 85.0, 90.1 s | 1.49x | 1.0 / 1.2 |
+   | napiself | 184.9, 196.3 s | 581.5, 618.5 s | 0.32x | 1.6 / 1.2 |
+   | bats | 532.6, 534.7 s | 368.6, 354.9 s | 1.48x | 4.6 / 3.9 |
+
+   So stage 3's "≥ 2x faster" is not met yet. mmat spends 8 to 20% less CPU than FastGA (user
+   seconds; mmat's from the counts runs of job 167435 on another node, FastGA's the sum of its
+   phases here, index building included: napi 392 against 438, pieris 338 against 366, napiself
+   666 against 809, bats 1,836 against 2,293), and where it is faster it is mostly by keeping its
+   8 threads busy (727% on napi; FastGA's alignment phase runs at 406%). On napiself it uses 129%:
+   of its 568 s, 550 are the chains phase, where most threads sit idle, apparently waiting on one
+   big piece of work. With its threads kept busy it would take about 85 to 100 s, against
+   FastGA's 191.
 
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;
