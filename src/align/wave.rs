@@ -47,18 +47,32 @@ const PATH_INT: u64 = PATH_TOP - 1;
 /// starts beyond a contig's end, many (FG-24); FastGA's buffer holds there
 /// what earlier contigs left, or fresh memory (0s). [`Seq::new`] gives a
 /// tail of one base (0), nearly always what is there for FG-22; the hit
-/// search gives what FastGA's buffer would hold (`hits::Buffer`). Reads
-/// past the tail, or before the first 4, give 4.
+/// search gives what FastGA's buffer would hold (`hits::Buffer`), or no
+/// tail when it does not know it yet. Reads past the tail, or before the
+/// first 4, give 4, and a read past the closing 4 that finds no tail is
+/// noted ([`Seq::read_past`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Seq {
     buf: Vec<u8>,
     len: i32,
+    past: std::cell::Cell<bool>,
 }
 
 impl Seq {
     /// From two-bit codes.
     pub(crate) fn new(codes: &[u8]) -> Seq {
         Seq::with_tail(codes, &[0])
+    }
+
+    /// `len` codes that `fill` writes, then what follows the closing 4, in
+    /// one buffer.
+    pub(crate) fn from_fn(len: usize, tail: &[u8], fill: impl FnOnce(&mut [u8])) -> Seq {
+        let mut buf = vec![0u8; len + 2 + tail.len()];
+        buf[0] = 4;
+        fill(&mut buf[1..=len]);
+        buf[len + 1] = 4;
+        buf[len + 2..].copy_from_slice(tail);
+        Seq { buf, len: len as i32, past: std::cell::Cell::new(false) }
     }
 
     /// From two-bit codes and what follows the closing 4.
@@ -68,7 +82,18 @@ impl Seq {
         buf.extend_from_slice(codes);
         buf.push(4);
         buf.extend_from_slice(tail);
-        Seq { buf, len: codes.len() as i32 }
+        Seq { buf, len: codes.len() as i32, past: std::cell::Cell::new(false) }
+    }
+
+    /// Whether a read went past the closing 4 and beyond the tail since
+    /// [`Seq::clear_past`]: with no tail, whether the answer depended on
+    /// what FastGA's buffer holds there (FG-22, FG-24).
+    pub(crate) fn read_past(&self) -> bool {
+        self.past.get()
+    }
+
+    pub(crate) fn clear_past(&self) {
+        self.past.set(false);
     }
 
     pub(crate) fn len(&self) -> i32 {
@@ -78,7 +103,15 @@ impl Seq {
     /// Base `i`, or 4 at `-1` and at the length, then the tail.
     #[inline]
     fn at(&self, i: i32) -> u8 {
-        self.buf.get((i + 1) as usize).copied().unwrap_or(4)
+        match self.buf.get((i + 1) as usize) {
+            Some(&c) => c,
+            None => {
+                if i > self.len {
+                    self.past.set(true);
+                }
+                4
+            }
+        }
     }
 
     /// Reverses and complements it in place (`Complement_Seq`), the tail
@@ -104,6 +137,13 @@ pub(crate) struct Path {
     pub bepos: i32,
     pub diffs: i32,
     pub trace: Vec<u16>,
+}
+
+impl Path {
+    /// Its end points and differences, without the trace.
+    pub(crate) fn clone_ends(&self) -> Path {
+        Path { abpos: self.abpos, aepos: self.aepos, bbpos: self.bbpos, bepos: self.bepos, diffs: self.diffs, trace: Vec::new() }
+    }
 }
 
 /// A trace point (`Pebble`): the previous one in its chain, its diagonal,

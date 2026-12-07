@@ -9,13 +9,22 @@
 //! Two of FastGA's quirks are copied. With a genome against itself, a tube
 //! that touches or crosses the main diagonal of a contig with itself gets
 //! no alignment (FG-07), and its end point is the one the thread's last
-//! alignment left (FG-08): so pairs go through a [`Searcher`] in FastGA's
-//! order (contigs longest first, A then B), which keeps that path.
+//! alignment left (FG-08), which depends on the pairs searched before, in
+//! FastGA's order (contigs longest first, A then B).
 //!
 //! A tube can also start partly beyond the end of a contig, where FastGA
 //! reads what its contig buffer holds past the contig's closing 4 (FG-24):
 //! what contigs loaded earlier left there. A [`Searcher`] keeps the history
 //! of its buffers (`Buffer`), so that it reads the same.
+//!
+//! So a search's answers depend on the pairs before it only through those
+//! two, and rarely: a pair needs the path before it only if a tube on the
+//! main diagonal comes before its first alignment, and the buffers only if
+//! a wave reads past a contig's closing 4. A genome against itself is
+//! searched pair by pair in any order, speculatively (`Searcher::new` with
+//! `speculative`): a pair that would need either stops, and [`settle`] then
+//! replays each search's buffers and path in FastGA's order and runs those
+//! pairs again, so that every answer is the one the search in order gives.
 //!
 //! The alignments of each contig pair and strand then lose their
 //! duplicates ([`dedup`](super::dedup)).
@@ -101,12 +110,43 @@ pub(crate) struct Searcher<'g> {
     pub events: Events,
     /// hits
     pub hits: u64,
+    /// local alignments run (FastGA's calls, straddles left out)
+    pub steps: u64,
+    /// bases unpacked for the waves (contigs loaded)
+    pub unpacked: u64,
     /// the call log: a line per hit and per step
     pub log: Option<Vec<u8>>,
+    /// searching pairs without what the pairs before them left
+    speculative: bool,
+    /// whether this pair has run a local alignment (so its path is its own)
+    known: bool,
+    /// the pair needs what the pairs before it left
+    stopped: bool,
+    /// the pair's contigs were loaded
+    loaded: bool,
+    /// each pair searched, if `speculative`, in the order searched
+    pub pairs: Vec<PairOut>,
+}
+
+/// What a pair searched speculatively left for the pairs after it, or the
+/// seeds to search it again with what the pairs before it left.
+pub(crate) struct PairOut {
+    pub actg: u32,
+    pub bctg: u32,
+    pub comp: bool,
+    /// its contigs went into the buffers (it had a hit)
+    pub loaded: bool,
+    /// the path it left, if it ran a local alignment (without the trace,
+    /// which a tube on the main diagonal does not read)
+    pub exit: Option<Path>,
+    /// its seeds, if it has to be searched again
+    pub again: Option<Vec<Placed>>,
 }
 
 impl<'g> Searcher<'g> {
-    pub(crate) fn new(g: &'g Genomes<'g>, spec: &'g Spec, keep: bool, log: bool) -> Searcher<'g> {
+    /// A search; `speculative`: each pair as if nothing came before it,
+    /// stopping where that would matter (see the module's notes).
+    pub(crate) fn new(g: &'g Genomes<'g>, spec: &'g Spec, keep: bool, log: bool, speculative: bool) -> Searcher<'g> {
         Searcher {
             g,
             spec,
@@ -124,7 +164,14 @@ impl<'g> Searcher<'g> {
             cover: 0,
             events: Events::default(),
             hits: 0,
+            steps: 0,
+            unpacked: 0,
             log: log.then(Vec::new),
+            speculative,
+            known: false,
+            stopped: false,
+            loaded: false,
+            pairs: Vec::new(),
         }
     }
 
@@ -136,6 +183,15 @@ impl<'g> Searcher<'g> {
         let selfish = self.g.selfish && actg == bctg && !comp;
         let mut at = 0;
         let mut alast = -1;
+        let before = (self.hits, self.steps, self.kept, self.log.as_ref().map_or(0, |l| l.len()));
+        if self.speculative {
+            self.known = false;
+            self.stopped = false;
+            self.loaded = false;
+            for s in [self.a.as_ref().map(|x| &x.1), self.b.as_ref().map(|x| &x.1)].into_iter().flatten() {
+                s.clear_past();
+            }
+        }
         pair_chains(seeds, p, |triple, h| {
             if triple != at {
                 at = triple;
@@ -143,6 +199,20 @@ impl<'g> Searcher<'g> {
             }
             self.hit(actg, bctg, comp, selfish, alen, blen, h, &mut alast);
         });
+        if self.speculative {
+            if self.stopped {
+                // as if it had not been searched: it will be again
+                (self.hits, self.steps, self.kept) = (before.0, before.1, before.2);
+                if let Some(l) = &mut self.log {
+                    l.truncate(before.3);
+                }
+                self.found.clear();
+                self.pairs.push(PairOut { actg, bctg, comp, loaded: self.loaded, exit: None, again: Some(seeds.to_vec()) });
+                return;
+            }
+            let exit = self.known.then(|| self.last.clone_ends());
+            self.pairs.push(PairOut { actg, bctg, comp, loaded: self.loaded, exit, again: None });
+        }
         if self.found.is_empty() {
             return;
         }
@@ -174,6 +244,9 @@ impl<'g> Searcher<'g> {
     /// (FastGA.c:2395-2532).
     #[allow(clippy::too_many_arguments)]
     fn hit(&mut self, actg: u32, bctg: u32, comp: bool, selfish: bool, alen: i64, blen: i64, h: Hit, alast: &mut i64) {
+        if self.stopped {
+            return;
+        }
         self.hits += 1;
         let base = (h.band as i64) << 6;
         let (mut dgmin, mut dgmax) = (h.dgmin + base, h.dgmax + base);
@@ -225,9 +298,16 @@ impl<'g> Searcher<'g> {
                 _ => (-1, -1),
             };
             if straddle {
+                if !self.known && self.speculative {
+                    // the path before this pair is needed
+                    self.stopped = true;
+                    return;
+                }
                 self.last.abpos = 0;
                 self.last.aepos = 0;
             } else {
+                self.steps += 1;
+                self.known = true;
                 self.last = local_alignment(
                     &mut self.work,
                     self.spec,
@@ -240,6 +320,11 @@ impl<'g> Searcher<'g> {
                     lb,
                     hb,
                 );
+                if self.speculative && (a.read_past() || b.read_past()) {
+                    // what the buffers hold past a contig's end is needed
+                    self.stopped = true;
+                    return;
+                }
             }
             let p = &self.last;
             let rlen = p.aepos - p.abpos;
@@ -288,38 +373,103 @@ impl<'g> Searcher<'g> {
     /// what FastGA's buffer holds after it.
     fn load(&mut self, actg: u32, bctg: u32, comp: bool) {
         let g = self.g;
-        let mut codes = Vec::new();
+        self.loaded = true;
         if self.a.as_ref().is_none_or(|x| x.0 != (actg, comp)) {
-            // A on the reverse strand is complemented in its buffer, so
-            // what it leaves there is too
-            let tail = self.abuf.load(actg, g.ca[actg as usize].len as i64, |ctg, from, to, out| {
-                let c = g.ca[ctg as usize];
-                if comp {
-                    let len = c.len as i64;
-                    g.a.codes_rc(c.seq as usize, c.start + (len - to) as u64, c.start + (len - from) as u64, out);
-                } else {
-                    g.a.codes(c.seq as usize, c.start + from as u64, c.start + to as u64, out);
-                }
-            });
-            let c = g.ca[actg as usize];
-            g.a.codes(c.seq as usize, c.start, c.start + c.len, &mut codes);
-            let mut s = Seq::with_tail(&codes, &tail);
-            if comp {
-                s.complement();
-            }
-            self.a = Some(((actg, comp), s));
+            let tail = if self.speculative { Vec::new() } else { a_tail(g, &mut self.abuf, actg, comp) };
+            self.a = Some(((actg, comp), a_seq(g, actg, comp, &tail)));
+            self.unpacked += g.ca[actg as usize].len;
         }
         if self.b.as_ref().is_none_or(|x| x.0 != bctg) {
-            let tail = self.bbuf.load(bctg, g.cb[bctg as usize].len as i64, |ctg, from, to, out| {
-                let c = g.cb[ctg as usize];
-                g.b.codes(c.seq as usize, c.start + from as u64, c.start + to as u64, out);
-            });
-            let c = g.cb[bctg as usize];
-            codes.clear();
-            g.b.codes(c.seq as usize, c.start, c.start + c.len, &mut codes);
-            self.b = Some((bctg, Seq::with_tail(&codes, &tail)));
+            let tail = if self.speculative { Vec::new() } else { b_tail(g, &mut self.bbuf, bctg) };
+            self.b = Some((bctg, b_seq(g, bctg, &tail)));
+            self.unpacked += g.cb[bctg as usize].len;
         }
     }
+}
+
+/// Loads A contig `actg` (complemented if `comp`) into its buffer, and
+/// returns what the buffer then holds past its closing 4.
+fn a_tail(g: &Genomes, buf: &mut Buffer, actg: u32, comp: bool) -> Vec<u8> {
+    // A on the reverse strand is complemented in its buffer, so what it
+    // leaves there is too
+    buf.load(actg, g.ca[actg as usize].len as i64, |ctg, from, to, out| {
+        let c = g.ca[ctg as usize];
+        if comp {
+            let len = c.len as i64;
+            g.a.codes_rc(c.seq as usize, c.start + (len - to) as u64, c.start + (len - from) as u64, out);
+        } else {
+            g.a.codes(c.seq as usize, c.start + from as u64, c.start + to as u64, out);
+        }
+    })
+}
+
+/// Loads B contig `bctg` into its buffer, and returns what the buffer then
+/// holds past its closing 4.
+fn b_tail(g: &Genomes, buf: &mut Buffer, bctg: u32) -> Vec<u8> {
+    buf.load(bctg, g.cb[bctg as usize].len as i64, |ctg, from, to, out| {
+        let c = g.cb[ctg as usize];
+        g.b.codes(c.seq as usize, c.start + from as u64, c.start + to as u64, out);
+    })
+}
+
+/// A contig `actg` as the waves read it, complemented if `comp`.
+fn a_seq(g: &Genomes, actg: u32, comp: bool, tail: &[u8]) -> Seq {
+    let c = g.ca[actg as usize];
+    let mut s = Seq::from_fn(c.len as usize, tail, |o| g.a.codes_into(c.seq as usize, c.start, c.start + c.len, o));
+    if comp {
+        s.complement();
+    }
+    s
+}
+
+/// B contig `bctg` as the waves read it.
+fn b_seq(g: &Genomes, bctg: u32, tail: &[u8]) -> Seq {
+    let c = g.cb[bctg as usize];
+    Seq::from_fn(c.len as usize, tail, |o| g.b.codes_into(c.seq as usize, c.start, c.start + c.len, o))
+}
+
+/// Completes one search of pairs searched speculatively: `stream` is every
+/// pair it holds, in FastGA's order. Replays the buffers and the path the
+/// search in order would carry from pair to pair, and searches again, with
+/// them, the pairs that stopped. Returns a [`Searcher`] holding what those
+/// found, and how many there were.
+pub(crate) fn settle<'g>(
+    g: &'g Genomes<'g>,
+    spec: &'g Spec,
+    keep: bool,
+    log: bool,
+    stream: Vec<PairOut>,
+    p: &ChainParams,
+) -> (Searcher<'g>, usize) {
+    let mut w = Searcher::new(g, spec, keep, log, false);
+    let (mut abuf, mut bbuf) = (Buffer::new(g.a_max), Buffer::new(g.b_max));
+    let (mut atail, mut btail) = (Vec::new(), Vec::new());
+    let (mut cur_a, mut cur_b) = (None, None);
+    let mut carried = Path::default();
+    let mut again = 0;
+    for x in stream {
+        if x.loaded {
+            if cur_a != Some((x.actg, x.comp)) {
+                atail = a_tail(g, &mut abuf, x.actg, x.comp);
+                cur_a = Some((x.actg, x.comp));
+            }
+            if cur_b != Some(x.bctg) {
+                btail = b_tail(g, &mut bbuf, x.bctg);
+                cur_b = Some(x.bctg);
+            }
+        }
+        if let Some(seeds) = x.again {
+            again += 1;
+            w.a = Some(((x.actg, x.comp), a_seq(g, x.actg, x.comp, &atail)));
+            w.b = Some((x.bctg, b_seq(g, x.bctg, &btail)));
+            w.last = std::mem::take(&mut carried);
+            w.pair(x.actg, x.bctg, x.comp, &seeds, p);
+            carried = w.last.clone_ends();
+        } else if let Some(e) = x.exit {
+            carried = e;
+        }
+    }
+    (w, again)
 }
 
 /// What FastGA's buffer for one genome's contigs holds past the end of the

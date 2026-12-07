@@ -244,15 +244,23 @@ fn calls_match_fastga() {
         want.insert(name, lines);
     }
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    for (case, a, b) in
-        [("pair", "a.fa.gz", Some("b.fa.gz")), ("swap", "b.fa.gz", Some("a.fa.gz")), ("selfa", "a.fa.gz", None), ("selfb", "b.fa.gz", None)]
-    {
+    // fg08: T's first tube against itself lies across its main diagonal,
+    // so it takes the path T against L left (FG-08): searched apart, the
+    // pair stops and is searched again with it
+    for (case, a, b) in [
+        ("pair", "a.fa.gz", Some("b.fa.gz")),
+        ("swap", "b.fa.gz", Some("a.fa.gz")),
+        ("selfa", "a.fa.gz", None),
+        ("selfb", "b.fa.gz", None),
+        ("fg08", "fg08.fa.gz", None),
+    ] {
         let ga = Genome::open(data(a)).unwrap();
         let gb = b.map(|b| Genome::open(data(b)).unwrap());
         for t in [1, 4] {
             let log = dir.join(format!("mmat-calls-{case}-{t}-{}", std::process::id()));
             let opts = AlignOptions { threads: t, calls: Some(log.clone()), ..Default::default() };
-            counts(&ga, gb.as_ref(), &opts).unwrap();
+            let n = counts(&ga, gb.as_ref(), &opts).unwrap();
+            assert_eq!(n.searched_again, (case == "fg08") as u64, "{case}: pairs searched again");
             let got = std::fs::read_to_string(&log).unwrap();
             std::fs::remove_file(&log).unwrap();
             let (x, y) = (by_pair(want[case], true), by_pair(&got, false));

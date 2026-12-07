@@ -343,6 +343,37 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    of its 568 s, 550 are the chains phase, where most threads sit idle, apparently waiting on one
    big piece of work. With its threads kept busy it would take about 85 to 100 s, against
    FastGA's 191.
+8. Speed (7 Dec 2026). With itself mmat had put each A group's pairs with every B group in one
+   bucket, to keep FastGA's order for FG-08 (a straddle takes the path the previous alignment
+   left) and FG-24 (reads past a contig's end find what earlier loads left): 28 buckets of 21 to
+   35 million seeds, each over the memory budget, so they ran one at a time. Now self buckets are
+   split by B group like any other, and each pair is searched on its own, with empty buffer tails
+   and no path behind it; it stops where its answer would depend on them (a straddle before its
+   first alignment, or a read past a contig's closing 4). `hits::settle` then walks each search
+   (A group and strand) in FastGA's order, replaying the buffers' loads and the path carried from
+   pair to pair, and searches the stopped pairs again with exactly what FastGA would have, so the
+   answers are the one-at-a-time search's by construction. On napiself one pair is searched
+   again; the call logs are the sequential build's (5,767,556 lines) and so are the `-v`
+   counts. `tests/data/align/fg08.fa.gz` (a contig with a copy of part of itself) takes the
+   search-again path, and its calls are FastGA's (`bench/fastga_calls.sh fixtures`); three
+   deliberate slips in the replay fail it. Contigs are also unpacked straight into the aligner's
+   buffers through a byte table (napi unpacks 53 Gb in its chains). End to end (job 213092, 8
+   threads, FastGA and mmat in turn on one node, two rounds; a busy node, FastGA's times there are
+   up to 1.7x step 7's) the sorted PAFs and `-v` counts are FastGA's on all four cases, and mmat
+   is faster by 1.9x on napi (FastGA's second round, 424 s, set aside), 1.3 to 1.6x on pieris,
+   1.4 to 1.5x on napiself (116 s against 166 to 178) and 1.7 to 1.9x on the bats.
+   The waves themselves did not get faster. With itself a wave holds 45 to 57 diagonals and each
+   matches 0.4 bases on average (one napi chromosome with itself: 1.49 billion diagonal steps),
+   so nearly every run of matches ends at its first base, and where it ends is not predictable:
+   the original loop takes about 0.87 branch misses a step. Hardware counters on the EPYC nodes
+   (`perf stat`; agentic1 has none) on that chromosome at one thread, against the original's 204
+   billion instructions, 1.30 billion branch misses and 77 to 88 billion cycles: comparing 8
+   bases at a time with a bulk history update, 261 / 0.81 / 92 to 102; the predecessor chosen
+   with masks, no branches, 217 / 1.24 / 89 (so those branches were not the misses); both, 278 /
+   0.73 / 89; both in two passes (choose and extend, then trace points and best point in order),
+   300 / 0.32 / 80; the band as one array a field, 320 / 0.75 / 130. None is faster, so the waves
+   are FastGA's loop as before. Step 1's candidates assumed long runs, which only the leading
+   diagonal has. Cycles on a shared node vary by about 6%; instructions and branch misses do not.
 
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;

@@ -168,7 +168,9 @@ with whole traces (`P`), which `src/align/dedup.rs`'s test runs through mmat's r
 ONElib's temp files in `$TMPDIR`. `mmat align --counts --calls FILE` writes the same lines without
 the flags and `P`, and `compare_calls.py FASTGA MMAT` compares them by (A contig, B contig,
 strand), in order, which threads do not change. `fixtures DIR WORK` writes `tests/data/align/fastga_calls.txt.gz`, the logs
-at one thread on the test genomes, which `tests/align.rs` compares with; FastGA's `-P` must be
+at one thread on the test genomes and on `fg08.fa.gz` (which it writes: a contig with a copy of
+part of itself, where FastGA's straddle takes the path the pair before left, FG-08), which
+`tests/align.rs` compares with; FastGA's `-P` must be
 under 75 characters (FG-21), so WORK must be short. On whole genomes, from the Lustre bench
 directory with a frozen binary and a copy of the scripts:
 

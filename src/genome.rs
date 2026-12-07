@@ -258,21 +258,33 @@ impl Genome {
     /// Appends the two-bit codes of bases `start..end` of sequence `seq` to
     /// `out`.
     pub fn codes(&self, seq: usize, start: u64, end: u64, out: &mut Vec<u8>) {
+        let n = out.len();
+        out.resize(n + end.saturating_sub(start) as usize, 0);
+        self.codes_into(seq, start, end, &mut out[n..]);
+    }
+
+    /// Writes the two-bit codes of bases `start..end` of sequence `seq` to
+    /// `out`, which must be that long.
+    pub fn codes_into(&self, seq: usize, start: u64, end: u64, out: &mut [u8]) {
         let e = &self.seqs[seq];
         assert!(start <= end && end <= e.len, "{start}..{end} is outside sequence {seq} (length {})", e.len);
-        out.reserve((end - start) as usize);
-        let mut p = start;
-        // a word at a time, all 32 of its bases unpacked at once
-        let mut buf = [0u8; 32];
+        assert_eq!(out.len() as u64, end - start);
+        // a word (32 bases, the first highest) at a time, its bytes
+        // through a table of four codes each
+        let (mut p, mut o) = (start, 0);
         while p < end {
             let w = self.words[e.word + (p / 32) as usize];
-            let stop = end.min((p / 32 + 1) * 32);
-            for (i, b) in buf.iter_mut().enumerate() {
-                *b = ((w >> (62 - 2 * i)) & 3) as u8;
-            }
             let off = (p % 32) as usize;
-            out.extend_from_slice(&buf[off..off + (stop - p) as usize]);
-            p = stop;
+            let n = (32 - off).min((end - p) as usize);
+            if n == 32 {
+                unpack_word(w, (&mut out[o..o + 32]).try_into().unwrap());
+            } else {
+                let mut buf = [0u8; 32];
+                unpack_word(w, &mut buf);
+                out[o..o + n].copy_from_slice(&buf[off..off + n]);
+            }
+            p += n as u64;
+            o += n;
         }
     }
 
@@ -377,6 +389,25 @@ fn find_runs(seq: &[u8], runs: &mut Vec<Run>, masked: &mut Vec<Range<u64>>) {
     }
     if let Some(s) = low {
         masked.push(s..n);
+    }
+}
+
+/// The four two-bit codes in each byte of a packed word, first highest.
+const UNPACK: [[u8; 4]; 256] = {
+    let mut t = [[0u8; 4]; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = [(i >> 6) as u8 & 3, (i >> 4) as u8 & 3, (i >> 2) as u8 & 3, i as u8 & 3];
+        i += 1;
+    }
+    t
+};
+
+/// The 32 codes of a packed word.
+#[inline]
+fn unpack_word(w: u64, out: &mut [u8; 32]) {
+    for (j, byte) in w.to_be_bytes().into_iter().enumerate() {
+        out[4 * j..4 * j + 4].copy_from_slice(&UNPACK[byte as usize]);
     }
 }
 

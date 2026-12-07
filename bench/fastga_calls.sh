@@ -17,7 +17,10 @@
 #       copies FastGA's source to DIR, applies the patch and builds FastGA and its helpers there
 #   bash fastga_calls.sh fixtures DIR [WORK]
 #       writes tests/data/align/fastga_calls.txt.gz: the logs of DIR's FastGA at one thread on the
-#       test genomes (a with b, b with a, each with itself), which tests/align.rs compares with;
+#       test genomes (a with b, b with a, each with itself) and on fg08.fa.gz, which it writes too
+#       (seeded: a 20,032-bp contig L and a shorter T sharing 800 bp with it, T with an 8-bp x 12
+#       tandem, so T's first tube against itself lies across its main diagonal and takes the
+#       path (T, L) left, FG-08), which tests/align.rs compares with;
 #       FastGA works in a folder made in WORK (default $TMPDIR), whose path FastGA's -P needs
 #       under 75 characters (FG-21)
 #   bq -n 8 -m 16G -t 4h -J calls -- bash fastga_calls.sh run DIR MMAT OUT CASE...
@@ -46,9 +49,20 @@ fixtures)
     echo "FastGA's -P must be under 75 characters (FG-21): $W; give a shorter WORK" >&2; exit 2
   fi
   F=$REPO/tests/data/align
-  cp "$F/a.fa.gz" "$F/b.fa.gz" "$W/"
+  python3 -I - "$F/fg08.fa" <<'PY'
+import random, sys
+r = random.Random(812)
+rnd = lambda k: ''.join(r.choice('ACGT') for _ in range(k))
+S = rnd(800)
+L = rnd(4000) + S + rnd(20032 - 4800)
+T = rnd(600) + S + rnd(700) + rnd(8) * 12 + rnd(900)
+with open(sys.argv[1], 'w') as f:
+    f.write(f'>L\n{L}\n>T\n{T}\n')
+PY
+  gzip -9nf "$F/fg08.fa"
+  cp "$F/a.fa.gz" "$F/b.fa.gz" "$F/fg08.fa.gz" "$W/"
   cd "$W"
-  for c in "pair a.fa.gz b.fa.gz" "swap b.fa.gz a.fa.gz" "selfa a.fa.gz" "selfb b.fa.gz"; do
+  for c in "pair a.fa.gz b.fa.gz" "swap b.fa.gz a.fa.gz" "selfa a.fa.gz" "selfb b.fa.gz" "fg08 fg08.fa.gz"; do
     set -- $c
     TMPDIR=$W FASTGA_CALLS=$W/$1.calls PATH=$DIR:$PATH FastGA -v -T1 -P"$W" "${@:2}" > /dev/null 2> "$1.err"
     echo ">$1" >> all.calls; cat "$1.calls" >> all.calls

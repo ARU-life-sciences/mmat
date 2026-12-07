@@ -113,6 +113,9 @@ pub struct Counts {
     pub seeds_spilled: u64,
     /// Index entries that went to the temp file.
     pub entries_spilled: u64,
+    /// pairs of a genome with itself searched again, in FastGA's order,
+    /// because their answers depended on the pairs before them
+    pub searched_again: u64,
 }
 
 impl Counts {
@@ -220,9 +223,9 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
         (of, groups.len())
     };
     let (group_a, na) = group_of(&sa.contigs);
-    // with itself, all of a contig's pairs in one bucket, so that they go
-    // through the aligner in FastGA's order (FG-08)
-    let (group_b, nbg) = if sb.is_none() { (vec![0; sa.contigs.len()], 1) } else { group_of(&other.contigs) };
+    // with itself too: the pairs of a search in FastGA's order (each A
+    // group and strand, FG-08) are searched apart, then settled in order
+    let (group_b, nbg) = group_of(&other.contigs);
     let nb = na * nbg;
     let bucket = |comp: bool, s: Placed| {
         group_a[chain::a_ctg(s) as usize] as usize * nbg
@@ -366,13 +369,21 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
     let mut found: Vec<hits::Aln> = Vec::new();
     let keep = paf.is_some();
     let sizes = (0..2 * nb).map(|bi| (bi, store.len(bi) as u64 * std::mem::size_of::<Placed>() as u64)).collect();
+    let timing = clock.on;
+    let mut buckets: Vec<BucketTime> = Vec::new();
+    let mut pair_times: Vec<PairTime> = Vec::new();
+    let mut outs: Vec<hits::PairOut> = Vec::new();
+    let chains_start = Instant::now();
     par::sized(
         threads,
         sizes,
         budget,
         |_, bi| {
+            let t0 = Instant::now();
             let mut s = store.take(bi)?;
+            let take = t0.elapsed();
             s.sort_unstable();
+            let sort = t0.elapsed() - take;
             // the pairs in FastGA's order: A's contigs longest first, and
             // for each, B's
             let mut pairs = chain::pairs(&s);
@@ -381,27 +392,109 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
                 (rank_a[chain::a_ctg(x) as usize], rank_b[chain::b_ctg(x) as usize])
             };
             pairs.sort_by_key(key);
-            let mut w = hits::Searcher::new(&g, &spec, keep, logging);
+            let mut w = hits::Searcher::new(&g, &spec, keep, logging, selfish);
             let comp = bi >= nb;
+            let mut times = Vec::new();
+            let npairs = pairs.len();
             for r in pairs {
                 let x = s[r.start];
-                w.pair(chain::a_ctg(x), chain::b_ctg(x), comp, &s[r], &p);
+                let (actg, bctg) = (chain::a_ctg(x), chain::b_ctg(x));
+                let before = (w.hits, w.steps, w.kept);
+                let t = timing.then(Instant::now);
+                w.pair(actg, bctg, comp, &s[r.clone()], &p);
+                if let Some(t) = t {
+                    times.push(PairTime {
+                        secs: t.elapsed().as_secs_f64(),
+                        actg,
+                        bctg,
+                        comp,
+                        seeds: r.len() as u64,
+                        hits: w.hits - before.0,
+                        steps: w.steps - before.1,
+                        kept: w.kept - before.2,
+                    });
+                }
             }
-            Ok((w.hits, w.kept, w.live, w.cover, w.events, w.log, w.alns))
+            let bt = BucketTime {
+                unpacked: w.unpacked,
+                bucket: bi,
+                seeds: s.len() as u64,
+                pairs: npairs,
+                take: take.as_secs_f64(),
+                sort: sort.as_secs_f64(),
+                secs: t0.elapsed().as_secs_f64(),
+                start: t0.duration_since(chains_start).as_secs_f64(),
+            };
+            Ok((w, bt, times))
         },
-        |(h, k, l, c, e, log, alns)| {
-            found.extend(alns);
-            n.hits += h;
-            n.alns += k;
-            n.live += l;
-            n.cover += c;
-            events.add(&e);
-            if let (Some(f), Some(log)) = (&mut calls, log) {
+        |(w, bt, times): (hits::Searcher, BucketTime, Vec<PairTime>)| {
+            outs.extend(w.pairs);
+            found.extend(w.alns);
+            n.hits += w.hits;
+            n.alns += w.kept;
+            n.live += w.live;
+            n.cover += w.cover;
+            events.add(&w.events);
+            if let (Some(f), Some(log)) = (&mut calls, w.log) {
                 f.write_all(&log)?;
+            }
+            if timing {
+                buckets.push(bt);
+                pair_times.extend(times);
             }
             Ok(())
         },
     )?;
+    if timing {
+        report_chain_times(&mut buckets, &mut pair_times, chains_start.elapsed().as_secs_f64(), threads);
+    }
+    // with itself: each search's pairs in FastGA's order, those that
+    // stopped searched again with what the pairs before them left
+    let mut again = 0;
+    if selfish {
+        let t = Instant::now();
+        outs.sort_by_key(|x| (x.comp, group_a[x.actg as usize], rank_a[x.actg as usize], rank_b[x.bctg as usize]));
+        let mut streams: Vec<Mutex<Vec<hits::PairOut>>> = Vec::new();
+        let mut cost = Vec::new();
+        let mut at = None;
+        for x in outs {
+            let key = (x.comp, group_a[x.actg as usize]);
+            if at != Some(key) {
+                at = Some(key);
+                streams.push(Mutex::new(Vec::new()));
+                cost.push(0u64);
+            }
+            *cost.last_mut().unwrap() += x.again.as_ref().map_or(0, |s| s.len() as u64);
+            streams.last().unwrap().lock().unwrap().push(x);
+        }
+        let sizes = cost.iter().enumerate().map(|(i, &c)| (i, c)).collect();
+        par::sized(
+            threads,
+            sizes,
+            u64::MAX,
+            |_, i| {
+                let stream = std::mem::take(&mut *streams[i].lock().unwrap());
+                Ok(hits::settle(&g, &spec, keep, logging, stream, &p))
+            },
+            |(w, k): (hits::Searcher, usize)| {
+                again += k;
+                found.extend(w.alns);
+                n.hits += w.hits;
+                n.alns += w.kept;
+                n.live += w.live;
+                n.cover += w.cover;
+                events.add(&w.events);
+                if let (Some(f), Some(log)) = (&mut calls, w.log) {
+                    f.write_all(&log)?;
+                }
+                Ok(())
+            },
+        )?;
+        n.searched_again = again as u64;
+        if timing {
+            eprintln!("mmat: chains: {again} pairs searched again in FastGA's order: {:.1} s", t.elapsed().as_secs_f64());
+        }
+    }
     if let Some(mut f) = calls {
         f.flush()?;
     }
@@ -430,6 +523,91 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
         clock.lap(&format!("PAF ({} lines)", found.len()));
     }
     Ok(n)
+}
+
+/// One bucket of the chains phase, for `MMAT_TIMES`.
+struct BucketTime {
+    /// bases unpacked for the waves
+    unpacked: u64,
+    bucket: usize,
+    seeds: u64,
+    pairs: usize,
+    /// reading its seeds back, sorting them, and the whole bucket
+    take: f64,
+    sort: f64,
+    secs: f64,
+    /// when it started, from the phase's start
+    start: f64,
+}
+
+/// One contig pair of the chains phase, for `MMAT_TIMES`.
+struct PairTime {
+    secs: f64,
+    actg: u32,
+    bctg: u32,
+    comp: bool,
+    seeds: u64,
+    hits: u64,
+    steps: u64,
+    kept: u64,
+}
+
+/// Where the chains phase spent its time, on stderr: the buckets that took
+/// longest, the contig pairs, and the A contigs and strands (the smallest
+/// pieces that keep FastGA's order, FG-08).
+fn report_chain_times(buckets: &mut [BucketTime], pairs: &mut [PairTime], wall: f64, threads: usize) {
+    let busy: f64 = buckets.iter().map(|b| b.secs).sum();
+    eprintln!(
+        "mmat: chains: {} buckets, {:.1} s wall, {:.1} thread-seconds ({:.0}% of {} threads); reading {:.1} s, sorting {:.1} s; {:.2} Gb unpacked",
+        buckets.len(),
+        wall,
+        busy,
+        100. * busy / (wall * threads as f64).max(1e-9),
+        threads,
+        buckets.iter().map(|b| b.take).sum::<f64>(),
+        buckets.iter().map(|b| b.sort).sum::<f64>(),
+        buckets.iter().map(|b| b.unpacked).sum::<u64>() as f64 / 1e9
+    );
+    buckets.sort_by(|x, y| y.secs.total_cmp(&x.secs));
+    for b in buckets.iter().take(10) {
+        eprintln!(
+            "mmat:   bucket {:>3}: {:>7.1} s from {:>6.1} s, {:>11} seeds, {:>6} pairs, reading {:.1} s, sorting {:.1} s",
+            b.bucket, b.secs, b.start, b.seeds, b.pairs, b.take, b.sort
+        );
+    }
+    pairs.sort_by(|x, y| y.secs.total_cmp(&x.secs));
+    for p in pairs.iter().take(15) {
+        eprintln!(
+            "mmat:   pair {:>5} {:>5} {}: {:>7.1} s, {:>10} seeds, {:>7} hits, {:>8} steps, {:>7} kept",
+            p.actg,
+            p.bctg,
+            if p.comp { '-' } else { '+' },
+            p.secs,
+            p.seeds,
+            p.hits,
+            p.steps,
+            p.kept
+        );
+    }
+    let mut by: std::collections::HashMap<(u32, bool), (f64, u64, u64)> = std::collections::HashMap::new();
+    for p in pairs.iter() {
+        let e = by.entry((p.actg, p.comp)).or_default();
+        e.0 += p.secs;
+        e.1 += p.steps;
+        e.2 += p.seeds;
+    }
+    let mut by: Vec<_> = by.into_iter().collect();
+    by.sort_by(|x, y| y.1.0.total_cmp(&x.1.0));
+    for ((a, comp), (secs, steps, seeds)) in by.iter().take(10) {
+        eprintln!(
+            "mmat:   A contig {:>5} {}: {:>7.1} s, {:>10} seeds, {:>8} steps",
+            a,
+            if *comp { '-' } else { '+' },
+            secs,
+            seeds,
+            steps
+        );
+    }
 }
 
 /// Phase times on stderr, if `MMAT_TIMES` is set: for benchmarks.
