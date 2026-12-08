@@ -2,14 +2,16 @@
 name = "mmat"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "MIT AND BSD-3-Clause"
 description = "My minimal alignment toolkit: whole-genome alignment as FastGA makes it, and BLAST-like placement of sequences in a genome, in one library and one command."
 rust-version = "1.88"
 readme = "README.md"
+repository = "https://github.com/ARU-life-sciences/mmat"
 keywords = ["alignment", "genomics", "bioinformatics", "fastga", "blast"]
 categories = ["science", "command-line-utilities"]
-# the design notes, benchmark data and job logs stay out of the package
-exclude = ["docs/", "bench/", "logs/", "target/", "HANDOFF.md"]
+# the design notes, plan, FastGA review, benchmark data and job logs stay out
+# of the package
+exclude = [".github/", "docs/", "bench/", "logs/", "notes/", "target/", "HANDOFF.md", "PLAN.md"]
 
 [dependencies]
 mmft = { version = "0.6", default-features = false, features = ["zstd"] }
@@ -44,3 +46,22 @@ debug = 1
 
 [profile.bench]
 inherits = "release"
+
+# The profile that 'cargo dist' will build with
+[profile.dist]
+inherits = "release"
+# no debug info in the binaries people download (the release profile keeps
+# line tables for profiling)
+debug = false
+
+# Config for 'dist'
+[workspace.metadata.dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = []
+# Target platforms to build apps for (Rust target-triple syntax); not
+# Windows: the temp files use Unix positioned reads and writes
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
