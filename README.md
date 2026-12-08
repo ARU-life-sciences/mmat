@@ -18,7 +18,11 @@ Under construction. Working now:
   itself, without its index files: once sorted, the same lines as FastGA's on every pair tried, up
   to two bat genomes (1.23 million lines), in FastGA's one-thread order at any thread count. At 8
   threads it is 2.5 to 4.3 times faster than FastGA, a genome against itself included.
-  `--counts` gives the counts FastGA's `-v` prints.
+  `--counts` gives the counts FastGA's `-v` prints, `--counts=tsv` the same as a table.
+
+The library (`mmat`, the same crate) gives the same results as values: `mmat::align::align_each`
+each genome alignment, `mmat::search::search` each query's hits and `mmat::search::place` its
+place; `cargo doc --open` documents it.
 
 See `PLAN.md` for the stages and results, `bench/` for the comparisons, and `docs/scope.pdf` for
 the design.

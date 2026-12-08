@@ -4,7 +4,7 @@
 //!
 //! - **aligning two genomes**, or a genome with itself, as
 //!   [FastGA](https://github.com/thegenemyers/FASTGA) does: the same
-//!   alignments, in less time, with no index files on disk;
+//!   alignments, in less time, with no index kept on disk;
 //! - **placing pieces of sequence in a genome** (genes, contigs, repeat
 //!   monomers, organellar fragments), with e-values, as blastn's
 //!   dc-megablast does, without a database step.
@@ -14,12 +14,24 @@
 //!
 //! ## Where it stands
 //!
-//! This is version 0.1, under construction in stages (the repository's
-//! `PLAN.md`). The core is here: genomes in memory ([`Genome`]),
-//! alignments, CIGARs and hits ([`Alignment`], [`Cigar`], [`Hit`]), PAF and
-//! BLAST tabular output, and the parallel driver behind both jobs. Search
-//! and placement (`mmat search`, `mmat place`) come next, then genome
-//! alignment (`mmat align`).
+//! This is version 0.1. Both jobs work:
+//!
+//! - [`align::align`] writes FastGA 1.2's PAF (its default output, without
+//!   CIGARs), the same lines as FastGA's once sorted; [`align::align_each`]
+//!   gives the same alignments as values, and [`align::counts`] the counts
+//!   FastGA's `-v` prints.
+//! - [`search::search`] finds what blastn `-task dc-megablast` finds, with
+//!   its scores and e-values, and [`search::place`] each query's best
+//!   place and how sure it is.
+//!
+//! Not written yet: CIGARs for genome alignments (FastGA's `-pafx` and
+//! `-pafm`), and blastn's other tasks. The repository's `PLAN.md` has the
+//! stages and their results.
+//!
+//! Options structs ([`align::AlignOptions`], [`search::SearchOptions`])
+//! and the structs of counts and placements are `#[non_exhaustive]`, so
+//! that settings and figures can be added without breaking callers: start
+//! from `Default::default()` and set fields.
 //!
 //! ## Genomes
 //!

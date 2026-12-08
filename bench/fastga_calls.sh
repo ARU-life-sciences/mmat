@@ -9,7 +9,7 @@
 # duplicates are removed (L: end points, differences, trace length and hash) and the removal's
 # counts (D: before, after, dropped with the same start or end, of those FG-09's, fused, boxed
 # in, FG-10). Where a fusion or FG-10 happened (or always, with FASTGA_PRE set) it also writes the
-# list before removal with whole traces (P). `mmat align --counts --calls FILE` writes the same
+# list before removal with whole traces (P). `MMAT_CALLS=FILE mmat align --counts` writes the same
 # lines but the flags and P, and compare_calls.py compares the two pair by pair. The patch also
 # puts ONElib's temp files in $TMPDIR, not /tmp.
 #
@@ -94,7 +94,7 @@ run)
     s=$SECONDS
     (cd "$W" && TMPDIR=$W FASTGA_CALLS=$W/fastga.calls PATH=$DIR:$PATH FastGA -v -T"$T" -P"$W" "${args[@]}" > fastga.paf 2> fastga.log)
     fs=$((SECONDS - s)); s=$SECONDS
-    mrc=0; TMPDIR=/tmp "$M" align --counts -t "$T" -P /tmp --calls "$W/mmat.calls" $A $B > "$W/mmat.out" 2> "$W/mmat.err" || mrc=$?
+    mrc=0; TMPDIR=/tmp MMAT_CALLS="$W/mmat.calls" "$M" align --counts -t "$T" -P /tmp $A $B > "$W/mmat.out" 2> "$W/mmat.err" || mrc=$?
     ms=$((SECONDS - s))
     cp "$W/fastga.log" "$OUT/$c.fastga.log"
     if [ $mrc -ne 0 ]; then

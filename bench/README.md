@@ -167,7 +167,7 @@ trace length and hash of the trace's bytes) and one of counts (`D`: before, afte
 same start or end, of those with different differences (FG-09), fused, boxed in, FG-10); where it
 fused alignments or FG-10 happened (or always, with `FASTGA_PRE` set), also the list before removal
 with whole traces (`P`), which `src/align/dedup.rs`'s test runs through mmat's removal. It also puts
-ONElib's temp files in `$TMPDIR`. `mmat align --counts --calls FILE` writes the same lines without
+ONElib's temp files in `$TMPDIR`. `MMAT_CALLS=FILE mmat align --counts` writes the same lines without
 the flags and `P`, and `compare_calls.py FASTGA MMAT` compares them by (A contig, B contig,
 strand), in order, which threads do not change. `fixtures DIR WORK` writes `tests/data/align/fastga_calls.txt.gz`, the logs
 at one thread on the test genomes and on `fg08.fa.gz` (which it writes: a contig with a copy of

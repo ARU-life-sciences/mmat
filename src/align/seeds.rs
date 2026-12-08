@@ -6,6 +6,7 @@ use super::index::{KMER, Table, lcp, post};
 
 /// Counts as FastGA reports them after its seed merge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SeedCounts {
     /// Seeds: pairs of positions, one in each genome.
     pub seeds: u64,

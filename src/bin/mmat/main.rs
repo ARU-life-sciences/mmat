@@ -1,8 +1,5 @@
 //! `mmat`: the command-line tool.
 
-// the argument structs are filled in as each command is written
-#![allow(dead_code)]
-
 mod help;
 
 use std::fs::File;
@@ -12,7 +9,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mmat::align::AlignOptions;
+use mmat::align::{AlignOptions, Counts, IndexCounts};
 use mmat::search::{SearchOptions, Task, place, search};
 use mmat::{Genome, blast};
 
@@ -43,20 +40,14 @@ enum Cmd {
     /// Place each sequence in a genome: its best hit, and how sure it is
     #[command(after_help = help::PLACE_AFTER)]
     Place(PlaceArgs),
-    /// Save a genome's search seeds for reuse
-    #[command(after_help = help::INDEX_AFTER)]
-    Index(IndexArgs),
-    /// Run a FastGA command line unchanged
-    #[command(after_help = help::COMPAT_AFTER)]
-    Compat(CompatArgs),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum CigarArg {
-    /// = and X (FastGA -pafx)
-    Eqx,
-    /// M (FastGA -pafm)
-    M,
+enum CountsFormat {
+    /// FastGA's -v lines
+    Fastga,
+    /// A header and one row, tab-separated
+    Tsv,
 }
 
 #[derive(Args)]
@@ -75,9 +66,6 @@ struct AlignArgs {
     query: PathBuf,
     /// The target genome [default: the query, aligned with itself]
     target: Option<PathBuf>,
-    /// Add each alignment's path as a cg:Z: tag
-    #[arg(long, value_enum)]
-    cigar: Option<CigarArg>,
     /// Drop 40-mers seen this often or more in a genome, and seeds whose
     /// match is seen this often (FastGA -f)
     #[arg(short = 'f', long, default_value_t = 10, value_name = "N")]
@@ -97,17 +85,20 @@ struct AlignArgs {
     /// Directory for the temp files [default: $TMPDIR] (FastGA -P)
     #[arg(short = 'P', long, value_name = "DIR")]
     temp_dir: Option<PathBuf>,
-    /// Print FastGA's -v counts of seeds, chains and alignments, and no
-    /// alignments
-    #[arg(long)]
-    counts: bool,
+    /// Print the counts of seeds, chains and alignments, and no alignments:
+    /// FastGA's -v lines, or with --counts=tsv a table
+    #[arg(
+        long,
+        value_enum,
+        value_name = "FORMAT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "fastga"
+    )]
+    counts: Option<CountsFormat>,
     /// Print FastGA's -v counts to stderr as well as the alignments
     #[arg(short = 'v', long)]
     verbose: bool,
-    /// For testing: write a line per hit and per local alignment to FILE,
-    /// as bench/fastga_calls.sh's instrumented FastGA does
-    #[arg(long, value_name = "FILE", hide = true)]
-    calls: Option<PathBuf>,
     #[command(flatten)]
     common: Common,
 }
@@ -140,7 +131,7 @@ struct SearchArgs {
     queries: PathBuf,
     /// The genome to look in
     genome: PathBuf,
-    /// blastn's task: its seeds and scores
+    /// blastn's task: its seeds and scores (only dc-megablast so far)
     #[arg(long, default_value = "dc-megablast")]
     task: String,
     /// Report hits with e-values up to this
@@ -177,28 +168,6 @@ struct PlaceArgs {
     common: Common,
 }
 
-#[derive(Args)]
-struct IndexArgs {
-    /// The genome
-    genome: PathBuf,
-    /// Index file [default: GENOME.mmat]
-    #[arg(short, long, value_name = "FILE")]
-    out: Option<PathBuf>,
-}
-
-#[derive(Args)]
-struct CompatArgs {
-    /// The program whose command line follows: FastGA
-    program: String,
-    /// Its arguments, unchanged
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    args: Vec<String>,
-}
-
-fn not_yet(what: &str, stage: &str) -> anyhow::Result<()> {
-    anyhow::bail!("'mmat {what}' is not written yet: it comes in {stage} (see PLAN.md)")
-}
-
 /// The output file, or stdout.
 fn output(path: &Option<PathBuf>) -> anyhow::Result<BufWriter<Box<dyn Write>>> {
     let w: Box<dyn Write> = match path {
@@ -227,14 +196,12 @@ fn task(name: &str) -> anyhow::Result<Task> {
 }
 
 fn run_search(a: SearchArgs) -> anyhow::Result<()> {
-    let opts = SearchOptions {
-        task: task(&a.task)?,
-        evalue: a.evalue,
-        max_target_seqs: a.max_target_seqs,
-        dust: !a.no_dust,
-        threads: a.common.threads,
-        ..Default::default()
-    };
+    let mut opts = SearchOptions::default();
+    opts.task = task(&a.task)?;
+    opts.evalue = a.evalue;
+    opts.max_target_seqs = a.max_target_seqs;
+    opts.dust = !a.no_dust;
+    opts.threads = a.common.threads;
     let (queries, genome) = open_both(&a.queries, &a.genome)?;
     let mut w = blast::Writer::new(output(&a.common.out)?);
     search(&queries, &genome, &opts, |_, hits| {
@@ -249,13 +216,11 @@ fn run_search(a: SearchArgs) -> anyhow::Result<()> {
 
 
 fn run_place(a: PlaceArgs) -> anyhow::Result<()> {
-    let opts = SearchOptions {
-        evalue: a.evalue,
-        dust: !a.no_dust,
-        threads: a.common.threads,
-        candidates: a.candidates,
-        ..Default::default()
-    };
+    let mut opts = SearchOptions::default();
+    opts.evalue = a.evalue;
+    opts.dust = !a.no_dust;
+    opts.threads = a.common.threads;
+    opts.candidates = a.candidates;
     let (queries, genome) = open_both(&a.queries, &a.genome)?;
     let mut w = output(&a.common.out)?;
     writeln!(
@@ -295,28 +260,59 @@ fn run_place(a: PlaceArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_align(a: AlignArgs) -> anyhow::Result<()> {
-    if a.cigar.is_some() {
-        return not_yet("align --cigar", "a later stage (FastGA's -pafx and -pafm)");
-    }
-    let opts = AlignOptions {
-        freq: a.freq,
-        chain_min: a.chain_min,
-        chain_break: a.chain_break,
-        threads: a.common.threads,
-        memory: a.memory.unwrap_or(0),
-        temp_dir: a.temp_dir.clone(),
-        calls: a.calls.clone(),
+/// The counts as a header and one row (`--counts=tsv`); `*` for the
+/// target's index when a genome is aligned with itself.
+fn counts_tsv(n: &Counts) -> String {
+    let index = |x: Option<&IndexCounts>| match x {
+        Some(i) => format!("{}\t{}\t{}\t{}", i.kmers_kept, i.kmers_dropped, i.positions, i.positions_dropped),
+        None => "*\t*\t*\t*".to_string(),
     };
+    let mut head = String::from("#");
+    for side in ["query", "target"] {
+        for f in ["kmers_kept", "kmers_dropped", "positions", "positions_dropped"] {
+            head += &format!("{side}_{f}\t");
+        }
+    }
+    head += "seeds\tseed_length\tseed_positions\thits\talignments\tnon_redundant\tnon_redundant_bases";
+    let s = &n.seeds;
+    format!(
+        "{head}\n{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        index(Some(&n.index_a)),
+        index(n.index_b.as_ref()),
+        s.seeds,
+        s.length,
+        s.positions,
+        n.hits,
+        n.alignments,
+        n.non_redundant,
+        n.non_redundant_bases
+    )
+}
+
+fn run_align(a: AlignArgs) -> anyhow::Result<()> {
+    let mut opts = AlignOptions::default();
+    opts.freq = a.freq;
+    opts.chain_min = a.chain_min;
+    opts.chain_break = a.chain_break;
+    opts.threads = a.common.threads;
+    opts.memory = a.memory.unwrap_or(0);
+    opts.temp_dir = a.temp_dir.clone();
     let mut w = output(&a.common.out)?;
     let run = |q: &Genome, t: Option<&Genome>, w: &mut dyn Write| -> anyhow::Result<()> {
-        if a.counts {
-            let n = mmat::align::counts(q, t, &opts)?;
-            w.write_all(n.fastga_report(&opts).as_bytes())?;
-        } else {
-            let n = mmat::align::align(q, t, &opts, w)?;
-            if a.verbose {
-                eprint!("{}", n.fastga_report(&opts));
+        match a.counts {
+            Some(f) => {
+                let n = mmat::align::counts(q, t, &opts)?;
+                let text = match f {
+                    CountsFormat::Fastga => n.fastga_report(&opts),
+                    CountsFormat::Tsv => counts_tsv(&n),
+                };
+                w.write_all(text.as_bytes())?;
+            }
+            None => {
+                let n = mmat::align::align(q, t, &opts, w)?;
+                if a.verbose {
+                    eprint!("{}", n.fastga_report(&opts));
+                }
             }
         }
         Ok(())
@@ -337,8 +333,6 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Align(a) => run_align(a),
         Cmd::Search(a) => run_search(a),
         Cmd::Place(a) => run_place(a),
-        Cmd::Index(_) => not_yet("index", "stage 5"),
-        Cmd::Compat(_) => not_yet("compat", "stage 3"),
     }
 }
 

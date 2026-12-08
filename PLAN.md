@@ -253,7 +253,8 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    `src/align/chain.rs`) runs each hit's steps in FastGA's order, and `mmat align --counts` now
    reports "aln's". `bench/fastga_calls.patch` makes FastGA write a line per hit and per step (the
    tube and borders it calls Local_Alignment with, the end points, diffs, a hash of the trace,
-   kept or not, and flags for FG-22 and FG-23), and `mmat align --calls` writes the same lines.
+   kept or not, and flags for FG-22 and FG-23), and `mmat align` writes the same lines (then with
+   `--calls FILE`, now with `MMAT_CALLS=FILE`).
    On the fixtures they are equal pair by pair at -t 1 and 4 (`tests/align.rs`: a x b 27 pairs,
    121 hits, 150 steps, 129 kept; b x a 138/167/150; a with itself 711/1,223/837, 22 steps on
    the main diagonal; b with itself 826/1,134/923), and FastGA's logs are the same at -T 1, 2
@@ -465,6 +466,21 @@ history in bulk; choose the predecessor without branches; one 32-byte record per
 instead of seven arrays; unpack each contig once per thread, not once per contig pair. Note:
 `bench/napi/fastga.paf.gz` is cut to 12 columns (no dv or df), so the gate needs full PAFs
 (`bench/fastga_pairs.sh` with `KEEP_PAF=1`).
+
+**The API before release** (8 Dec 2026). With the gate met, the library and the command were tidied
+so that what they offer can stay as it is. `align::align_each` hands over each alignment as a
+`GenomeAlignment` (the two spans, the strand, the differences, and the PAF's estimated matches,
+block length and divergence), in the PAF's order, as `search` and `place` hand over theirs; on the
+fixtures its alignments, written out, are FastGA's PAF at 1, 2 and 4 threads. The options structs
+and the structs of counts and placements are `#[non_exhaustive]`, so settings and figures can be
+added without breaking callers. The call log is no longer a public option (`MMAT_CALLS=FILE` for
+the command), nor are the spill and searched-again figures in `Counts` (the tests that use them
+moved inside the crate, to `src/align/tests_fastga.rs`), and `Counts`' `alns`, `live` and `cover`
+are now `alignments`, `non_redundant` and `non_redundant_bases`. `mmat align --counts=tsv` prints
+the counts as a header and one row. The help no longer lists `index`, `compat` and `--cigar`,
+which only said they were not written, and says instead what is not written yet. Output is
+unchanged: the PAF and `-v` of napi (578,204 lines) and of napi with itself (1,827,888) are
+byte-identical to 9e95f52's (job 355948).
 
 ## Builds
 

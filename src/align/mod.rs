@@ -3,7 +3,8 @@
 //!
 //! [`align`] writes FastGA's PAF, the same lines once sorted (FastGA's
 //! order depends on its threads, FG-12; mmat's is FastGA's at one thread);
-//! [`counts`] gives the numbers FastGA's `-v` prints. FastGA builds
+//! [`align_each`] hands over the same alignments, in the same order, as
+//! [`GenomeAlignment`]s; [`counts`] gives the numbers FastGA's `-v` prints. FastGA builds
 //! an index of each genome on disk (GIXmake); mmat builds the same index in
 //! 4,096 parts by first 6 bases, kept in memory up to a limit (`--memory`) and
 //! beyond it in temp files, and sorts and merges a part at a time:
@@ -40,6 +41,8 @@ mod paf;
 mod seeds;
 mod spec;
 mod store;
+#[cfg(test)]
+mod tests_fastga;
 mod wave;
 
 use std::io::Write;
@@ -51,7 +54,7 @@ use std::time::{Duration, Instant};
 pub use index::IndexCounts;
 pub use seeds::SeedCounts;
 
-use crate::{Error, Genome, Result, par};
+use crate::{Error, Genome, Result, Span, par};
 use chain::{ChainParams, Frame, Placed};
 use contig::{Contig, contigs};
 use index::{Packing, scan_index, table};
@@ -60,7 +63,16 @@ use spec::Spec;
 use store::{Block, Store};
 
 /// Settings for aligning two genomes. Each is the FastGA option named.
+/// Start from the defaults, FastGA's, and set what differs (more settings
+/// may come, so the struct cannot be written out in full):
+///
+/// ```
+/// let mut opts = mmat::align::AlignOptions::default();
+/// opts.threads = 8;
+/// opts.chain_min = 100;
+/// ```
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct AlignOptions {
     /// Drop 40-mers seen this many times or more in a genome, and seeds
     /// whose match is seen this many times or more (`-f`, 1 to 255).
@@ -80,8 +92,9 @@ pub struct AlignOptions {
     /// Where the temp files go; `None` for `$TMPDIR` (`-P`).
     pub temp_dir: Option<PathBuf>,
     /// For testing: a file for a line per hit and per local alignment, as
-    /// the instrumented FastGA of `bench/fastga_calls.sh` writes them.
-    pub calls: Option<PathBuf>,
+    /// the instrumented FastGA of `bench/fastga_calls.sh` writes them
+    /// (`MMAT_CALLS` in the environment names one for the command).
+    pub(crate) calls: Option<PathBuf>,
 }
 
 impl Default for AlignOptions {
@@ -92,6 +105,7 @@ impl Default for AlignOptions {
 
 /// FastGA's `-v` counts for a pair of genomes, or a genome with itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Counts {
     /// The first genome's index.
     pub index_a: IndexCounts,
@@ -103,19 +117,83 @@ pub struct Counts {
     pub hits: u64,
     /// Alignments found along them, before duplicates are removed
     /// ("aln's").
-    pub alns: u64,
-    /// Alignments left once duplicates are removed ("non-redundant aln's").
-    pub live: u64,
+    pub alignments: u64,
+    /// Alignments left once duplicates are removed ("non-redundant aln's"):
+    /// the PAF's lines.
+    pub non_redundant: u64,
     /// The sum of their lengths on the first genome ("ave len" is this over
-    /// `live`).
-    pub cover: u64,
-    /// Seeds that went to the temp files.
+    /// `non_redundant`).
+    pub non_redundant_bases: u64,
+}
+
+/// What a run did that is not FastGA's to count: for `MMAT_TIMES` and the
+/// tests.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Diag {
+    /// seeds that went to the temp files
     pub seeds_spilled: u64,
-    /// Index entries that went to the temp files.
+    /// index entries that went to the temp files
     pub entries_spilled: u64,
     /// pairs of a genome with itself searched again, in FastGA's order,
     /// because their answers depended on the pairs before them
     pub searched_again: u64,
+}
+
+/// One alignment of two genomes, as [`align_each`] gives it: what FastGA's
+/// PAF line says, without the path through the bases (FastGA's `-pafx`,
+/// not written yet).
+///
+/// Both spans are on the forward strand, `query` in the first genome and
+/// `target` in the second (or the first again, aligned with itself), with
+/// `reverse` set when the query aligns with the target's reverse strand,
+/// as in PAF and [`Alignment`](crate::Alignment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct GenomeAlignment {
+    /// Where it is in the first genome.
+    pub query: Span,
+    /// Where it is in the second.
+    pub target: Span,
+    /// On the target's reverse strand.
+    pub reverse: bool,
+    /// Its differences: substitutions, and bases of either sequence facing
+    /// a gap (PAF's `df:i:`).
+    pub diffs: u64,
+}
+
+impl GenomeAlignment {
+    /// The alignment `r` between contigs `ca` and `cb`, moved to their
+    /// sequences as `paf::line` moves it.
+    fn of(r: &hits::Aln, ca: &[Contig], cb: &[Contig]) -> GenomeAlignment {
+        let (a, b) = (ca[r.actg as usize], cb[r.bctg as usize]);
+        let (bb, be) = (r.bbpos as u64, r.bepos as u64);
+        let (b1, b2) = if r.comp { (b.start + b.len - be, b.start + b.len - bb) } else { (b.start + bb, b.start + be) };
+        GenomeAlignment {
+            query: Span::new(a.seq as usize, a.start + r.abpos as u64, a.start + r.aepos as u64),
+            target: Span::new(b.seq as usize, b1, b2),
+            reverse: r.comp,
+            diffs: r.diffs as u64,
+        }
+    }
+
+    /// Matching bases, estimated from the lengths and differences as
+    /// FastGA's PAF has them (its column 10): `(query + target - diffs) /
+    /// 2`, rounded down.
+    pub fn matches(&self) -> u64 {
+        (self.query.len() + self.target.len() - self.diffs) / 2
+    }
+
+    /// The alignment's length in columns, estimated as FastGA's PAF has it
+    /// (its column 11): the two spans' mean length, rounded down.
+    pub fn block_len(&self) -> u64 {
+        (self.query.len() + self.target.len()) / 2
+    }
+
+    /// The share of the query's bases not matched, as PAF's `dv:f:` has it
+    /// (below 0 where the target's span is much the longer).
+    pub fn divergence(&self) -> f64 {
+        (self.query.len() as f64 - self.matches() as f64) / self.query.len() as f64
+    }
 }
 
 impl Counts {
@@ -132,9 +210,9 @@ impl Counts {
             seeds,
             opts.chain_min,
             self.hits,
-            self.alns,
-            self.live,
-            self.cover.checked_div(self.live).unwrap_or(0)
+            self.alignments,
+            self.non_redundant,
+            self.non_redundant_bases.checked_div(self.non_redundant).unwrap_or(0)
         )
     }
 }
@@ -174,7 +252,7 @@ impl Side {
 /// count (see [`SeedCounts`]); mmat reports it as FastGA would with
 /// `opts.threads` threads.
 pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Counts> {
-    run(a, b, opts, None)
+    run(a, b, opts, Out::Counts).map(|x| x.0)
 }
 
 /// Aligns genome `a` with `b`, or with itself if `b` is `None`, and writes
@@ -183,11 +261,61 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
 /// With no alignments it writes nothing (FastGA fails then, FG-13).
 /// Returns FastGA's `-v` counts.
 pub fn align(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: &mut dyn Write) -> Result<Counts> {
-    run(a, b, opts, Some(out))
+    run(a, b, opts, Out::Paf(out)).map(|x| x.0)
 }
 
-/// The counts, and the PAF if `paf` is given.
-fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn Write>) -> Result<Counts> {
+/// Aligns genome `a` with `b`, or with itself if `b` is `None`, as
+/// [`align`] does, and passes each alignment to `each`, in the order of
+/// [`align`]'s PAF lines; an error from `each` stops the run and is
+/// returned. Returns FastGA's `-v` counts.
+///
+/// ```
+/// use mmat::Genome;
+/// use mmat::align::{AlignOptions, align_each};
+///
+/// // 3 kb of random bases, and its middle 2 kb with every 50th base changed
+/// let mut x = 7u64;
+/// let s: Vec<u8> = (0..3000)
+///     .map(|_| {
+///         x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+///         b"ACGT"[(x >> 62) as usize]
+///     })
+///     .collect();
+/// let mut t = s[500..2500].to_vec();
+/// for i in (0..t.len()).step_by(50) {
+///     t[i] = if t[i] == b'A' { b'C' } else { b'A' };
+/// }
+/// let (a, b) = (Genome::from_seqs([("a", s)]), Genome::from_seqs([("b", t)]));
+/// let mut found = Vec::new();
+/// let n = align_each(&a, Some(&b), &AlignOptions::default(), |x| {
+///     found.push(x);
+///     Ok(())
+/// })?;
+/// assert_eq!(found.len() as u64, n.non_redundant);
+/// let x = &found[0];
+/// assert_eq!((a.name(x.query.seq), b.name(x.target.seq), x.reverse), ("a", "b", false));
+/// assert!(x.query.start >= 500 && x.query.end <= 2500 && x.diffs > 0);
+/// # Ok::<(), mmat::Error>(())
+/// ```
+pub fn align_each<F>(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, mut each: F) -> Result<Counts>
+where
+    F: FnMut(GenomeAlignment) -> Result<()>,
+{
+    run(a, b, opts, Out::Each(&mut each)).map(|x| x.0)
+}
+
+/// What [`run`] does with the alignments.
+pub(crate) enum Out<'o> {
+    /// nothing: the counts only
+    Counts,
+    /// FastGA's PAF lines
+    Paf(&'o mut dyn Write),
+    /// each alignment, in the PAF's order
+    Each(&'o mut dyn FnMut(GenomeAlignment) -> Result<()>),
+}
+
+/// The counts, and the alignments as `out` asks.
+pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out) -> Result<(Counts, Diag)> {
     if !(1..=255).contains(&opts.freq) {
         return Err(Error::Invalid(format!("the seed frequency cutoff must be 1 to 255, not {}", opts.freq)));
     }
@@ -238,7 +366,7 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
         (0..threads).map(|_| Mutex::new((0..2 * nb).map(|_| Block::with_capacity(0)).collect())).collect();
 
     let mut n = Counts { index_b: sb.as_ref().map(|_| IndexCounts::default()), ..Default::default() };
-    n.entries_spilled = sa.parts.spilled() + sb.as_ref().map_or(0, |s| s.parts.spilled());
+    let mut diag = Diag { entries_spilled: sa.parts.spilled() + sb.as_ref().map_or(0, |s| s.parts.spilled()), ..Default::default() };
     let entry_bytes = sa.parts.spilled_bytes() + sb.as_ref().map_or(0, |s| s.parts.spilled_bytes());
     let mut raw = SelfRaw::new();
     // each part on one thread, as many at once as half the budget holds
@@ -338,7 +466,7 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
     });
     clock.lap(&format!(
         "tables and merge ({} index entries spilled, {:.2} GB; thread-seconds: 40-mers {:.1}, sort {:.1}, merge {:.1})",
-        n.entries_spilled,
+        diag.entries_spilled,
         entry_bytes as f64 / 1e9,
         spent[0].as_secs_f64(),
         spent[1].as_secs_f64(),
@@ -347,7 +475,7 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
     if selfish {
         n.seeds = raw.counts(threads);
     }
-    n.seeds_spilled = store.spilled();
+    diag.seeds_spilled = store.spilled();
 
     // the buckets, as many at once as the budget holds: the index is gone
     // by now
@@ -363,14 +491,15 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
     };
     let spec = Spec::new(hits::ave_corr(), spec::base_freq(a, &ca));
     let (rank_a, rank_b) = (hits::ranks(g.ca), hits::ranks(g.cb));
-    let mut calls = match &opts.calls {
+    let calls_to = opts.calls.clone().or_else(|| std::env::var_os("MMAT_CALLS").map(PathBuf::from));
+    let mut calls = match &calls_to {
         Some(f) => Some(std::io::BufWriter::new(std::fs::File::create(f)?)),
         None => None,
     };
     let logging = calls.is_some();
     let mut events = dedup::Events::default();
     let mut found: Vec<hits::Aln> = Vec::new();
-    let keep = paf.is_some();
+    let keep = !matches!(out, Out::Counts);
     let sizes = (0..2 * nb).map(|bi| (bi, store.len(bi) as u64 * std::mem::size_of::<Placed>() as u64)).collect();
     let timing = clock.on;
     let mut buckets: Vec<BucketTime> = Vec::new();
@@ -439,9 +568,9 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
             outs.extend(w.pairs);
             found.extend(w.alns);
             n.hits += w.hits;
-            n.alns += w.kept;
-            n.live += w.live;
-            n.cover += w.cover;
+            n.alignments += w.kept;
+            n.non_redundant += w.live;
+            n.non_redundant_bases += w.cover;
             events.add(&w.events);
             if let (Some(f), Some(log)) = (&mut calls, w.log) {
                 f.write_all(&log)?;
@@ -488,9 +617,9 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
                 again += k;
                 found.extend(w.alns);
                 n.hits += w.hits;
-                n.alns += w.kept;
-                n.live += w.live;
-                n.cover += w.cover;
+                n.alignments += w.kept;
+                n.non_redundant += w.live;
+                n.non_redundant_bases += w.cover;
                 events.add(&w.events);
                 if let (Some(f), Some(log)) = (&mut calls, w.log) {
                     f.write_all(&log)?;
@@ -498,7 +627,7 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
                 Ok(())
             },
         )?;
-        n.searched_again = again as u64;
+        diag.searched_again = again as u64;
         if timing {
             eprintln!("mmat: chains: {again} pairs searched again in FastGA's order: {:.1} s", t.elapsed().as_secs_f64());
         }
@@ -508,7 +637,7 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
     }
     clock.lap(&format!(
         "chains ({} seeds spilled, {:.2} GB; duplicates: {} with the same start or end ({} FG-09), {} fused, {} boxed in, {} FG-10)",
-        n.seeds_spilled,
+        diag.seeds_spilled,
         store.spilled_bytes() as f64 / 1e9,
         events.same,
         events.fg09,
@@ -516,27 +645,37 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
         events.boxed,
         events.fg10
     ));
-    if let Some(out) = paf {
-        // FastGA's order at one thread (SORT_MAP in la_sort, FastGA.c 2992):
-        // A contig, start, B contig, strand, then the order written, which
-        // within a pair (no two share the first four) is the order its
-        // alignments are left in; a stable sort keeps that
-        found.sort_by_key(|x| (x.actg, x.abpos, x.bctg, x.comp));
-        let sa = paf::Side::new(a, &ca);
-        let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
-        let sb = sb.as_ref().unwrap_or(&sa);
-        let mut buf = Vec::with_capacity(1 << 20);
-        for x in &found {
-            paf::line(&mut buf, &sa, sb, x);
-            if buf.len() >= 1 << 20 {
-                out.write_all(&buf)?;
-                buf.clear();
+    // FastGA's order at one thread (SORT_MAP in la_sort, FastGA.c 2992): A
+    // contig, start, B contig, strand, then the order written, which within
+    // a pair (no two share the first four) is the order its alignments are
+    // left in; a stable sort keeps that
+    found.sort_by_key(|x| (x.actg, x.abpos, x.bctg, x.comp));
+    match out {
+        Out::Counts => {}
+        Out::Paf(out) => {
+            let sa = paf::Side::new(a, &ca);
+            let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
+            let sb = sb.as_ref().unwrap_or(&sa);
+            let mut buf = Vec::with_capacity(1 << 20);
+            for x in &found {
+                paf::line(&mut buf, &sa, sb, x);
+                if buf.len() >= 1 << 20 {
+                    out.write_all(&buf)?;
+                    buf.clear();
+                }
             }
+            out.write_all(&buf)?;
+            clock.lap(&format!("PAF ({} lines)", found.len()));
         }
-        out.write_all(&buf)?;
-        clock.lap(&format!("PAF ({} lines)", found.len()));
+        Out::Each(each) => {
+            let cb = cb.as_deref().unwrap_or(&ca);
+            for x in &found {
+                each(GenomeAlignment::of(x, &ca, cb))?;
+            }
+            clock.lap(&format!("alignments handed over ({})", found.len()));
+        }
     }
-    Ok(n)
+    Ok((n, diag))
 }
 
 /// One bucket of the chains phase, for `MMAT_TIMES`.

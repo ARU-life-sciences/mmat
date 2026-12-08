@@ -375,6 +375,7 @@ pub(crate) fn post(entry: u128) -> u64 {
 
 /// Counts as GIXmake reports them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IndexCounts {
     /// Distinct 40-mers kept (seen fewer than `freq` times).
     pub kmers_kept: u64,

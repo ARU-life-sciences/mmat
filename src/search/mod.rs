@@ -61,8 +61,17 @@ pub enum Task {
     DcMegablast,
 }
 
-/// Options for [`search`]; the defaults are blastn's.
+/// Options for [`search`] and [`place`]; the defaults are blastn's. Start
+/// from them and set what differs (more settings may come, so the struct
+/// cannot be written out in full):
+///
+/// ```
+/// let mut opts = mmat::search::SearchOptions::default();
+/// opts.evalue = 1e-10;
+/// opts.threads = 8;
+/// ```
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct SearchOptions {
     /// The task.
     pub task: Task,
@@ -363,6 +372,7 @@ fn prelim_stage(p: &Prep, genome: &Genome, opts: &SearchOptions, from_ends: bool
 
 /// Where a query goes in the genome, from [`place`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Placement {
     /// The best alignment, as [`search`] would rank it first.
     pub best: Option<Hit>,
