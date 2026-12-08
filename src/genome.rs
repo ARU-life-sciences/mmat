@@ -269,22 +269,31 @@ impl Genome {
         let e = &self.seqs[seq];
         assert!(start <= end && end <= e.len, "{start}..{end} is outside sequence {seq} (length {})", e.len);
         assert_eq!(out.len() as u64, end - start);
-        // a word (32 bases, the first highest) at a time, its bytes
-        // through a table of four codes each
+        // a word (32 bases, the first highest) at a time: part of the
+        // first, the whole words, part of the last
         let (mut p, mut o) = (start, 0);
-        while p < end {
-            let w = self.words[e.word + (p / 32) as usize];
-            let off = (p % 32) as usize;
-            let n = (32 - off).min((end - p) as usize);
-            if n == 32 {
-                unpack_word(w, (&mut out[o..o + 32]).try_into().unwrap());
-            } else {
-                let mut buf = [0u8; 32];
-                unpack_word(w, &mut buf);
-                out[o..o + n].copy_from_slice(&buf[off..off + n]);
-            }
-            p += n as u64;
-            o += n;
+        let part = |out: &mut [u8], p: &mut u64, o: &mut usize| {
+            let w = self.words[e.word + (*p / 32) as usize];
+            let off = (*p % 32) as usize;
+            let n = (32 - off).min((end - *p) as usize);
+            let mut buf = [0u8; 32];
+            unpack_word(w, &mut buf);
+            out[*o..*o + n].copy_from_slice(&buf[off..off + n]);
+            *p += n as u64;
+            *o += n;
+        };
+        if p % 32 != 0 && p < end {
+            part(out, &mut p, &mut o);
+        }
+        let whole = ((end - p) / 32) as usize;
+        if whole > 0 {
+            let w = e.word + (p / 32) as usize;
+            unpack_words(&self.words[w..w + whole], &mut out[o..o + 32 * whole]);
+            p += 32 * whole as u64;
+            o += 32 * whole;
+        }
+        if p < end {
+            part(out, &mut p, &mut o);
         }
     }
 
@@ -411,6 +420,49 @@ fn unpack_word(w: u64, out: &mut [u8; 32]) {
     }
 }
 
+/// The codes of whole packed words, 32 each.
+fn unpack_words(words: &[u64], out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2
+        unsafe { unpack_words_avx2(words, out) };
+        return;
+    }
+    for (&w, o) in words.iter().zip(out.as_chunks_mut::<32>().0) {
+        unpack_word(w, o);
+    }
+}
+
+/// [`unpack_words`] a word to a vector: each byte of the word copied to
+/// the four places it fills, each of those shifted to its base, and the
+/// base kept.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn unpack_words_avx2(words: &[u64], out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    assert_eq!(out.len(), 32 * words.len());
+    // the word's bytes, first base highest: byte 7 - j / 4 to place j
+    let spread = _mm256_setr_epi8(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+    // place j holds bits 6 - 2 (j % 4) of its byte: shifted 16-bit lanes,
+    // whose low two bits of each byte are the byte's own
+    let (m0, m1, m2, m3) = (
+        _mm256_set1_epi32(0x0000_00ff),
+        _mm256_set1_epi32(0x0000_ff00),
+        _mm256_set1_epi32(0x00ff_0000),
+        _mm256_set1_epi32(0xff00_0000_u32 as i32),
+    );
+    let three = _mm256_set1_epi8(3);
+    for (&w, o) in words.iter().zip(out.as_chunks_mut::<32>().0) {
+        let x = _mm256_shuffle_epi8(_mm256_set1_epi64x(w as i64), spread);
+        let r = _mm256_or_si256(
+            _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<6>(x), m0), _mm256_and_si256(_mm256_srli_epi16::<4>(x), m1)),
+            _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<2>(x), m2), _mm256_and_si256(x, m3)),
+        );
+        // SAFETY: o holds the 32 bytes written
+        unsafe { _mm256_storeu_si256(o.as_mut_ptr().cast(), _mm256_and_si256(r, three)) };
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -429,6 +481,34 @@ pub(crate) mod tests {
         }
         pub(crate) fn below(&mut self, n: u64) -> u64 {
             self.next() % n
+        }
+    }
+
+    #[test]
+    fn unpacks_words_as_the_table_does() {
+        let mut rng = Rng::new(9);
+        let words: Vec<u64> = (0..1000).map(|_| rng.next()).chain([0, u64::MAX]).collect();
+        let mut want = vec![0u8; 32 * words.len()];
+        for (&w, o) in words.iter().zip(want.as_chunks_mut::<32>().0) {
+            unpack_word(w, o);
+        }
+        let mut got = vec![9u8; want.len()];
+        unpack_words(&words, &mut got);
+        assert!(got == want);
+    }
+
+    #[test]
+    fn codes_into_any_range() {
+        let mut rng = Rng::new(10);
+        let s = random_seq(&mut rng, 1000);
+        let g = Genome::from_seqs([(b"s".as_slice(), &s)]);
+        for _ in 0..3000 {
+            let a = rng.below(1001);
+            let b = a + rng.below(1001 - a);
+            let mut out = vec![9u8; (b - a) as usize];
+            g.codes_into(0, a, b, &mut out);
+            let want: Vec<u8> = (a..b).map(|p| g.base(0, p)).collect();
+            assert!(out == want, "{a}..{b}");
         }
     }
 

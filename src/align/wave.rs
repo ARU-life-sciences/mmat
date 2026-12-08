@@ -7,8 +7,9 @@
 //! of furthest-reaching points runs to the end of the alignment and a
 //! reverse wave from the forward path's first diagonal runs back to its
 //! start. Each wave keeps, per diagonal, the furthest anti-diagonal
-//! reached (`v`), the last 60 columns as bits (`t`, 1 a match) and their
-//! matches (`m`), and a chain of trace points on A every 100 bases. A
+//! reached (`v`), the last 60 columns as bits (`t`, 1 a match; their
+//! matches, align.c's `m`, are counted from it), and a chain of trace
+//! points on A every 100 bases. A
 //! point becomes the end (the "trim" point) when it is the furthest yet,
 //! its last 60 columns hold `ave_path` matches and its last 30 are
 //! suffix-positive by the [`Spec`] tables. A wave drops diagonals 70
@@ -20,6 +21,12 @@
 //! is used, which is the A chain's), the `reach` bookkeeping (FastGA sets
 //! it to 0), and the case of a sequence against itself in one buffer
 //! (FastGA's buffers are always two).
+//!
+//! A wave's diagonals run one at a time as align.c runs them ([`scalar`]),
+//! or eight at a time where the CPU has AVX2 (`avx2`). The two give the
+//! same results (`tests`: align.c's cases with each, and seeded random
+//! cases compared, their bands included); with `MMAT_SCALAR` set mmat runs
+//! the first.
 
 // used by the hit loop (stage 3, step 4)
 #![allow(dead_code)]
@@ -27,6 +34,9 @@
 use std::collections::VecDeque;
 
 use super::spec::{PATH_LEN, Spec, TRIM_LEN, TRIM_MASK};
+
+#[cfg(target_arch = "x86_64")]
+mod avx2;
 
 /// Trace points every this many bases of A (FastGA's `trace_space`).
 pub(crate) const TRACE_SPACE: i32 = 100;
@@ -39,6 +49,10 @@ const TRIM_MLAG: i32 = 250;
 const WAVE_LAG: i32 = 70;
 const PATH_TOP: u64 = 1 << PATH_LEN;
 const PATH_INT: u64 = PATH_TOP - 1;
+/// The columns whose matches align.c counts in `M[k]`: a history's last 61
+/// bits. Each step drops bit 60 from the count and shifts, adding 1 on a
+/// match, so `M[k]` is always the number of these bits set in `T[k]`.
+const PATH_M: u64 = (PATH_TOP << 1) - 1;
 
 /// A sequence as the waves read it: codes 0 to 3, with 4 just before the
 /// first base and just after the last, where the waves stop, as in FastGA's
@@ -56,6 +70,9 @@ pub(crate) struct Seq {
     buf: Vec<u8>,
     len: i32,
     past: std::cell::Cell<bool>,
+    /// reads past the closing 4 that found no tail, in tests
+    #[cfg(test)]
+    pasts: std::cell::Cell<u32>,
 }
 
 impl Seq {
@@ -65,14 +82,17 @@ impl Seq {
     }
 
     /// `len` codes that `fill` writes, then what follows the closing 4, in
-    /// one buffer.
-    pub(crate) fn from_fn(len: usize, tail: &[u8], fill: impl FnOnce(&mut [u8])) -> Seq {
-        let mut buf = vec![0u8; len + 2 + tail.len()];
+    /// one buffer: `buf`'s memory (an earlier sequence's, from
+    /// [`Seq::into_buf`], so that contig after contig loads without fresh
+    /// memory from the system each time).
+    pub(crate) fn from_fn_in(mut buf: Vec<u8>, len: usize, tail: &[u8], fill: impl FnOnce(&mut [u8])) -> Seq {
+        // every byte is written below: what was there is never read
+        buf.resize(len + 2 + tail.len(), 0);
         buf[0] = 4;
         fill(&mut buf[1..=len]);
         buf[len + 1] = 4;
         buf[len + 2..].copy_from_slice(tail);
-        Seq { buf, len: len as i32, past: std::cell::Cell::new(false) }
+        Seq { buf, len: len as i32, past: Default::default(), #[cfg(test)] pasts: Default::default() }
     }
 
     /// From two-bit codes and what follows the closing 4.
@@ -82,7 +102,12 @@ impl Seq {
         buf.extend_from_slice(codes);
         buf.push(4);
         buf.extend_from_slice(tail);
-        Seq { buf, len: codes.len() as i32, past: std::cell::Cell::new(false) }
+        Seq { buf, len: codes.len() as i32, past: Default::default(), #[cfg(test)] pasts: Default::default() }
+    }
+
+    /// Its memory, for [`Seq::from_fn_in`].
+    pub(crate) fn into_buf(self) -> Vec<u8> {
+        self.buf
     }
 
     /// Whether a read went past the closing 4 and beyond the tail since
@@ -94,6 +119,16 @@ impl Seq {
 
     pub(crate) fn clear_past(&self) {
         self.past.set(false);
+        #[cfg(test)]
+        self.pasts.set(0);
+    }
+
+    /// Notes a read past the closing 4 that found no tail.
+    #[inline]
+    fn went_past(&self) {
+        self.past.set(true);
+        #[cfg(test)]
+        self.pasts.set(self.pasts.get() + 1);
     }
 
     pub(crate) fn len(&self) -> i32 {
@@ -107,10 +142,20 @@ impl Seq {
             Some(&c) => c,
             None => {
                 if i > self.len {
-                    self.past.set(true);
+                    self.went_past();
                 }
                 4
             }
+        }
+    }
+
+    /// Notes a read of 4 at `i` if `at` would: outside the buffer, past the
+    /// closing 4. The waves' inner loops read with [`base`] and call this
+    /// only when they find a 4.
+    #[inline]
+    fn note_four(&self, i: i32) {
+        if (i + 1) as usize >= self.buf.len() && i > self.len {
+            self.went_past();
         }
     }
 
@@ -122,6 +167,16 @@ impl Seq {
         for c in s {
             *c = 3 - *c;
         }
+    }
+}
+
+/// Base `i` of a [`Seq`]'s buffer `buf`, as [`Seq::at`] but without noting
+/// reads past it ([`Seq::note_four`] does, when this gives 4).
+#[inline(always)]
+fn base(buf: &[u8], i: i32) -> u8 {
+    match buf.get((i + 1) as usize) {
+        Some(&c) => c,
+        None => 4,
     }
 }
 
@@ -156,63 +211,131 @@ struct Pebble {
     mark: i32,
 }
 
-/// A diagonal's furthest point (`V`), its last 60 columns (`T`) and their
-/// matches (`M`), its chain of trace points (`HA`) and its next trace point
-/// on A (`NA`).
-#[derive(Clone, Copy, Debug, Default)]
-struct Diag {
-    v: i32,
-    m: i32,
-    ha: i32,
-    na: i32,
-    t: u64,
-}
-
-/// The diagonals of a wave, by diagonal number.
+/// The diagonals of a wave by diagonal number, in align.c's arrays: each
+/// one's furthest point (`V`), its last 60 columns (`T`; their matches,
+/// `M`, are counted from it: [`PATH_M`]), its chain of trace points (`HA`)
+/// and its next trace point on A (`NA`).
 #[derive(Default)]
 struct Band {
-    d: Vec<Diag>,
     base: i32,
+    v: Vec<i32>,
+    ha: Vec<i32>,
+    na: Vec<i32>,
+    t: Vec<u64>,
+}
+
+/// Diagonals the band keeps beyond a wave's top sentinel, so that the AVX2
+/// loop reads whole vectors (both loops ask for them, so that the band
+/// grows the same way whichever runs).
+const MARGIN: i32 = 8;
+
+/// `old` (from diagonal `old_base`) in `len` places from `base`, 0 where it
+/// had nothing.
+fn moved<T: Copy + Default>(old: &[T], old_base: i32, base: i32, len: usize) -> Vec<T> {
+    let mut d = vec![T::default(); len];
+    let (from, to) = (old_base.max(base), (old_base + old.len() as i32).min(base + len as i32));
+    if from < to {
+        d[(from - base) as usize..(to - base) as usize].copy_from_slice(&old[(from - old_base) as usize..(to - old_base) as usize]);
+    }
+    d
 }
 
 impl Band {
     /// Makes diagonals `lo..=hi` addressable, keeping what is there.
     fn ensure(&mut self, lo: i32, hi: i32) {
-        let end = self.base + self.d.len() as i32;
-        if lo >= self.base && hi < end {
+        let n = self.v.len();
+        if lo >= self.base && hi < self.base + n as i32 {
             return;
         }
         let want = (hi - lo + 1) as usize;
         // re-centre in place if it fits in half, else grow
-        let len = if 2 * want <= self.d.len() {
-            self.d.len()
-        } else {
-            (2 * want).max(2 * self.d.len()).max(1024)
-        };
+        let len = if 2 * want <= n { n } else { (2 * want).max(2 * n).max(1024) };
         let base = lo - ((len - want) / 2) as i32;
-        if len > self.d.len() && !self.d.is_empty() {
+        if len > n && n > 0 {
             census(Branch::BandGrown);
         }
-        let mut d = vec![Diag::default(); len];
-        // what was there, where it overlaps
-        let (from, to) = (self.base.max(base), end.min(base + len as i32));
-        if from < to {
-            d[(from - base) as usize..(to - base) as usize]
-                .copy_from_slice(&self.d[(from - self.base) as usize..(to - self.base) as usize]);
-        }
-        self.d = d;
+        self.v = moved(&self.v, self.base, base, len);
+        self.ha = moved(&self.ha, self.base, base, len);
+        self.na = moved(&self.na, self.base, base, len);
+        self.t = moved(&self.t, self.base, base, len);
         self.base = base;
     }
 
+    /// Diagonal `k`'s place.
     #[inline]
-    fn get(&self, k: i32) -> &Diag {
-        &self.d[(k - self.base) as usize]
+    fn ix(&self, k: i32) -> usize {
+        (k - self.base) as usize
+    }
+
+    /// Diagonal `k`'s furthest point.
+    #[inline]
+    fn v(&self, k: i32) -> i32 {
+        self.v[self.ix(k)]
     }
 
     #[inline]
-    fn at(&mut self, k: i32) -> &mut Diag {
-        &mut self.d[(k - self.base) as usize]
+    fn set_v(&mut self, k: i32, v: i32) {
+        let i = self.ix(k);
+        self.v[i] = v;
     }
+
+    /// A diagonal of the first wave, with an empty history.
+    fn start(&mut self, k: i32, v: i32, ha: i32, na: i32) {
+        let i = self.ix(k);
+        (self.v[i], self.t[i], self.ha[i], self.na[i]) = (v, PATH_INT, ha, na);
+    }
+
+    /// Diagonal `k` added to the band: its next trace point its neighbour
+    /// `from`'s, and no point yet (`v`).
+    fn add(&mut self, k: i32, from: i32, v: i32) {
+        let (i, j) = (self.ix(k), self.ix(from));
+        self.na[i] = self.na[j];
+        self.v[i] = v;
+    }
+}
+
+/// The next wave, before it goes into the band (the scalar loop's; the
+/// AVX2 loop writes the band in place).
+#[derive(Default)]
+struct Lanes {
+    v: Vec<i32>,
+    ha: Vec<i32>,
+    na: Vec<i32>,
+    t: Vec<u64>,
+}
+
+impl Lanes {
+    /// Room for `n` diagonals.
+    fn room(&mut self, n: usize) {
+        if self.v.len() < n {
+            self.v.resize(n, 0);
+            self.ha.resize(n, 0);
+            self.na.resize(n, 0);
+            self.t.resize(n, 0);
+        }
+    }
+
+    /// Its diagonals `1..top` into the band's from place `i0 + 1`.
+    fn store(&self, band: &mut Band, i0: usize, top: usize) {
+        band.v[i0 + 1..i0 + top].copy_from_slice(&self.v[1..top]);
+        band.ha[i0 + 1..i0 + top].copy_from_slice(&self.ha[1..top]);
+        band.na[i0 + 1..i0 + top].copy_from_slice(&self.na[1..top]);
+        band.t[i0 + 1..i0 + top].copy_from_slice(&self.t[1..top]);
+    }
+}
+
+/// Which way a wave runs: forward (diagonals in descending order, runs of
+/// matches up the sequences) or in reverse.
+trait Way {
+    const FORWARD: bool;
+}
+struct Forward;
+struct Reverse;
+impl Way for Forward {
+    const FORWARD: bool = true;
+}
+impl Way for Reverse {
+    const FORWARD: bool = false;
 }
 
 /// Working storage, kept between alignments (`Work_Data`).
@@ -220,12 +343,76 @@ impl Band {
 pub(crate) struct Work {
     band: Band,
     cells: Vec<Pebble>,
+    lanes: Lanes,
+}
+
+/// What a wave carries from diagonal to diagonal in align.c's order: the
+/// best point so far, the last that held enough matches (`lasta`) and the
+/// last trim point, whether to go on, and the ends of A and B reached.
+struct Run {
+    besta: i32,
+    besty: i32,
+    lasta: i32,
+    trima: i32,
+    trimy: i32,
+    trimd: i32,
+    trimha: i32,
+    more: bool,
+    aclip: i32,
+    bclip: i32,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set, this thread's waves take the scalar loop.
+    pub(crate) static SCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the waves run eight diagonals at a time ([`avx2`]): where the
+/// CPU has AVX2 and popcnt, unless `MMAT_SCALAR` is set.
+fn simd() -> bool {
+    #[cfg(test)]
+    if SCALAR.with(|s| s.get()) {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        static FOUND: AtomicU8 = AtomicU8::new(0);
+        match FOUND.load(Relaxed) {
+            0 => {
+                let yes = std::is_x86_feature_detected!("avx2")
+                    && std::is_x86_feature_detected!("popcnt")
+                    && std::env::var_os("MMAT_SCALAR").is_none();
+                FOUND.store(1 + yes as u8, Relaxed);
+                yes
+            }
+            f => f == 2,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 impl Work {
+    /// One wave over diagonals `low..=hgh`, the sentinels at `low - 1` and
+    /// `hgh + 1` set, as align.c's loop runs it; `run` carries what that
+    /// loop carries from diagonal to diagonal.
+    #[allow(clippy::too_many_arguments)]
+    fn wave<W: Way>(&mut self, spec: &Spec, a: &Seq, b: &Seq, low: i32, hgh: i32, dif: i32, run: &mut Run) {
+        if simd() {
+            // SAFETY: simd() found AVX2 and popcnt
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                avx2::wave::<W>(self, spec, a, b, low, hgh, dif, run)
+            };
+        } else {
+            scalar::<W>(self, spec, a, b, low, hgh, dif, run);
+        }
+    }
+
     fn cell(&mut self, ptr: i32, diag: i32, diff: i32, mark: i32) -> i32 {
-        self.cells.push(Pebble { ptr, diag, diff, mark });
-        self.cells.len() as i32 - 1
+        push_cell(&mut self.cells, ptr, diag, diff, mark)
     }
 
     /// Turns the chain ending at `h` around, returning its first cell.
@@ -239,6 +426,107 @@ impl Work {
         }
         a
     }
+}
+
+/// A trace point added to `cells`, and its index.
+#[inline]
+fn push_cell(cells: &mut Vec<Pebble>, ptr: i32, diag: i32, diff: i32, mark: i32) -> i32 {
+    cells.push(Pebble { ptr, diag, diff, mark });
+    cells.len() as i32 - 1
+}
+
+/// One wave over diagonals `low..=hgh` a diagonal at a time, as align.c
+/// runs it: each from the previous wave's points (the band's), the new ones
+/// into `lanes`, then the band.
+#[allow(clippy::too_many_arguments)]
+fn scalar<W: Way>(w: &mut Work, spec: &Spec, a: &Seq, b: &Seq, low: i32, hgh: i32, dif: i32, run: &mut Run) {
+    let ts = TRACE_SPACE;
+    let Work { band, cells, lanes } = w;
+    // diagonals low - 1 ..= hgh + 1, as [0..=top]
+    let i0 = band.ix(low - 1);
+    let top = (hgh - low + 2) as usize;
+    lanes.room(top + 1);
+    let (v, h, t, nas) = (&band.v[i0..=i0 + top], &band.ha[i0..=i0 + top], &band.t[i0..=i0 + top], &band.na[i0..=i0 + top]);
+    let (ov, oh, ot, ona) = (&mut lanes.v[..=top], &mut lanes.ha[..=top], &mut lanes.t[..=top], &mut lanes.na[..=top]);
+    let (abuf, bbuf) = (&a.buf[..], &b.buf[..]);
+    for n in 1..top {
+        let j = if W::FORWARD { top - n } else { n };
+        let k = low - 1 + j as i32;
+        let (am, ac, ap) = (v[j - 1], v[j], v[j + 1]);
+        // the point it goes on from: its own, or a neighbour's
+        let (c, bv, mut ha) = if W::FORWARD {
+            if ac < am {
+                if am < ap { (ap + 1, t[j + 1], h[j + 1]) } else { (am + 1, t[j - 1], h[j - 1]) }
+            } else if ac < ap {
+                (ap + 1, t[j + 1], h[j + 1])
+            } else {
+                (ac + 2, t[j], h[j])
+            }
+        } else if ac > ap {
+            if ap > am { (am - 1, t[j - 1], h[j - 1]) } else { (ap - 1, t[j + 1], h[j + 1]) }
+        } else if ac > am {
+            (am - 1, t[j - 1], h[j - 1])
+        } else {
+            (ac - 2, t[j], h[j])
+        };
+        let mut bv = bv << 1;
+
+        let mut y = (c - k) >> 1;
+        loop {
+            let yb = if W::FORWARD { y } else { y - 1 };
+            let c = base(bbuf, yb);
+            if c == 4 {
+                b.note_four(yb);
+                run.more = false;
+                if W::FORWARD && run.bclip < k || !W::FORWARD && run.bclip > k {
+                    run.bclip = k;
+                }
+                break;
+            }
+            let e = base(abuf, yb + k);
+            if c != e {
+                if e == 4 {
+                    a.note_four(yb + k);
+                    run.more = false;
+                    run.aclip = k;
+                }
+                break;
+            }
+            y += if W::FORWARD { 1 } else { -1 };
+            bv = (bv << 1) | 1;
+        }
+        let c = (y << 1) + k;
+
+        let mut na = nas[j];
+        if W::FORWARD {
+            while y + k >= na {
+                if cells[ha as usize].mark < na {
+                    ha = push_cell(cells, ha, k, dif, na);
+                }
+                na += ts;
+            }
+        } else {
+            while y + k <= na {
+                if cells[ha as usize].mark > na {
+                    ha = push_cell(cells, ha, k, dif, na);
+                }
+                na -= ts;
+            }
+        }
+
+        if if W::FORWARD { c > run.besta } else { c < run.besta } {
+            run.besta = c;
+            run.besty = y;
+            if (bv & PATH_M).count_ones() as i32 >= spec.ave_path {
+                run.lasta = c;
+                if trims(spec, bv) {
+                    (run.trima, run.trimy, run.trimd, run.trimha) = (c, y, dif, ha);
+                }
+            }
+        }
+        (ov[j], oh[j], ot[j], ona[j]) = (c, ha, bv, na);
+    }
+    lanes.store(band, i0, top);
 }
 
 /// Branches the tests must see taken (counted in test builds only).
@@ -360,7 +648,7 @@ fn forward(
             (besty, trimy) = (y, y);
             trimha = ha;
         }
-        *w.band.at(k) = Diag { v: c, t: PATH_INT, m: PATH_LEN, ha, na };
+        w.band.start(k, c, ha, na);
     }
     if !more {
         if besta - besty > a.len() {
@@ -390,106 +678,26 @@ fn forward(
     while more && lasta >= besta - TRIM_MLAG {
         low -= 1;
         hgh += 1;
-        w.band.ensure(low - 1, hgh + 1);
+        w.band.ensure(low - 1, hgh + 1 + MARGIN);
         if low >= minp {
-            let na = w.band.get(low + 1).na;
-            let x = w.band.at(low);
-            x.na = na;
-            x.v = -1;
+            w.band.add(low, low + 1, -1);
         } else {
             low += 1;
             census(Branch::Border);
         }
-        let mut am;
         if hgh <= maxp {
-            let na = w.band.get(hgh - 1).na;
-            let x = w.band.at(hgh);
-            x.na = na;
-            x.v = -1;
-            am = -1;
+            w.band.add(hgh, hgh - 1, -1);
         } else {
             hgh -= 1;
             census(Branch::Border);
-            am = w.band.get(hgh).v;
         }
         dif += 1;
 
-        let mut ac = -1;
-        w.band.at(hgh + 1).v = -1;
-        w.band.at(low - 1).v = -1;
-        let (mut t, mut n, mut ua) = (PATH_INT, PATH_LEN, -1);
-        for k in (low..=hgh).rev() {
-            let ap = ac;
-            ac = am;
-            am = w.band.get(k - 1).v;
-            let (c, mut m, mut bv, mut ha);
-            if ac < am {
-                if am < ap {
-                    (c, m, bv, ha) = (ap + 1, n, t, ua);
-                } else {
-                    let x = w.band.get(k - 1);
-                    (c, m, bv, ha) = (am + 1, x.m, x.t, x.ha);
-                }
-            } else if ac < ap {
-                (c, m, bv, ha) = (ap + 1, n, t, ua);
-            } else {
-                let x = w.band.get(k);
-                (c, m, bv, ha) = (ac + 2, x.m, x.t, x.ha);
-            }
-            if bv & PATH_TOP != 0 {
-                m -= 1;
-            }
-            bv <<= 1;
-
-            let mut y = (c - k) >> 1;
-            loop {
-                let c = b.at(y);
-                if c == 4 {
-                    more = false;
-                    if bclip < k {
-                        bclip = k;
-                    }
-                    break;
-                }
-                let d = a.at(y + k);
-                if c != d {
-                    if d == 4 {
-                        more = false;
-                        aclip = k;
-                    }
-                    break;
-                }
-                y += 1;
-                if bv & PATH_TOP == 0 {
-                    m += 1;
-                }
-                bv = (bv << 1) | 1;
-            }
-            let c = (y << 1) + k;
-
-            let mut na = w.band.get(k).na;
-            while y + k >= na {
-                if w.cells[ha as usize].mark < na {
-                    ha = w.cell(ha, k, dif, na);
-                }
-                na += ts;
-            }
-
-            if c > besta {
-                besta = c;
-                besty = y;
-                if m >= spec.ave_path {
-                    lasta = c;
-                    if trims(spec, bv) {
-                        (trima, trimy, trimd, trimha) = (c, y, dif, ha);
-                    }
-                }
-            }
-
-            let x = w.band.at(k);
-            (t, n, ua) = (x.t, x.m, x.ha);
-            *x = Diag { v: c, t: bv, m, ha, na };
-        }
+        w.band.set_v(hgh + 1, -1);
+        w.band.set_v(low - 1, -1);
+        let mut run = Run { besta, besty, lasta, trima, trimy, trimd, trimha, more, aclip, bclip };
+        w.wave::<Forward>(spec, a, b, low, hgh, dif, &mut run);
+        Run { besta, besty, lasta, trima, trimy, trimd, trimha, more, aclip, bclip } = run;
 
         if !more {
             if besta - besty > a.len() {
@@ -512,10 +720,10 @@ fn forward(
 
         let n = besta - WAVE_LAG;
         while hgh >= low {
-            if w.band.get(hgh).v < n {
+            if w.band.v(hgh) < n {
                 hgh -= 1;
             } else {
-                while w.band.get(low).v < n {
+                while w.band.v(low) < n {
                     low += 1;
                 }
                 break;
@@ -630,7 +838,7 @@ fn reverse(
             (besty, trimy) = (y, y);
             trimha = ha;
         }
-        *w.band.at(k) = Diag { v: c, t: PATH_INT, m: PATH_LEN, ha, na };
+        w.band.start(k, c, ha, na);
     }
     if !more {
         if b.at(besty - 1) != 4 && a.at(besta - besty - 1) != 4 {
@@ -656,106 +864,26 @@ fn reverse(
     while more && lasta <= besta + TRIM_MLAG {
         low -= 1;
         hgh += 1;
-        w.band.ensure(low - 1, hgh + 1);
-        let mut ap;
+        w.band.ensure(low - 1, hgh + 1 + MARGIN);
         if low >= minp {
-            let na = w.band.get(low + 1).na;
-            let x = w.band.at(low);
-            x.na = na;
-            x.v = i32::MAX;
-            ap = i32::MAX;
+            w.band.add(low, low + 1, i32::MAX);
         } else {
             low += 1;
             census(Branch::Border);
-            ap = w.band.get(low).v;
         }
         if hgh <= maxp {
-            let na = w.band.get(hgh - 1).na;
-            let x = w.band.at(hgh);
-            x.na = na;
-            x.v = i32::MAX;
+            w.band.add(hgh, hgh - 1, i32::MAX);
         } else {
             hgh -= 1;
             census(Branch::Border);
         }
         dif += 1;
 
-        let mut ac = i32::MAX;
-        w.band.at(hgh + 1).v = i32::MAX;
-        w.band.at(low - 1).v = i32::MAX;
-        let (mut t, mut n, mut ua) = (PATH_INT, PATH_LEN, -1);
-        for k in low..=hgh {
-            let am = ac;
-            ac = ap;
-            ap = w.band.get(k + 1).v;
-            let (c, mut m, mut bv, mut ha);
-            if ac > ap {
-                if ap > am {
-                    (c, m, bv, ha) = (am - 1, n, t, ua);
-                } else {
-                    let x = w.band.get(k + 1);
-                    (c, m, bv, ha) = (ap - 1, x.m, x.t, x.ha);
-                }
-            } else if ac > am {
-                (c, m, bv, ha) = (am - 1, n, t, ua);
-            } else {
-                let x = w.band.get(k);
-                (c, m, bv, ha) = (ac - 2, x.m, x.t, x.ha);
-            }
-            if bv & PATH_TOP != 0 {
-                m -= 1;
-            }
-            bv <<= 1;
-
-            let mut y = (c - k) >> 1;
-            loop {
-                let c = b.at(y - 1);
-                if c == 4 {
-                    more = false;
-                    if bclip > k {
-                        bclip = k;
-                    }
-                    break;
-                }
-                let d = a.at(y + k - 1);
-                if c != d {
-                    if d == 4 {
-                        more = false;
-                        aclip = k;
-                    }
-                    break;
-                }
-                y -= 1;
-                if bv & PATH_TOP == 0 {
-                    m += 1;
-                }
-                bv = (bv << 1) | 1;
-            }
-            let c = (y << 1) + k;
-
-            let mut na = w.band.get(k).na;
-            while y + k <= na {
-                if w.cells[ha as usize].mark > na {
-                    ha = w.cell(ha, k, dif, na);
-                }
-                na -= ts;
-            }
-
-            if c < besta {
-                besta = c;
-                besty = y;
-                if m >= spec.ave_path {
-                    lasta = c;
-                    if trims(spec, bv) {
-                        (trima, trimy, trimd, trimha) = (c, y, dif, ha);
-                    }
-                }
-            }
-
-            let x = w.band.at(k);
-            (t, n, ua) = (x.t, x.m, x.ha);
-            *x = Diag { v: c, t: bv, m, ha, na };
-        }
+        w.band.set_v(hgh + 1, i32::MAX);
+        w.band.set_v(low - 1, i32::MAX);
+        let mut run = Run { besta, besty, lasta, trima, trimy, trimd, trimha, more, aclip, bclip };
+        w.wave::<Reverse>(spec, a, b, low, hgh, dif, &mut run);
+        Run { besta, besty, lasta, trima, trimy, trimd, trimha, more, aclip, bclip } = run;
 
         if !more {
             if b.at(besty - 1) != 4 && a.at(besta - besty - 1) != 4 {
@@ -775,10 +903,10 @@ fn reverse(
 
         let n = besta + WAVE_LAG;
         while hgh >= low {
-            if w.band.get(hgh).v > n {
+            if w.band.v(hgh) > n {
                 hgh -= 1;
             } else {
-                while w.band.get(low).v > n {
+                while w.band.v(low) > n {
                     low += 1;
                 }
                 break;
@@ -1155,6 +1283,165 @@ mod tests {
     /// Cases from `MMAT_WAVE_CASES` against `MMAT_WAVE_EXPECTED`, with the
     /// names of those where FastGA's answer is not defined in
     /// `MMAT_WAVE_UNDEFINED` (bench/fastga_wave.sh).
+    /// align.c's cases through the scalar loop, where the AVX2 one runs by
+    /// default.
+    #[test]
+    fn matches_fastga_scalar() {
+        SCALAR.with(|s| s.set(true));
+        let r = check(&data("fastga_wave.fa.gz"), &data("fastga_wave.tsv"), &HashSet::new());
+        SCALAR.with(|s| s.set(false));
+        assert!(r.cases >= 200, "{}", r.line());
+    }
+
+    /// The AVX2 waves' answers are the scalar loop's (the path, and whether
+    /// a read went past either sequence's end) on seeded random cases:
+    /// homologues at 0 to 40% substitutions and up to 6% indels with flanks,
+    /// unrelated pairs, sequences of 1 to 60 bases, tubes up to 100
+    /// diagonals either side of a true column or anywhere, starts at the
+    /// ends, both strands, and buffer tails of 0s, of codes 0 to 4, or none;
+    /// and tubes at or past the ends (FG-24), whose reads run into tails
+    /// that share a stretch along a diagonal, or past the buffers.
+    #[test]
+    fn simd_matches_scalar() {
+        if !simd() {
+            return;
+        }
+        use crate::genome::tests::Rng;
+        let mut r = Rng::new(17);
+        // each kernel's working storage, kept from case to case as a
+        // thread keeps it: the bands must stay equal throughout, past the
+        // waves too
+        let (mut wv, mut ws) = (Work::default(), Work::default());
+        let rand = |r: &mut Rng, n: usize| (0..n).map(|_| r.below(4) as u8).collect::<Vec<u8>>();
+        let pick = |r: &mut Rng, xs: &[i32]| xs[r.below(xs.len() as u64) as usize];
+        let (mut n, mut tried, mut pasts) = (0, 0, 0);
+        while n < 5000 {
+            tried += 1;
+            let len = if r.below(5) == 0 { 1 + r.below(60) } else { 50 + r.below(3000) } as usize;
+            let core = rand(&mut r, len);
+            let sub = pick(&mut r, &[0, 1, 3, 5, 10, 15, 20, 30, 40]) as u64;
+            let ind = pick(&mut r, &[0, 0, 2, 5, 10, 30, 60]) as u64;
+            let (mut copy, mut cols) = (Vec::new(), Vec::new());
+            let mut i = 0;
+            while i < core.len() {
+                let x = r.below(1000);
+                if x < ind / 2 {
+                    let k = 1 + r.below(6) as usize;
+                    copy.extend(rand(&mut r, k));
+                } else if x < ind {
+                    i += 1 + r.below(6) as usize;
+                } else {
+                    let c = if r.below(100) < sub { (core[i] + 1 + r.below(3) as u8) % 4 } else { core[i] };
+                    cols.push((i, copy.len()));
+                    copy.push(c);
+                    i += 1;
+                }
+            }
+            if r.below(10) == 0 {
+                copy = rand(&mut r, copy.len());
+            }
+            let flank = |r: &mut Rng| if r.below(4) == 0 { 0 } else { 1 + r.below(500) as usize };
+            let (fa1, fa2, fb1, fb2) = (flank(&mut r), flank(&mut r), flank(&mut r), flank(&mut r));
+            let a = [rand(&mut r, fa1), core, rand(&mut r, fa2)].concat();
+            let b = [rand(&mut r, fb1), copy, rand(&mut r, fb2)].concat();
+            let (alen, blen) = (a.len() as i32, b.len() as i32);
+            let (x0, y0) = match r.below(10) {
+                0 => (r.below(a.len() as u64 + 1) as i32, r.below(b.len() as u64 + 1) as i32),
+                1 => (alen, blen),
+                2 => (0, 0),
+                _ if !cols.is_empty() => {
+                    let (i, j) = cols[r.below(cols.len() as u64) as usize];
+                    ((i + fa1) as i32, (j + fb1) as i32)
+                }
+                _ => continue,
+            };
+            let widths = [0, 0, 1, 2, 5, 10, 20, 31, 63, 100];
+            let beyond = r.below(7) == 0;
+            let (anti, mut low, mut hgh);
+            if beyond {
+                anti = alen + blen + pick(&mut r, &[-6, -2, 0, 1, 3, 10, 40]);
+                let d0 = alen - blen + pick(&mut r, &[-20, -3, 0, 2, 15]);
+                (low, hgh) = (d0 - pick(&mut r, &widths[..7]), d0 + pick(&mut r, &widths[..7]));
+                if anti < 0 || (anti - low) >> 1 < 0 {
+                    continue;
+                }
+            } else {
+                anti = x0 + y0 + pick(&mut r, &[0, 0, 0, 1, -1, 2, -3]);
+                (low, hgh) = (x0 - y0 - pick(&mut r, &widths), x0 - y0 + pick(&mut r, &widths));
+                let ok = |k: i32| (anti - k) >> 1 <= blen && 0 <= ((anti - k) >> 1) + k && ((anti - k) >> 1) + k <= alen;
+                while low <= hgh && !ok(low) {
+                    low += 1;
+                }
+                while hgh >= low && (anti - hgh) >> 1 >= 0 && !ok(hgh) {
+                    hgh -= 1;
+                }
+                if low > hgh || anti < 0 || (anti - low) >> 1 < 0 || (low..=hgh).any(|k| (anti - k) >> 1 >= 0 && !ok(k)) {
+                    continue;
+                }
+            }
+            let (lbord, hbord) = match r.below(4) {
+                0 => (r.below(50) as i32, r.below(50) as i32),
+                _ => (-1, -1),
+            };
+            let tail = |r: &mut Rng| match r.below(3) {
+                0 => vec![0],
+                1 => (0..1 + r.below(300)).map(|_| r.below(5) as u8).collect(),
+                _ => Vec::new(),
+            };
+            let (ta, tb) = if beyond && r.below(3) != 0 {
+                // a stretch both tails hold along some diagonal, with
+                // substitutions in B's, so that runs stop and go on wave
+                // after wave until one buffer ends
+                let n = 200 + r.below(300) as usize;
+                let s = rand(&mut r, n);
+                let mut tb = s.clone();
+                for c in tb.iter_mut() {
+                    if r.below(100) < 5 {
+                        *c = (*c + 1) % 4;
+                    }
+                }
+                let o = r.below(40) as usize;
+                let mut ta = s[o..].to_vec();
+                let extra = r.below(60) as usize;
+                match r.below(3) {
+                    0 => tb.extend(rand(&mut r, extra)),
+                    1 => ta.extend(rand(&mut r, extra)),
+                    _ => {}
+                }
+                (ta, tb)
+            } else if beyond {
+                (Vec::new(), Vec::new())
+            } else {
+                (tail(&mut r), tail(&mut r))
+            };
+            let acomp = r.below(2) == 1;
+            let mut sa = Seq::with_tail(&a, &ta);
+            if acomp {
+                sa.complement();
+            }
+            let sb = Seq::with_tail(&b, &tb);
+            let freq = [0.2, 0.3, 0.3, 0.2];
+            let spec = Spec::new(pick(&mut r, &[70, 80, 85]) as f64 / 100.0, freq);
+            let go = |w: &mut Work, scalar: bool| {
+                SCALAR.with(|s| s.set(scalar));
+                sa.clear_past();
+                sb.clear_past();
+                CENSUS.with(|c| *c.borrow_mut() = [0; BRANCHES]);
+                let p = local_alignment(w, &spec, &sa, &sb, acomp, low, hgh, anti, lbord, hbord);
+                SCALAR.with(|s| s.set(false));
+                (p, sa.read_past(), sb.read_past(), sa.pasts.get(), sb.pasts.get(), CENSUS.with(|c| *c.borrow()))
+            };
+            let (v, s) = (go(&mut wv, false), go(&mut ws, true));
+            pasts += (v.1 || v.2) as usize;
+            assert_eq!(v, s, "case {n}: A {alen} B {blen} tube {low}..={hgh} on {anti}, borders {lbord} {hbord}, acomp {acomp}");
+            let (x, y) = (&wv.band, &ws.band);
+            assert!(x.base == y.base && x.v == y.v && x.ha == y.ha && x.na == y.na && x.t == y.t, "case {n}: the bands differ");
+            n += 1;
+        }
+        assert!(tried < 4 * n, "{tried} tries for {n} cases");
+        assert!(pasts > 50, "{pasts} cases read past an end");
+    }
+
     #[test]
     #[ignore]
     fn matches_fastga_more() {

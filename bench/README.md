@@ -128,7 +128,7 @@ never reached.
 
 ```sh
 cd /lustre/scratch122/tol/teams/blaxter/users/mb39/mmat/bench/s3/wave
-cp $(cargo test --release --lib --no-run 2>&1 | grep -o '/[^ ]*target/release/build/mmat/[^)]*') mmat-wave-test
+cp /software/team301/mmat/$(cd /software/team301/mmat && cargo test --release --lib --no-run 2>&1 | grep -o 'target/release/build/mmat/[^)]*') mmat-wave-test
 mkdir -p snap/bench && cp /software/team301/mmat/bench/fastga_wave.{sh,py,c} snap/bench/
 bq -a 1-32 -m 1G -t 3h -J wave_fuzz -- bash -c 'export TMPDIR=/tmp; bash $PWD/snap/bench/fastga_wave.sh \
    FASTGA_SRC fuzz $((1000 + LSB_JOBINDEX)) 10000 1 $PWD/run1 $PWD/mmat-wave-test'
@@ -145,7 +145,9 @@ builds must agree on the rest, and the port must match on every other case. Each
 line to `OUT/summary.tsv` (seed, cases, cases outside the buffers, cases hung or crashed, whether
 the builds agree, the port's result, and its report with the branch counts) and keeps the port's
 output as `OUT/test.SEED.out`; failing cases go to `OUT/fail.SEED`, cases set apart to
-`OUT/undefined.SEED.fa.gz`. `KINDS=long` with a larger scale makes Mb-long alignments. `repro`
+`OUT/undefined.SEED.fa.gz`. `KINDS=long` with a larger scale makes Mb-long alignments. The port
+runs the waves as mmat does, eight diagonals at a time where the CPU has AVX2; `MMAT_SCALAR=1` in
+the job's environment fuzzes the one-at-a-time loop instead. `repro`
 mode runs the four cases of `tests/data/align/fastga_wave_fg.fa` (FG-22, and FG-23 three ways:
 reading before A, an endless loop, a crash) with A's buffer exact, then with a base and with a 4
 after it, and prints the answers and the sanitizer's reports; `speed SEED N SCALE TESTBIN
@@ -221,6 +223,24 @@ bq -a 1-4 -n 8 -m 12G -t 6h -J e2e -- bash -c 'c=(napi pieris napiself bats); ex
 
 `tests/align.rs` holds the fixture part of the gate: FastGA's one-thread PAF, in order, for six
 cases at 1, 2 and 4 threads.
+
+## speed_ab.sh: one build's speed against another's
+
+`ab OUT BASE NEW CASE...` times two builds of mmat on the same node, on copies of the genomes in
+node-local temp space: FastGA once (`FG=0` leaves it out), then BASE, NEW, BASE, NEW at 8 threads
+with `MMAT_TIMES=1`, so each run's log has its phases. It writes each run's wall, user and system
+seconds, peak memory and minor faults to `OUT/CASE.times`, and whether NEW's sorted PAF is BASE's.
+`counters OUT FASTA BIN...` runs each build on FASTA against itself at one thread under `perf stat`
+(cycles, instructions, branches, branch misses, L1 data misses); PLAN.md's step 9 uses chromosome 1
+of ilPieNapi1.2 (`mmft extract GCA_905475465.2.fa.gz FR997694.1`). Agentic1 has no hardware
+counters, the EPYC nodes do. Cycles vary with the node and with what shares it (by up to 25% within
+one job), and the same build took 240 s on bats on one node and 378 s on another; instructions and
+branch misses do not vary. So compare builds only within a job, in turn:
+
+```sh
+bq -n 8 -m 16G -t 4h -J ab -- bash $PWD/snap/speed_ab.sh ab $PWD/ab_x $PWD/mmat-base $PWD/mmat-new napi pieris napiself bats
+bq -m 3G -t 1h -J counters -- bash $PWD/snap/speed_ab.sh counters $PWD/counters_x.txt chr1.fa mmat-a mmat-b mmat-a mmat-b
+```
 
 ## The baselines
 

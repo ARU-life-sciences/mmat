@@ -93,6 +93,8 @@ pub(crate) struct Searcher<'g> {
     /// after them
     a: Option<((u32, bool), Seq)>,
     b: Option<(u32, Seq)>,
+    /// memory for contigs to load into ([`Searcher::with_spare`])
+    spare: Vec<Vec<u8>>,
     abuf: Buffer,
     bbuf: Buffer,
     keep: bool,
@@ -154,6 +156,7 @@ impl<'g> Searcher<'g> {
             last: Path::default(),
             a: None,
             b: None,
+            spare: Vec::new(),
             abuf: Buffer::new(g.a_max),
             bbuf: Buffer::new(g.b_max),
             keep,
@@ -173,6 +176,21 @@ impl<'g> Searcher<'g> {
             loaded: false,
             pairs: Vec::new(),
         }
+    }
+
+    /// The search, loading contigs into `spare` (a thread's, from an earlier
+    /// search's [`Searcher::take_spare`]).
+    pub(crate) fn with_spare(mut self, spare: Vec<Vec<u8>>) -> Searcher<'g> {
+        self.spare = spare;
+        self
+    }
+
+    /// The memory its contigs were loaded into, for the thread's next search.
+    pub(crate) fn take_spare(&mut self) -> Vec<Vec<u8>> {
+        let mut spare = std::mem::take(&mut self.spare);
+        spare.extend(self.a.take().map(|x| x.1.into_buf()));
+        spare.extend(self.b.take().map(|x| x.1.into_buf()));
+        spare
     }
 
     /// Searches the hits of one contig pair, from its sorted seeds, and
@@ -376,12 +394,14 @@ impl<'g> Searcher<'g> {
         self.loaded = true;
         if self.a.as_ref().is_none_or(|x| x.0 != (actg, comp)) {
             let tail = if self.speculative { Vec::new() } else { a_tail(g, &mut self.abuf, actg, comp) };
-            self.a = Some(((actg, comp), a_seq(g, actg, comp, &tail)));
+            let mem = self.a.take().map(|x| x.1.into_buf()).or_else(|| self.spare.pop()).unwrap_or_default();
+            self.a = Some(((actg, comp), a_seq(g, actg, comp, &tail, mem)));
             self.unpacked += g.ca[actg as usize].len;
         }
         if self.b.as_ref().is_none_or(|x| x.0 != bctg) {
             let tail = if self.speculative { Vec::new() } else { b_tail(g, &mut self.bbuf, bctg) };
-            self.b = Some((bctg, b_seq(g, bctg, &tail)));
+            let mem = self.b.take().map(|x| x.1.into_buf()).or_else(|| self.spare.pop()).unwrap_or_default();
+            self.b = Some((bctg, b_seq(g, bctg, &tail, mem)));
             self.unpacked += g.cb[bctg as usize].len;
         }
     }
@@ -412,20 +432,20 @@ fn b_tail(g: &Genomes, buf: &mut Buffer, bctg: u32) -> Vec<u8> {
     })
 }
 
-/// A contig `actg` as the waves read it, complemented if `comp`.
-fn a_seq(g: &Genomes, actg: u32, comp: bool, tail: &[u8]) -> Seq {
+/// A contig `actg` as the waves read it, complemented if `comp`, in `mem`.
+fn a_seq(g: &Genomes, actg: u32, comp: bool, tail: &[u8], mem: Vec<u8>) -> Seq {
     let c = g.ca[actg as usize];
-    let mut s = Seq::from_fn(c.len as usize, tail, |o| g.a.codes_into(c.seq as usize, c.start, c.start + c.len, o));
+    let mut s = Seq::from_fn_in(mem, c.len as usize, tail, |o| g.a.codes_into(c.seq as usize, c.start, c.start + c.len, o));
     if comp {
         s.complement();
     }
     s
 }
 
-/// B contig `bctg` as the waves read it.
-fn b_seq(g: &Genomes, bctg: u32, tail: &[u8]) -> Seq {
+/// B contig `bctg` as the waves read it, in `mem`.
+fn b_seq(g: &Genomes, bctg: u32, tail: &[u8], mem: Vec<u8>) -> Seq {
     let c = g.cb[bctg as usize];
-    Seq::from_fn(c.len as usize, tail, |o| g.b.codes_into(c.seq as usize, c.start, c.start + c.len, o))
+    Seq::from_fn_in(mem, c.len as usize, tail, |o| g.b.codes_into(c.seq as usize, c.start, c.start + c.len, o))
 }
 
 /// Completes one search of pairs searched speculatively: `stream` is every
@@ -460,8 +480,10 @@ pub(crate) fn settle<'g>(
         }
         if let Some(seeds) = x.again {
             again += 1;
-            w.a = Some(((x.actg, x.comp), a_seq(g, x.actg, x.comp, &atail)));
-            w.b = Some((x.bctg, b_seq(g, x.bctg, &btail)));
+            let mem = w.a.take().map(|x| x.1.into_buf()).unwrap_or_default();
+            w.a = Some(((x.actg, x.comp), a_seq(g, x.actg, x.comp, &atail, mem)));
+            let mem = w.b.take().map(|x| x.1.into_buf()).unwrap_or_default();
+            w.b = Some((x.bctg, b_seq(g, x.bctg, &btail, mem)));
             w.last = std::mem::take(&mut carried);
             w.pair(x.actg, x.bctg, x.comp, &seeds, p);
             carried = w.last.clone_ends();

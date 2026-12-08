@@ -374,11 +374,14 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
     let mut pair_times: Vec<PairTime> = Vec::new();
     let mut outs: Vec<hits::PairOut> = Vec::new();
     let chains_start = Instant::now();
+    // each thread loads contigs into the memory it loaded them into before
+    // (two buffers, as FastGA's threads have), not fresh memory each time
+    let spare: Vec<Mutex<Vec<Vec<u8>>>> = (0..threads.max(1)).map(|_| Mutex::new(Vec::new())).collect();
     par::sized(
         threads,
         sizes,
         budget,
-        |_, bi| {
+        |thread, bi| {
             let t0 = Instant::now();
             let mut s = store.take(bi)?;
             let take = t0.elapsed();
@@ -392,7 +395,8 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
                 (rank_a[chain::a_ctg(x) as usize], rank_b[chain::b_ctg(x) as usize])
             };
             pairs.sort_by_key(key);
-            let mut w = hits::Searcher::new(&g, &spec, keep, logging, selfish);
+            let mem = std::mem::take(&mut *spare[thread].lock().unwrap());
+            let mut w = hits::Searcher::new(&g, &spec, keep, logging, selfish).with_spare(mem);
             let comp = bi >= nb;
             let mut times = Vec::new();
             let npairs = pairs.len();
@@ -415,6 +419,7 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
                     });
                 }
             }
+            *spare[thread].lock().unwrap() = w.take_spare();
             let bt = BucketTime {
                 unpacked: w.unpacked,
                 bucket: bi,

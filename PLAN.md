@@ -375,6 +375,44 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    are FastGA's loop as before. Step 1's candidates assumed long runs, which only the leading
    diagonal has. Cycles on a shared node vary by about 6%; instructions and branch misses do not.
 
+9. The waves eight diagonals at a time (7 Dec 2026). Within a wave each diagonal reads only the
+   wave before, so with AVX2 eight go in one vector (`src/align/wave/avx2.rs`, chosen at run time;
+   with `MMAT_SCALAR=1`, or on a CPU without AVX2, align.c's loop runs, now one function for both
+   directions). The predecessor is chosen with masks, the runs of matches are read four bases at a
+   time with a gather from each sequence, and the 60-column history is shifted lane by lane; what
+   align.c does in diagonal order (trace points, the best and trim points, the ends reached) is done
+   lane by lane in that order, for the lanes that need it. A lane whose four bases would fall
+   outside a buffer is extended base by base as the scalar loop does, noting reads past the end.
+   The band is now an array per field, without `m` (counted from `t`), and the vector loop writes
+   each wave over the last in place, taking the one old diagonal a group of eight needs from the
+   group before's registers, not from memory (a load across a store just made waits for it; done
+   that way, cycles rose 2%). Nearly every group finishes in one step: on chromosome 1 of
+   ilPieNapi1.2 with itself, 93% of 198 million groups end every run within four bases. Hardware
+   counters on that chromosome at one thread (`bench/speed_ab.sh counters`): the committed build
+   took 204 billion instructions, 76 billion cycles and 1.30 billion branch misses, the vector loop
+   96, 42 and 0.31 (job 239481, one node); writing in place and skipping the end checks where no
+   lane read a 4 took instructions to 88 billion and cycles down another 6% (jobs 241351, 243015).
+   Whole words of the contigs are unpacked with AVX2 too (the bats unpack 551 Gb in their chains:
+   603 thread-seconds there against 679, job 245021). Tried and left out: a radix sort of the
+   index parts and seed buckets (in place, a byte at a time: sorting took 20% longer in the tables
+   and 50% longer in the chains than `sort_unstable`, job 242500); jemalloc in place of glibc's
+   allocator (more system time, the same wall time, job 243272); and a larger memory budget, which needs no
+   change: on the bats `--memory 4G` takes 331 s against 378 s by default, at a peak of 7.9 GB
+   against 4.2 GB (job 243303; FastGA's peak is 4.8 GB), so the default stays. Checks:
+   `simd_matches_scalar` runs both loops on 5,000 seeded cases, among them waves that run off a
+   buffer's end, and compares their paths, reads past each end, branch census and bands, each loop
+   keeping its own working storage from case to case; 16 mistakes planted across the final vector
+   loop are each caught by it, 12 also by align.c's fixture. `fastga_wave.sh` against FastGA's C:
+   320,000 cases with each loop and 200 Mb-long ones on the first vector loop, and 320,000 more and
+   200 long on the last (jobs 239562-239564, 243555-243556), equal wherever FastGA's answer is
+   defined. End to end (job 245020, node-14-15, `bench/speed_ab.sh ab`: FastGA once, then the
+   committed build and this one in turn, twice), the sorted PAFs and `-v` counts are the committed
+   build's, so FastGA's, on all four pairs, and mmat is faster than FastGA by 3.1 to 3.4x on napi
+   (42 to 46 s against 143), 3.8x on pieris (36 s against 134), 2.7x on napiself (65 to 67 s
+   against 178) and 2.2x on the bats (261 to 263 s against 582). Against the committed build it is
+   1.4 to 1.9 times as fast. The bats' chains took 81 s against 185, so their index scan and tables
+   (47 and 114 s, with about 4.7 threads busy in the tables) are now most of their time.
+
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;
 jobs 93721-93723, 95591-95592, 97411-97412). The waves (forward_wave and reverse_wave) are 76 to
