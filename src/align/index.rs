@@ -152,6 +152,83 @@ fn stretches(contigs: &[Contig], stretch: u64) -> Vec<Vec<Span>> {
 /// time (some 5 kB).
 const FLUSH: usize = 1 << 11;
 
+/// Parts are staged in groups of this many (by their first 3 bases).
+const GROUP: usize = 64;
+/// A group's stage holds this many positions.
+const STAGE: usize = 256;
+
+/// A scan thread's positions on their way to the parts: a block for each
+/// part, and in front of them a stage for each group of [`GROUP`] parts,
+/// which collects positions (with their part in the group in the top
+/// bits) and hands them on to the group's blocks [`STAGE`] at a time. A
+/// position sent straight to one of 4,096 blocks missed the cache, on the
+/// block and on the end of its bytes, and the scan spent more time on that
+/// than on finding the syncmers; the stages (128 kB) stay in cache, and a
+/// group's blocks are taken in turn.
+struct Scatter {
+    bufs: Vec<Block<u64>>,
+    stage: Vec<u64>,
+    fill: Vec<usize>,
+    /// the first error from the store, if any: the scan goes on, and it is
+    /// returned at the end of the work item
+    failed: Option<crate::Error>,
+}
+
+impl Scatter {
+    fn new() -> Scatter {
+        Scatter {
+            bufs: (0..PARTS).map(|_| Block::with_capacity(2 * FLUSH)).collect(),
+            stage: vec![0; PARTS / GROUP * STAGE],
+            fill: vec![0; PARTS / GROUP],
+            failed: None,
+        }
+    }
+
+    /// Adds position `x` (under 2^48: [`Packing::new`]) to part `b`.
+    #[inline]
+    fn put(&mut self, b: u16, x: u64, parts: &Store<u64>) {
+        debug_assert!(x >> 48 == 0);
+        let g = b as usize / GROUP;
+        let f = self.fill[g];
+        self.stage[g * STAGE + f] = (b as u64 % GROUP as u64) << 48 | x;
+        self.fill[g] = f + 1;
+        if f + 1 == STAGE {
+            self.drain(g, parts);
+        }
+    }
+
+    /// Hands group `g`'s stage on to its blocks, and full blocks to `parts`.
+    fn drain(&mut self, g: usize, parts: &Store<u64>) {
+        let n = std::mem::take(&mut self.fill[g]);
+        let bufs = &mut self.bufs[g * GROUP..(g + 1) * GROUP];
+        for &e in &self.stage[g * STAGE..g * STAGE + n] {
+            let i = (e >> 48) as usize;
+            let buf = &mut bufs[i];
+            buf.push(e & 0xffff_ffff_ffff);
+            if buf.len() >= FLUSH
+                && let Err(e) = parts.put(g * GROUP + i, buf)
+            {
+                self.failed.get_or_insert(e);
+            }
+        }
+    }
+
+    /// Hands everything on to `parts`, so that nothing stays behind in a
+    /// thread.
+    fn finish(&mut self, parts: &Store<u64>) -> Result<()> {
+        for g in 0..PARTS / GROUP {
+            self.drain(g, parts);
+        }
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
+        for (b, buf) in self.bufs.iter_mut().enumerate() {
+            parts.put(b, buf)?;
+        }
+        Ok(())
+    }
+}
+
 /// Scans a genome on all threads and puts the positions of its index
 /// entries (`pack`) in `parts`, [`PARTS`] buckets by the first 6 bases of
 /// each 40-mer.
@@ -174,45 +251,28 @@ fn scan_index_in(
         threads,
         window,
         items.into_iter(),
-        || (0..PARTS).map(|_| Block::with_capacity(2 * FLUSH)).collect::<Vec<Block<u64>>>(),
-        |bufs, spans| {
-            let mut failed = None;
+        Scatter::new,
+        |sc, spans| {
             for sp in &spans {
                 let c = &contigs[sp.ci];
                 let end = (sp.hi + TMER - 1).min(c.len);
                 let w = g.words(c.seq as usize);
                 let codes = (c.start + sp.lo..c.start + end).map(|p| ((w[(p / 32) as usize] >> (62 - 2 * (p % 32))) & 3) as u8);
                 let ci = sp.ci as u32;
-                let mut put = |b: u16, x: u64| {
-                    let buf = &mut bufs[b as usize];
-                    buf.push(x);
-                    if buf.len() >= FLUSH
-                        && let Err(e) = parts.put(b as usize, buf)
-                    {
-                        failed.get_or_insert(e);
-                    }
-                };
                 scan_contig(c.len, sp.lo, codes, |j, fwd, rev| {
                     if let Some(b) = fwd {
-                        put(b, pack.post(ci, j, false));
+                        sc.put(b, pack.post(ci, j, false), parts);
                     }
                     if let Some(b) = rev {
-                        put(b, pack.post(ci, j, true));
+                        sc.put(b, pack.post(ci, j, true), parts);
                     }
                 });
             }
-            if let Some(e) = failed {
-                return Err(e);
-            }
-            // the rest, so that nothing stays behind in a thread
-            for (b, buf) in bufs.iter_mut().enumerate() {
-                parts.put(b, buf)?;
-            }
-            Ok(())
+            sc.finish(parts)
         },
         |()| Ok(true),
     )?;
-    Ok(())
+    parts.flush()
 }
 
 /// Takes the positions of part `b` from `parts` as index entries: each
@@ -223,22 +283,18 @@ pub(crate) fn entries(g: &Genome, contigs: &[Contig], pack: Packing, parts: &Sto
     // genome, so each would miss the cache; they are started this many
     // positions ahead
     const AHEAD: usize = 32;
-    let at = |p: u64| {
-        let c = &contigs[pack.ctg(p) as usize];
-        let at = c.start + pack.start(p) - if pack.rc(p) { KMER - TMER } else { 0 };
-        (c.seq as usize, at)
-    };
+    // where each contig starts among the genome's packed bases
+    let first: Vec<u64> = contigs.iter().map(|c| g.packed_start(c.seq as usize) + c.start).collect();
+    let at = |p: u64| first[pack.ctg(p) as usize] + pack.start(p) - if pack.rc(p) { KMER - TMER } else { 0 };
     let mut out = Vec::with_capacity(parts.len(b));
     parts.take_each(b, |posts| {
         for (i, &p) in posts.iter().enumerate() {
             if let Some(&q) = posts.get(i + AHEAD) {
-                let (seq, x) = at(q);
-                let w = g.words(seq);
-                prefetch(&w[(x / 32) as usize]);
-                prefetch(&w[((x + KMER - 1) / 32) as usize]);
+                let x = at(q);
+                prefetch(g.packed_word(x));
+                prefetch(g.packed_word(x + KMER - 1));
             }
-            let (seq, x) = at(p);
-            let k = kmer40(g, seq, x);
+            let k = g.kmer40_at(at(p));
             out.push((if pack.rc(p) { rc40(k) } else { k }) << 48 | p as u128);
         }
     })?;
@@ -257,6 +313,67 @@ pub(crate) fn entries(g: &Genome, contigs: &[Contig], pack: Packing, parts: &Sto
 /// s-mer's value is at most those of the three inside it, or its last
 /// s-mer's value is at most those of the other four.
 pub(crate) fn scan_contig(
+    len: u64,
+    lo: u64,
+    codes: impl Iterator<Item = u8>,
+    mut hit: impl FnMut(u64, Option<u16>, Option<u16>),
+) {
+    if len < TMER {
+        return;
+    }
+    // the syncmers found, handed to `hit` some at a time: each base adds
+    // its 12-mer whether it is a syncmer or not, and only a syncmer moves
+    // past it (a syncmer comes every 2.5 bases or so, at random, so a
+    // branch on it cannot be predicted)
+    const SOME: usize = 64;
+    let mut found_j = [0u64; SOME];
+    let mut found_t = [0u32; SOME];
+    let mut n = 0;
+    let mut give = |found_j: &[u64], found_t: &[u32]| {
+        for (&j, &t) in found_j.iter().zip(found_t) {
+            // the 12-mer at j, base j + 11 lowest: forward, bases j to
+            // j + 5; reverse, the complements of j + 11 down to j + 6
+            let fwd = (j + KMER <= len).then_some((t >> 12) as u16 & 0xfff);
+            let rev = (j + SOFF >= KM4).then(|| {
+                (RC4[(t & 0xff) as usize] as u16) << 4 | ((3 - ((t >> 8) & 3)) as u16) << 2 | (3 - ((t >> 10) & 3)) as u16
+            });
+            hit(j, fwd, rev);
+        }
+    };
+    // the bases so far, newest lowest, and the order values of the four
+    // s-mers before the current one (w1 the one just before)
+    let mut e: u64 = 0;
+    let (mut w1, mut w2, mut w3, mut w4) = (0u32, 0u32, 0u32, 0u32);
+    for (q, c) in codes.enumerate() {
+        let q = q as u64;
+        e = (e << 2) | c as u64;
+        if q < 7 {
+            continue;
+        }
+        // the s-mer starting at i is complete
+        let i = lo + q - 7;
+        let (hi, lo8) = (((e >> 8) & 0xff) as usize, (e & 0xff) as usize);
+        let v = (HASH[hi] * 251 + HASH[lo8]).min(HASH[RC4[hi] as usize] * 251 + HASH[RC4[lo8] as usize]);
+        if i >= lo + SOFF {
+            let inner = w1.min(w2).min(w3);
+            let syncmer = (v <= w4.min(inner)) | (w4 <= inner);
+            found_j[n] = i - SOFF;
+            found_t[n] = (e & 0xff_ffff) as u32;
+            n += syncmer as usize;
+            if n == SOME {
+                give(&found_j, &found_t);
+                n = 0;
+            }
+        }
+        (w4, w3, w2, w1) = (w3, w2, w1, v);
+    }
+    give(&found_j[..n], &found_t[..n]);
+}
+
+/// [`scan_contig`] as it was, one syncmer at a time: the reference for
+/// its test.
+#[cfg(test)]
+fn scan_contig_ref(
     len: u64,
     lo: u64,
     codes: impl Iterator<Item = u8>,
@@ -303,7 +420,7 @@ pub(crate) fn scan_contig(
     }
 }
 
-#[inline]
+#[cfg(test)]
 fn kmer40(g: &Genome, seq: usize, pos: u64) -> u128 {
     (g.kmer(seq, pos, 20) as u128) << 40 | g.kmer(seq, pos + 20, 20) as u128
 }
@@ -530,5 +647,30 @@ mod tests {
             assert_eq!(parts.spilled() > 0, limit < 1 << 20, "stretch {stretch}");
         }
         assert!(want.len() > 1500, "{} entries", want.len());
+    }
+
+    #[test]
+    fn scan_contig_finds_what_it_did_one_at_a_time() {
+        let mut x = 0x0123_4567_89ab_cdefu64;
+        let mut rng = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for len in [0, 11, 12, 13, 20, 39, 40, 41, 45, 100, 1000, 5000] {
+            // random bases, and runs of one base (equal order values)
+            let codes: Vec<u8> =
+                (0..len).map(|i| if (i / 50) % 3 == 1 { 2 } else { (rng() >> 20) as u8 & 3 }).collect();
+            for lo in [0, 1, 7, 33, 400] {
+                if lo > len {
+                    continue;
+                }
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                scan_contig(len, lo, codes[lo as usize..].iter().copied(), |j, f, r| a.push((j, f, r)));
+                scan_contig_ref(len, lo, codes[lo as usize..].iter().copied(), |j, f, r| b.push((j, f, r)));
+                assert_eq!(a, b, "len {len} lo {lo}");
+            }
+        }
     }
 }

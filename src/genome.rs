@@ -128,12 +128,32 @@ impl Genome {
         let path = path.as_ref();
         let input = |e: anyhow::Error| Error::Input { path: path.into(), source: e };
         let mut r = mmft::open(path).map_err(input)?;
-        let mut b = Genome::default();
-        while let Some(rec) = r.next().map_err(input)? {
-            b.push(rec.id(), &rec.bases());
-        }
-        b.finish();
-        Ok(b)
+        // records are packed on a thread of their own while the next is
+        // read: one after the other, reading a bat genome (2 Gb) took 3 s
+        // and packing it 4 to 6 more
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, Vec<u8>)>(1);
+        std::thread::scope(|s| {
+            let packer = s.spawn(move || {
+                let mut b = Genome::default();
+                for (name, seq) in rx {
+                    b.push(&name, &seq);
+                }
+                b
+            });
+            let read: Result<()> = (|| {
+                while let Some(rec) = r.next().map_err(input)? {
+                    if tx.send((rec.id().to_vec(), rec.bases().into_owned())).is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            })();
+            drop(tx);
+            let mut b = packer.join().expect("packing a genome panicked");
+            read?;
+            b.finish();
+            Ok(b)
+        })
     }
 
     /// A genome from `(name, sequence)` pairs, in order. Names are cut at
@@ -255,6 +275,36 @@ impl Genome {
         (hi | lo) >> (64 - 2 * k)
     }
 
+    /// Where sequence `seq` starts among all the packed bases, for
+    /// [`Genome::kmer40_at`]: base `i` of the sequence is base
+    /// `packed_start(seq) + i` of them.
+    #[inline]
+    pub(crate) fn packed_start(&self, seq: usize) -> u64 {
+        32 * self.seqs[seq].word as u64
+    }
+
+    /// The 40 bases from base `at` of all the packed bases
+    /// ([`Genome::packed_start`]), two bits a base, first base highest: as
+    /// [`Genome::kmer`] gives them, from three words at most rather than
+    /// four reads. The 40 bases must be within one sequence.
+    #[inline]
+    pub(crate) fn kmer40_at(&self, at: u64) -> u128 {
+        let w = (at / 32) as usize;
+        let s = 2 * (at % 32) as u32;
+        let two = (self.words[w] as u128) << 64 | self.words[w + 1] as u128;
+        // from base 25 of word w on, the 40 run into the word after the
+        // next; bits past the 40th base (padding, or the next sequence's)
+        // are shifted out
+        let three = if s > 48 { (two << s) | (self.words[w + 2] >> (64 - s)) as u128 } else { two << s };
+        three >> 48
+    }
+
+    /// The word holding base `at` of all the packed bases, to prefetch.
+    #[inline]
+    pub(crate) fn packed_word(&self, at: u64) -> &u64 {
+        &self.words[(at / 32) as usize]
+    }
+
     /// Appends the two-bit codes of bases `start..end` of sequence `seq` to
     /// `out`.
     pub fn codes(&self, seq: usize, start: u64, end: u64, out: &mut Vec<u8>) {
@@ -335,11 +385,57 @@ impl Genome {
     }
 }
 
+/// Whether all of `c` is a, c, g or t, in either case: a test the
+/// compiler makes 32 bytes at once.
+#[inline]
+fn all_acgt(c: &[u8; 32]) -> bool {
+    c.iter().fold(true, |ok, &b| {
+        let l = b | 0x20;
+        ok & ((l == b'a') | (l == b'c') | (l == b'g') | (l == b't'))
+    })
+}
+
+/// Whether all of `c` is upper case A, C, G or T.
+#[inline]
+fn all_upper_acgt(c: &[u8; 16]) -> bool {
+    c.iter().fold(true, |ok, &b| ok & ((b == b'A') | (b == b'C') | (b == b'G') | (b == b'T')))
+}
+
+/// Whether all of `c` is lower case a, c, g or t.
+#[inline]
+fn all_lower_acgt(c: &[u8; 16]) -> bool {
+    c.iter().fold(true, |ok, &b| ok & ((b == b'a') | (b == b'c') | (b == b'g') | (b == b't')))
+}
+
+/// The packed word of 32 bases, all a, c, g or t in either case: their
+/// codes are bits 1 and 2 of each letter, the one xor the other (A 00,
+/// C 01, G 10, T 11), taken eight bases at a time.
+#[inline]
+fn pack_acgt(c: &[u8; 32]) -> u64 {
+    let mut w = 0u64;
+    for e in c.as_chunks::<8>().0 {
+        // the first base in the top byte
+        let x = u64::from_be_bytes(*e);
+        let x = ((x >> 1) ^ (x >> 2)) & 0x0303_0303_0303_0303;
+        // two bytes' codes into four bits, then four bytes' into eight,
+        // then eight into sixteen, the first base highest
+        let x = (x | (x >> 6)) & 0x000f_000f_000f_000f;
+        let x = (x | (x >> 12)) & 0x0000_00ff_0000_00ff;
+        let x = (x | (x >> 24)) & 0xffff;
+        w = (w << 16) | x;
+    }
+    w
+}
+
 /// Packs `seq` two bits a base onto the end of `words`, starting a new word.
 fn pack(seq: &[u8], words: &mut Vec<u64>) {
     words.reserve(seq.len().div_ceil(32));
     let (chunks, rest) = seq.as_chunks::<32>();
     for c in chunks {
+        if all_acgt(c) {
+            words.push(pack_acgt(c));
+            continue;
+        }
         let mut w = 0u64;
         for &b in c {
             w = (w << 2) | (CODE[b as usize] & 3) as u64;
@@ -361,10 +457,18 @@ fn find_runs(seq: &[u8], runs: &mut Vec<Run>, masked: &mut Vec<Range<u64>>) {
     let mut low: Option<u64> = None;
     let mut i = 0;
     while i < seq.len() {
-        // most of a genome is clean upper case: skip it 16 bytes at a time
-        if run.is_none() && low.is_none() {
-            while i + 16 <= seq.len() && seq[i..i + 16].iter().all(|&b| CODE[b as usize] < 4 && b < b'a') {
-                i += 16;
+        // most of a genome is clean upper case, and much of the rest
+        // (soft-masked repeats) clean lower case: skip them 16 bytes at a
+        // time
+        if run.is_none() {
+            if low.is_none() {
+                while i + 16 <= seq.len() && all_upper_acgt(seq[i..i + 16].try_into().expect("16 bytes")) {
+                    i += 16;
+                }
+            } else {
+                while i + 16 <= seq.len() && all_lower_acgt(seq[i..i + 16].try_into().expect("16 bytes")) {
+                    i += 16;
+                }
             }
             if i == seq.len() {
                 break;
@@ -481,6 +585,102 @@ pub(crate) mod tests {
         }
         pub(crate) fn below(&mut self, n: u64) -> u64 {
             self.next() % n
+        }
+    }
+
+    /// `MMAT_OPEN=FILE cargo test --release --lib genome::tests::open_speed -- --ignored --nocapture`:
+    /// the time to read FILE's records alone, and to read them into a
+    /// genome.
+    #[test]
+    #[ignore]
+    fn open_speed() {
+        let Ok(path) = std::env::var("MMAT_OPEN") else { return };
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            let mut r = mmft::open(&path).unwrap();
+            let (mut n, mut bases) = (0, 0);
+            while let Some(rec) = r.next().unwrap() {
+                n += 1;
+                bases += rec.bases().len();
+            }
+            let read = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            let g = Genome::open(&path).unwrap();
+            let open = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            let mut b = Genome::default();
+            let mut r = mmft::open(&path).unwrap();
+            let mut push = 0.0;
+            while let Some(rec) = r.next().unwrap() {
+                let s = rec.bases();
+                let t = std::time::Instant::now();
+                b.push(rec.id(), &s);
+                push += t.elapsed().as_secs_f64();
+            }
+            let t2 = std::time::Instant::now();
+            b.finish();
+            let fin = t2.elapsed().as_secs_f64();
+            let all = t.elapsed().as_secs_f64();
+            eprintln!(
+                "{n} records, {bases} bases: read {read:.2} s; open {open:.2} s ({} bases); read + push {all:.2} s, of which push {push:.2} s, finish {fin:.2} s",
+                g.total_len()
+            );
+        }
+    }
+
+    #[test]
+    fn packs_as_the_table_does() {
+        // every letter in either case, and runs of acgt (the fast path)
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut seq = Vec::new();
+        for i in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let b = if (i / 500) % 2 == 0 { b"ACGTacgt"[(x % 8) as usize] } else { (x >> 8) as u8 };
+            seq.push(b);
+        }
+        seq.extend(0..=255u8);
+        for start in [0, 1, 31, 32, 33, 100] {
+            let s = &seq[start..];
+            let mut got = Vec::new();
+            pack(s, &mut got);
+            let mut want = Vec::new();
+            for c in s.chunks(32) {
+                let w = c.iter().fold(0u64, |w, &b| (w << 2) | (CODE[b as usize] & 3) as u64);
+                want.push(w << (64 - 2 * c.len()));
+            }
+            assert_eq!(got, want, "from {start}");
+        }
+        for b in 0..=255u8 {
+            let c = [b; 32];
+            assert_eq!(all_acgt(&c), CODE[b as usize] < 4, "{b}");
+            assert_eq!(all_upper_acgt(&[b; 16]), CODE[b as usize] < 4 && b < b'a', "{b}");
+            assert_eq!(all_lower_acgt(&[b; 16]), CODE[b as usize] < 4 && b >= b'a', "{b}");
+        }
+    }
+
+    #[test]
+    fn kmer40_at_is_two_kmers_of_20() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut seqs = Vec::new();
+        for len in [40, 41, 63, 64, 65, 100, 1000, 40] {
+            let s: Vec<u8> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x >> 40) as usize % 4]
+                })
+                .collect();
+            seqs.push((format!("s{len}"), s));
+        }
+        let g = Genome::from_seqs(seqs.iter().map(|(n, s)| (n.as_bytes(), s.as_slice())));
+        for (i, (_, s)) in seqs.iter().enumerate() {
+            for pos in 0..=s.len() as u64 - 40 {
+                let want = (g.kmer(i, pos, 20) as u128) << 40 | g.kmer(i, pos + 20, 20) as u128;
+                assert_eq!(g.kmer40_at(g.packed_start(i) + pos), want, "seq {i} pos {pos}");
+            }
         }
     }
 

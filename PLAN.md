@@ -444,6 +444,71 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    over). Left alone: the seeds, 21.2 GB of the bats' temp files at 16 bytes each, would need each
    block sorted before its differences are small, which would cost about what it saves.
 
+11. The index scan, the 40-mers, loading and the end of a run (8 Dec 2026). After step 10 a profile
+   of the bats (job 354489) had the waves at 31% of the CPU, the sorts of the index parts and seed
+   buckets at 17%, reading each index entry's 40-mer at 10.5%, the seed merge at 13% and the index
+   scan at 11%. Most of the scan's time went on putting each position in one of the 4,096 parts'
+   blocks (53% of its samples on the store into the block, 20% on reading the block's last
+   position), and every run ended with 7 to 10 s between the PAF and the `-v` counts while the
+   kernel freed some 28 GB of unlinked temp files as they were closed. Eight changes, none to the
+   API or to what is aligned, each faster on the bats in the same job (EPYC nodes) with the sorted
+   PAF and `-v` counts unchanged. A scan thread puts its positions in a stage for each group of 64
+   parts (by first 3 bases; 256 positions a stage, 128 kB in all, which stays in cache) and hands a
+   full stage on to the group's 64 blocks at once: the scan took 19.3 s (113 s of user time) against
+   21.2 s (128 s) (job 358901, node-13-16, last of two rounds). The store's small blocks past the
+   memory limit (the scan's, about 2 kB each) wait with others of their bucket until there are
+   `limit / buckets / 2` bytes of them (4 to 64 kB) and go to the file in one write, and a bucket's
+   blocks that follow one another in the file are read back together, up to 1 MB at a time: in the
+   same job the scan took 16.8 s with 16 s of system time, not 37, and the tables 55 s of system
+   time, not 61. The syncmer test in the scan has no branch: each base writes its 12-mer at the end
+   of a list of 64, and only a syncmer moves the end on (`scan_contig_ref` keeps the old loop for
+   the test). Each index entry's 40-mer is read at a base number counted from the start of all the
+   packed bases, from two or three words rather than four reads through its sequence
+   (`Genome::kmer40_at`). Loading a genome skips clean lower-case stretches 16 bytes at a time as it
+   already skipped upper-case ones (the bats are 31 to 36% soft-masked: loading took 7.4 and 6.5 s,
+   not 9.1 and 8.8, job 366674), packs 32 bases at a time where all are a, c, g or t (from bits 1
+   and 2 of each letter), and packs each record on a second thread while the next is read:
+   `Genome::open` of the Vespertilio genome (1.93 Gb in 178 records) took 11.2 to 12.7 s before the
+   three and 4.2 to 5.7 s after (job 367726). And a store's 16 temp files are closed on as many
+   threads when it is dropped, so the end of a run takes 1.2 to 2.7 s, not 6.6 to 10. Four of them
+   were checked by leaving each out of the final build in turn (job 371615, node-13-22, two rounds):
+   without the 40-mer reader the tables' 40-mers took 150 and 167 thread-seconds, against 125 to 140
+   for the four builds with it; without the branch-free scan the scan's user time was 114 and 123 s,
+   against 105 to 113 and 98 to 120; and loading took 7.1 and 8.2 s without the second thread and
+   6.3 and 6.8 s without the 32-base packing, against 5.5 to 6.7 and 4.8 to 6.2 s with both (the
+   packing is the smallest gain). On napi the four are within the noise. Tried and left out:
+   transparent huge pages for the genome's packed words (the 40-mers' thread time fell from 141 to
+   136 s, job 358901, but on node-13-27 loading a genome took 47 and 112 s, not about 10, job
+   360456, the kernel compacting memory to find the pages); punching holes in the temp files as they
+   were read back (no end gap, but the bats' chains took 36 s of system time against 24 with the
+   files closed on threads instead, job 367415, and napi's tables 16.2 s against 11.5, job 364688);
+   a radix pass on the top byte before `sort_unstable` for the index parts (12 to 34% faster on
+   index-like keys in a benchmark, jobs 358825 and 358989, but the tables' sort took 208 and 196
+   thread-seconds against 188 and 192, job 366674), and an in-place one (no faster than
+   `sort_unstable`, job 358989); and reading the positions' varints eight bytes at a time without a
+   branch on their length (5.0 to 5.8 ns a position at any length, against 3.5 to 5.3 ns for the
+   byte loop at 2.0 bytes a position, 5.6 to 6.9 at 2.2 and 8.4 at 2.4, job 368731: about even on
+   the bats' 2.0 to 2.3). Checks: `scan_contig_finds_what_it_did_one_at_a_time` compares the scan
+   with the old one on many lengths and starts, runs of one base among them;
+   `packs_as_the_table_does` every byte value from several starts; `kmer40_at_is_two_kmers_of_20`
+   every start in sequences of 40 to 1,000 bases; the store's tests waiting blocks, flushes, blocks
+   read back in runs and differences of 1 to 10 bytes; all tests pass in release and debug builds,
+   and clippy is clean. End to end (job 368944, node-13-22, `bench/speed_ab.sh ab`: FastGA once,
+   then 9e95f52 and this build in turn, twice), the sorted PAFs and `-v` counts are 9e95f52's, so
+   FastGA's, on all four pairs. mmat took 33 and 48 s on napi against 38 and 40 (FastGA 145), 29 s
+   on pieris against 32 and 33 (161), 53 and 54 s on napiself against 54 and 57 (179), and 172 s on
+   the bats against 197 and 255 (664). Job 371615 ran on the same node at the same time, the likely
+   cause of the slowest runs: this build's second on napi and 9e95f52's second on the bats, whose
+   chains' threads sat idle (the bats' chains took 132 s for 577 s of user time), and FastGA on the
+   bats (509 to 582 s in steps 9 and 10). In job 371615, 9e95f52 took 200 and 174 s on the bats and
+   this build 172 and 170, and on napi 40.0 and 39.7 s against 35.7 and 35.9. On the bats the index
+   scan takes 15 to 17 s (20 to 23), loading 5 to 6 s (13), and the tables and chains are as they
+   were within the noise. Peak memory rose by 0.1 to 0.15 GB: 4.44 to 4.57 GB on the bats (9e95f52
+   4.32 to 4.48, FastGA 4.79), 1.46 to 1.54 on napi (1.40 to 1.43), 1.47 to 1.48 on napiself (1.33
+   to 1.34) and 1.41 to 1.48 on pieris (1.33 to 1.36). The waiting blocks, up to half of a store's
+   limit, raise the scan's peak (the bats 2.46 GB against 2.19, napi 0.74 against 0.58), and on the
+   butterflies the rise carries into the later phases.
+
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;
 jobs 93721-93723, 95591-95592, 97411-97412). The waves (forward_wave and reverse_wave) are 76 to

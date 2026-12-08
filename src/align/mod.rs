@@ -455,6 +455,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             store.put(bi, &mut s)?;
         }
     }
+    store.flush()?;
     let selfish = sb.is_none();
     let a_max = sa.longest as i64;
     let b_max = other.longest as i64;
