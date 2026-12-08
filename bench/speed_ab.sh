@@ -1,12 +1,13 @@
 #!/bin/bash
-# The speed of one mmat build against another, with the output unchanged (PLAN.md stage 3, step 9).
+# The speed of one mmat build against another, with the output unchanged (PLAN.md stage 3, steps 9, 10).
 #
-#   bq -n 8 -m 16G -t 4h -J ab -- bash speed_ab.sh ab OUT BASE NEW CASE...
+#   bq -n 16 -m 16G -t 4h -J ab -B '-R select[model==EPYC7713]' -- bash speed_ab.sh ab OUT BASE NEW CASE...
 #       for each case (napi pieris napiself bats, as fastga_e2e.sh), on one node and on copies of
 #       the genomes in node-local temp space: FastGA once (FG=0 leaves it out), then BASE, NEW,
 #       BASE, NEW (align -v -t 8, MMAT_TIMES=1). Wall, user and system seconds, peak kB and minor
 #       faults of each run in OUT/CASE.times, with whether NEW's sorted PAF is BASE's; each build's
-#       last log (its phases) in OUT/CASE.{base,new}.err.
+#       last log (its phases) in OUT/CASE.{base,new}.err. An EPYC node, and 16 slots for the 8
+#       threads: on the Intel nodes one build's wall times were 40% apart within a job.
 #   bq -m 3G -t 1h -J counters -- bash speed_ab.sh counters OUT FASTA BIN...
 #       hardware counters of each BIN aligning FASTA with itself at one thread (perf stat: cycles,
 #       instructions, branches, branch misses, L1 data misses), in turn, a line each in OUT. PLAN.md

@@ -5,8 +5,8 @@
 //! order depends on its threads, FG-12; mmat's is FastGA's at one thread);
 //! [`counts`] gives the numbers FastGA's `-v` prints. FastGA builds
 //! an index of each genome on disk (GIXmake); mmat builds the same index in
-//! 1,024 parts by first 5 bases, kept in memory up to a limit (`--memory`) and
-//! beyond it in a temp file, and sorts and merges a part at a time:
+//! 4,096 parts by first 6 bases, kept in memory up to a limit (`--memory`) and
+//! beyond it in temp files, and sorts and merges a part at a time:
 //!
 //! 1. **Contigs.** Each sequence is split at every N; other letters that
 //!    are not a, c, g or t count as a.
@@ -57,7 +57,7 @@ use contig::{Contig, contigs};
 use index::{Packing, scan_index, table};
 use seeds::SelfRaw;
 use spec::Spec;
-use store::Store;
+use store::{Block, Store};
 
 /// Settings for aligning two genomes. Each is the FastGA option named.
 #[derive(Clone, Debug)]
@@ -77,7 +77,7 @@ pub struct AlignOptions {
     /// quarter of a byte per base), one and a half times this, and some
     /// 64 MB per thread.
     pub memory: u64,
-    /// Where the temp file goes; `None` for `$TMPDIR` (`-P`).
+    /// Where the temp files go; `None` for `$TMPDIR` (`-P`).
     pub temp_dir: Option<PathBuf>,
     /// For testing: a file for a line per hit and per local alignment, as
     /// the instrumented FastGA of `bench/fastga_calls.sh` writes them.
@@ -109,9 +109,9 @@ pub struct Counts {
     /// The sum of their lengths on the first genome ("ave len" is this over
     /// `live`).
     pub cover: u64,
-    /// Seeds that went to the temp file.
+    /// Seeds that went to the temp files.
     pub seeds_spilled: u64,
-    /// Index entries that went to the temp file.
+    /// Index entries that went to the temp files.
     pub entries_spilled: u64,
     /// pairs of a genome with itself searched again, in FastGA's order,
     /// because their answers depended on the pairs before them
@@ -234,10 +234,12 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
     };
     let store = Store::<Placed>::new("seeds", 2 * nb, half, &dir);
     // each thread's seeds on their way to the store, by bucket
-    let pending: Vec<Mutex<Vec<Vec<Placed>>>> = (0..threads).map(|_| Mutex::new(vec![Vec::new(); 2 * nb])).collect();
+    let pending: Vec<Mutex<Vec<Block<Placed>>>> =
+        (0..threads).map(|_| Mutex::new((0..2 * nb).map(|_| Block::with_capacity(0)).collect())).collect();
 
     let mut n = Counts { index_b: sb.as_ref().map(|_| IndexCounts::default()), ..Default::default() };
     n.entries_spilled = sa.parts.spilled() + sb.as_ref().map_or(0, |s| s.parts.spilled());
+    let entry_bytes = sa.parts.spilled_bytes() + sb.as_ref().map_or(0, |s| s.parts.spilled_bytes());
     let mut raw = SelfRaw::new();
     // each part on one thread, as many at once as half the budget holds
     // (as index entries of 16 bytes)
@@ -287,7 +289,7 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
                 let bi = bucket(comp, s);
                 seeds[bi].push(s);
                 if seeds[bi].len() >= FLUSH
-                    && let Err(e) = store.put(bi, std::mem::replace(&mut seeds[bi], Vec::with_capacity(FLUSH)))
+                    && let Err(e) = store.put(bi, &mut seeds[bi])
                 {
                     failed.get_or_insert(e);
                 }
@@ -321,8 +323,8 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
         },
     )?;
     for p in pending {
-        for (bi, s) in p.into_inner().unwrap().into_iter().enumerate() {
-            store.put(bi, s)?;
+        for (bi, mut s) in p.into_inner().unwrap().into_iter().enumerate() {
+            store.put(bi, &mut s)?;
         }
     }
     let selfish = sb.is_none();
@@ -335,8 +337,9 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
         s.contigs
     });
     clock.lap(&format!(
-        "tables and merge ({} index entries spilled; thread-seconds: 40-mers {:.1}, sort {:.1}, merge {:.1})",
+        "tables and merge ({} index entries spilled, {:.2} GB; thread-seconds: 40-mers {:.1}, sort {:.1}, merge {:.1})",
         n.entries_spilled,
+        entry_bytes as f64 / 1e9,
         spent[0].as_secs_f64(),
         spent[1].as_secs_f64(),
         spent[2].as_secs_f64()
@@ -504,8 +507,14 @@ fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, paf: Option<&mut dyn
         f.flush()?;
     }
     clock.lap(&format!(
-        "chains ({} seeds spilled; duplicates: {} with the same start or end ({} FG-09), {} fused, {} boxed in, {} FG-10)",
-        n.seeds_spilled, events.same, events.fg09, events.fused, events.boxed, events.fg10
+        "chains ({} seeds spilled, {:.2} GB; duplicates: {} with the same start or end ({} FG-09), {} fused, {} boxed in, {} FG-10)",
+        n.seeds_spilled,
+        store.spilled_bytes() as f64 / 1e9,
+        events.same,
+        events.fg09,
+        events.fused,
+        events.boxed,
+        events.fg10
     ));
     if let Some(out) = paf {
         // FastGA's order at one thread (SORT_MAP in la_sort, FastGA.c 2992):
@@ -619,11 +628,35 @@ fn report_chain_times(buckets: &mut [BucketTime], pairs: &mut [PairTime], wall: 
 struct Clock {
     on: bool,
     last: Instant,
+    /// the process's CPU and page faults at the last lap
+    usage: Usage,
+}
+
+/// User and system seconds and minor page faults of the whole process so
+/// far, from `/proc/self/stat` (zero where that cannot be read).
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    user: f64,
+    sys: f64,
+    faults: u64,
+}
+
+impl Usage {
+    fn now() -> Usage {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        // the fields after the command's name, which is in parentheses:
+        // minflt is the 8th of them, utime and stime the 12th and 13th, in
+        // ticks of 1/100 s
+        let f: Vec<&str> = stat.rsplit_once(')').map_or("", |x| x.1).split_whitespace().collect();
+        let num = |i: usize| f.get(i).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        Usage { user: num(11) as f64 / 100.0, sys: num(12) as f64 / 100.0, faults: num(7) }
+    }
 }
 
 impl Clock {
     fn new() -> Clock {
-        Clock { on: std::env::var_os("MMAT_TIMES").is_some(), last: Instant::now() }
+        let on = std::env::var_os("MMAT_TIMES").is_some();
+        Clock { on, last: Instant::now(), usage: if on { Usage::now() } else { Usage::default() } }
     }
 
     fn lap(&mut self, what: &str) {
@@ -632,14 +665,22 @@ impl Clock {
         self.last = Instant::now();
     }
 
-    fn note(&self, what: &str, d: Duration) {
+    fn note(&mut self, what: &str, d: Duration) {
         if self.on {
             // the peak resident memory so far
             let peak = std::fs::read_to_string("/proc/self/status")
                 .ok()
                 .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(|l| l[6..].trim().to_string()))
                 .unwrap_or_default();
-            eprintln!("mmat: {what}: {:.1} s (peak {peak})", d.as_secs_f64());
+            let u = Usage::now();
+            let (was, d_user) = (self.usage, u.user - self.usage.user);
+            self.usage = u;
+            eprintln!(
+                "mmat: {what}: {:.1} s (peak {peak}; user {d_user:.1} s, sys {:.1} s, {} minor faults)",
+                d.as_secs_f64(),
+                u.sys - was.sys,
+                u.faults - was.faults
+            );
         }
     }
 }

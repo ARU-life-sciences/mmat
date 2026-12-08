@@ -3,15 +3,17 @@
 //! or more times dropped.
 //!
 //! As FastGA does, mmat scans each genome once and keeps the index in
-//! parts by first 5-mer ([`PARTS`] of them), in memory up to a limit and beyond
-//! it in a temp file; each part is then sorted on its own. A part holds
-//! positions only (6 bytes each in the file), and its 40-mers are read
-//! from the genome again when it is sorted.
+//! parts by first 6-mer ([`PARTS`] of them), in memory up to a limit and beyond
+//! it in temp files; each part is then sorted on its own. A part holds
+//! positions only (about two bytes each, as the differences between them),
+//! and its 40-mers are read from the genome again when it is sorted.
+//! FastGA's parts are by first 5-mer; smaller ones let more be sorted at
+//! once in the same memory, and give the same index.
 
 use std::ops::Range;
 
 use super::contig::Contig;
-use super::store::Store;
+use super::store::{Block, Store};
 use crate::mem::prefetch;
 use crate::{Genome, Result, par};
 
@@ -26,15 +28,15 @@ const SOFF: u64 = 4;
 /// (GIXmake's `KM4`).
 const KM4: u64 = KMER - 8;
 
-/// The index is in parts by the first 5 bases of each 40-mer. The seeds
+/// The index is in parts by the first 6 bases of each 40-mer. The seeds
 /// of a 40-mer come from 40-mers sharing at least its first 12 bases, so
 /// they are always in the same part.
-pub(crate) const PARTS: usize = 1 << 10;
+pub(crate) const PARTS: usize = 1 << 12;
 
-/// The part of an index entry: its first 5 bases.
+/// The part of an index entry: its first 6 bases.
 #[cfg(test)]
 fn part_of(entry: u128) -> usize {
-    (entry >> (48 + 70)) as usize
+    (entry >> (48 + 68)) as usize
 }
 
 /// GIXmake's `hash`: a shuffle of the 256 4-mers, used to order s-mers.
@@ -147,11 +149,11 @@ fn stretches(contigs: &[Contig], stretch: u64) -> Vec<Vec<Span>> {
 }
 
 /// A thread hands the positions of a part to the store this many at a
-/// time.
-const FLUSH: usize = 1 << 12;
+/// time (some 5 kB).
+const FLUSH: usize = 1 << 11;
 
 /// Scans a genome on all threads and puts the positions of its index
-/// entries (`pack`) in `parts`, [`PARTS`] buckets by the first 5 bases of
+/// entries (`pack`) in `parts`, [`PARTS`] buckets by the first 6 bases of
 /// each 40-mer.
 pub(crate) fn scan_index(g: &Genome, contigs: &[Contig], pack: Packing, threads: usize, parts: &Store<u64>) -> Result<()> {
     scan_index_in(g, contigs, pack, threads, parts, STRETCH)
@@ -172,7 +174,7 @@ fn scan_index_in(
         threads,
         window,
         items.into_iter(),
-        || (0..PARTS).map(|_| Vec::with_capacity(FLUSH)).collect::<Vec<Vec<u64>>>(),
+        || (0..PARTS).map(|_| Block::with_capacity(2 * FLUSH)).collect::<Vec<Block<u64>>>(),
         |bufs, spans| {
             let mut failed = None;
             for sp in &spans {
@@ -185,7 +187,7 @@ fn scan_index_in(
                     let buf = &mut bufs[b as usize];
                     buf.push(x);
                     if buf.len() >= FLUSH
-                        && let Err(e) = parts.put(b as usize, std::mem::replace(buf, Vec::with_capacity(FLUSH)))
+                        && let Err(e) = parts.put(b as usize, buf)
                     {
                         failed.get_or_insert(e);
                     }
@@ -204,9 +206,7 @@ fn scan_index_in(
             }
             // the rest, so that nothing stays behind in a thread
             for (b, buf) in bufs.iter_mut().enumerate() {
-                if !buf.is_empty() {
-                    parts.put(b, std::mem::replace(buf, Vec::with_capacity(FLUSH)))?;
-                }
+                parts.put(b, buf)?;
             }
             Ok(())
         },
@@ -248,7 +248,7 @@ pub(crate) fn entries(g: &Genome, contigs: &[Contig], pack: Packing, parts: &Sto
 /// Finds the syncmers starting at `lo` or after in a contig of `len`
 /// bases (its two-bit codes from `lo` in `codes`), as GIXmake's
 /// `scan_thread` does, and calls `hit(start, forward, reverse)` for each:
-/// `forward` and `reverse` are the first 5 bases of its 40-mers on each
+/// `forward` and `reverse` are the first 6 bases of its 40-mers on each
 /// strand (their parts), where the contig has room for them.
 ///
 /// An s-mer's order value is the smaller of two hashes: of its two 4-mers,
@@ -289,12 +289,16 @@ pub(crate) fn scan_contig(
             continue;
         }
         let j = i - SOFF;
-        // forward: bases j..j+4, then j+4 (the last of the s-mer at j+1);
-        // reverse: the complements of j+11 down to j+8, then of j+7 (the
-        // last of the s-mer's first 4-mer)
-        let fwd = (j + KMER <= len)
-            .then(|| (first[(j & 7) as usize] as u16) << 2 | (first[((j + 1) & 7) as usize] & 3) as u16);
-        let rev = (i >= KM4).then(|| (RC4[lo8] as u16) << 2 | (3 - (hi & 3)) as u16);
+        // forward: bases j..j+4, then j+4 and j+5 (the last of the 4-mers
+        // at j+1 and j+2); reverse: the complements of j+11 down to j+8,
+        // then of j+7 and j+6 (the s-mer's first 4-mer from its end)
+        let fwd = (j + KMER <= len).then(|| {
+            (first[(j & 7) as usize] as u16) << 4
+                | ((first[((j + 1) & 7) as usize] & 3) as u16) << 2
+                | (first[((j + 2) & 7) as usize] & 3) as u16
+        });
+        let rev = (i >= KM4)
+            .then(|| (RC4[lo8] as u16) << 4 | ((3 - (hi & 3)) as u16) << 2 | (3 - ((hi >> 2) & 3)) as u16);
         hit(j, fwd, rev);
     }
 }
@@ -474,7 +478,7 @@ mod tests {
         assert!(p.post(0, 5, false) < p.post(0, 5, true) && p.post(0, 999, true) < p.post(1, 0, false));
     }
 
-    /// Each position goes to the part of its 40-mer's first 5 bases
+    /// Each position goes to the part of its 40-mer's first 6 bases
     /// (forward from the syncmer, or reversed from 40 bases before its
     /// end), and stretches of work find what one scan of each contig does.
     #[test]

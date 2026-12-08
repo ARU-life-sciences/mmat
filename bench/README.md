@@ -235,10 +235,14 @@ seconds, peak memory and minor faults to `OUT/CASE.times`, and whether NEW's sor
 of ilPieNapi1.2 (`mmft extract GCA_905475465.2.fa.gz FR997694.1`). Agentic1 has no hardware
 counters, the EPYC nodes do. Cycles vary with the node and with what shares it (by up to 25% within
 one job), and the same build took 240 s on bats on one node and 378 s on another; instructions and
-branch misses do not vary. So compare builds only within a job, in turn:
+branch misses do not vary. So compare builds only within a job, in turn. The farm's Intel nodes
+(64 CPUs) gave wall times 40% apart for the same build in one job, so ask for an EPYC node, and for
+16 slots for the 8 threads; the temp files' cost also depends on the node, so read the user and
+system seconds that `MMAT_TIMES` gives for each phase as well as the wall times:
 
 ```sh
-bq -n 8 -m 16G -t 4h -J ab -- bash $PWD/snap/speed_ab.sh ab $PWD/ab_x $PWD/mmat-base $PWD/mmat-new napi pieris napiself bats
+bq -n 16 -m 16G -t 4h -J ab -B '-R select[model==EPYC7713]' -- \
+   bash $PWD/snap/speed_ab.sh ab $PWD/ab_x $PWD/mmat-base $PWD/mmat-new napi pieris napiself bats
 bq -m 3G -t 1h -J counters -- bash $PWD/snap/speed_ab.sh counters $PWD/counters_x.txt chr1.fa mmat-a mmat-b mmat-a mmat-b
 ```
 

@@ -31,7 +31,7 @@ One pure-Rust library and one command, `mmat`, for two jobs:
 | 1 | Core: `Genome`, `Alignment`/`Cigar`/`Hit`, PAF and BLAST writers, ordered parallel driver, command skeleton | round trips; same output at any `-t` | **done** (5 Dec 2026) |
 | 4 | Search: query seed tables, two-hit, X-drop, e-values; `search`, `place` | ≥ 1,964 of 2,000 pieces; same best place ≥ 99%; e-values within 2x; poa's ≥ 132 of 143; ≥ 10x faster than dc-megablast | **gate met** (5 Dec 2026); search identical to blastn, all lines (6 Dec) |
 | 2 | Genome seeds: syncmer tables in memory in parts, adaptive merge, chains | seed and chain counts = `FastGA -v` | **gate met** (6 Dec 2026): all counts equal on four genome pairs and the test fixtures; speed and memory still short of stage 3's targets |
-| 3 | FastGA's aligner, tracepoints, PAF and PSL; `align`, `compat` | sorted PAF = FastGA's on all pairs; fuzzing clean; ≥ 2x faster | steps 1-7 done (7 Dec 2026): sorted PAF = FastGA's on all pairs tried; 1.5 to 2x faster, but 3x slower on a genome with itself |
+| 3 | FastGA's aligner, tracepoints, PAF and PSL; `align`, `compat` | sorted PAF = FastGA's on all pairs; fuzzing clean; ≥ 2x faster | **gate met** (8 Dec 2026, steps 1-10): sorted PAF and `-v` counts = FastGA's on all four pairs; wave fuzzing clean; 2.5 to 4.3x faster at 8 threads. `compat` and PSL not written |
 | 5 | `index`, SAM/CRAM through mmst, docs, release | relcheck | |
 
 ## Stage 1: what was built, and choices made
@@ -412,6 +412,36 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    against 178) and 2.2x on the bats (261 to 263 s against 582). Against the committed build it is
    1.4 to 1.9 times as fast. The bats' chains took 81 s against 185, so their index scan and tables
    (47 and 114 s, with about 4.7 threads busy in the tables) are now most of their time.
+
+10. The index and seeds' temp files, and smaller parts (8 Dec 2026). With step 9 the bats' index
+   scan and tables were most of their time, and they were waiting on the temp files: on a busy node
+   (job 315339) the scan took 71 s with 94 s of user time and 107 s of system time, and in the
+   tables the threads were inside a part for 984 seconds between them but on a CPU for 510.
+   (`MMAT_TIMES` now gives each phase's user and system seconds and page faults, and the bytes
+   written to the temp files.) glibc's transparent huge pages cut the page faults from 26 to 7
+   million but not the system time (275 s against 248 s), and keeping freed memory raised the peak
+   to 5.3 GB; so the cost was the files, and three changes went at it. The store keeps each block
+   encoded, in memory as in the file: index positions as the differences between them, 2.0 to 2.3
+   bytes each where they were 6 (the bats' 3.1 billion spilled positions take 7.0 GB, not 18.7), and
+   seeds as their 16 bytes; a thread keeps its block's memory when it hands the block over. The
+   index is in 4,096 parts by first 6 bases, not FastGA's 1,024 by 5 (the seeds of a 40-mer come
+   from 40-mers sharing its first 12 bases, and the self merge's ring counts from its 12-base
+   panel, so the parts give the same seeds): the bats' largest part is 159 MB, not 321, 26 parts
+   are over a thread's share of the memory, not 337, and the tables keep 7.6 threads busy, not
+   4.8. And each store's temp data goes to 16 files by bucket, not one: the kernel takes writes to
+   one file one at a time, and the threads waiting showed as system time (job 325346, one node:
+   the bats' scan 38 s with 195 s of system time, then 20 s with 43; napi's whole run 56 to 61 s
+   of system time, then 23 to 24). End to end (job 329100, node-14-10, `bench/speed_ab.sh ab`:
+   FastGA once, then 4d74da3 and this build in turn, twice), the sorted PAFs and `-v` counts are
+   4d74da3's, so FastGA's, on all four pairs, and mmat is faster than FastGA by 3.5x on napi (33 s
+   against 116), 3.9 to 4.3x on pieris (24 to 27 s against 105), 2.5 to 2.8x on napiself (54 to 60
+   s against 152) and 2.8x on the bats (179 s against 509); against 4d74da3, 1.1 to 1.2 times as
+   fast on napi and pieris, the same on napiself within this node's noise (54 and 60 s against 58
+   and 55), and 1.4 on the bats, whose index scan took 20 s (42), tables 69 s (113) and chains 71
+   s (78). Peak memory rose a little: 4.42 to 4.46 GB on the bats (4d74da3 4.21 to
+   4.25, FastGA 4.79) and 1.37 GB on napi (1.29 to 1.32; FastGA 1.00, which mmat was already
+   over). Left alone: the seeds, 21.2 GB of the bats' temp files at 16 bytes each, would need each
+   block sorted before its differences are small, which would cost about what it saves.
 
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;
