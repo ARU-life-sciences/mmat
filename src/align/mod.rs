@@ -147,7 +147,7 @@ pub(crate) struct Diag {
 /// `target` in the second (or the first again, aligned with itself), with
 /// `reverse` set when the query aligns with the target's reverse strand,
 /// as in PAF and [`Alignment`](crate::Alignment).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct GenomeAlignment {
     /// Where it is in the first genome.

@@ -27,6 +27,7 @@ use crate::{Alignment, Cigar, Error, Genome, Result};
 /// Whether and how a [`Writer`] adds each alignment's path as a `cg:Z:`
 /// tag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CigarTag {
     /// No CIGAR (FastGA's `-paf`).
     #[default]

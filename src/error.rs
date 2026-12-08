@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 /// Everything that can go wrong in mmat, with the file or value at fault.
+/// More kinds may come, so a `match` needs a `_` arm.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// An operating-system error on a file.
     #[error("{}: {source}", path.display())]

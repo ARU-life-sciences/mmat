@@ -28,10 +28,12 @@
 //! `-pafm`), and blastn's other tasks. The repository's `PLAN.md` has the
 //! stages and their results.
 //!
-//! Options structs ([`align::AlignOptions`], [`search::SearchOptions`])
-//! and the structs of counts and placements are `#[non_exhaustive]`, so
-//! that settings and figures can be added without breaking callers: start
-//! from `Default::default()` and set fields.
+//! Options structs ([`align::AlignOptions`], [`search::SearchOptions`]),
+//! the structs of counts, placements and genome alignments, and the
+//! [`Error`], [`search::Task`] and [`paf::CigarTag`] enums are
+//! `#[non_exhaustive]`, so that settings, figures and kinds can be added
+//! without breaking callers: start options from `Default::default()` and
+//! set fields, and give a `match` a `_` arm.
 //!
 //! ## Genomes
 //!
@@ -93,7 +95,9 @@
 //!   ([`Alignment::cmp_position`]), hits by query in input order and then
 //!   by e-value. Output is byte-identical whatever the thread count.
 //! - **Errors.** One [`Error`], naming the file or value at fault. The
-//!   library prints nothing.
+//!   library prints nothing, unless `MMAT_TIMES` is set in the
+//!   environment: then [`align`] writes each phase's time, CPU and memory
+//!   to stderr.
 //! - **Features.** `cli` (default) builds the `mmat` command with clap. The
 //!   library alone, with `default-features = false`, depends on mmft,
 //!   thiserror and anyhow.
