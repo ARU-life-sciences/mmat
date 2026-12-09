@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (Kingella)
+
+FastGA's other outputs, blastn's other tasks, SAM and CRAM, and a saved genome index.
 
 - `mmat align -F pafx|pafm|psl` writes FastGA 1.2's `-pafx`, `-pafm` and `-psl`: on four genome
   pairs the same lines as FastGA's once sorted, 2.3 to 4.5 times faster than FastGA and its
