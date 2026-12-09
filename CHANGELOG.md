@@ -12,7 +12,11 @@
   3.40 GB on two bats (was 4.55; FastGA 4.79), at the same speed.
 - `mmat search --task blastn` and `--task blastn-short` (and `mmat place --task`) give blastn
   2.16.0's output for those tasks, with each task's defaults. Library: `search::Task::{Blastn,
-  BlastnShort}`, `Task::ALL`, `Task::name`, `SearchOptions::for_task`.
+  BlastnShort, Megablast}`, `Task::ALL`, `Task::name`, `SearchOptions::for_task`.
+- `mmat search --task megablast` and `mmat place --task megablast`: blastn's default task,
+  byte-identical to BLAST+ 2.16.0's `-task megablast` (words of 28, the greedy gapped extension,
+  every alignment rescored for ambiguity codes), 0:12 against blastn's 0:56 at 16 threads.
+  blastn-short is about 14% faster than before, with the same output.
 - Fixed: with queries rich in tandem repeats `mmat search` could differ from blastn by a line or
   two; it now keeps an alignment that shares an end with a better one out of the containment test,
   as BLAST's interval tree does. Also as blastn: preliminary alignments whose e-value misses `-e`
