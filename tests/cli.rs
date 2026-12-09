@@ -173,9 +173,10 @@ fn errors_name_what_is_wrong() {
     assert!(!o.status.success());
     let e = String::from_utf8_lossy(&o.stderr);
     assert!(e.starts_with("mmat: ") && e.contains("missing.fa"), "{e}");
-    let o = run(&["search", "--task", "megablast", &q, &g]);
+    let o = run(&["index", "--task", "megablast", "-o", s.path("mega.mmat").to_str().unwrap(), &g]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("not written yet"));
+    assert!(!s.path("mega.mmat").exists());
     let o = run(&["search", "--task", "tblastx", &q, &g]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("blastn's tasks here are"));

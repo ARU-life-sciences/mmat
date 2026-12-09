@@ -7,8 +7,8 @@ and placing pieces of sequence in a genome with e-values as blastn does (without
 Five commands:
 
 - `mmat search QUERIES GENOME`: blastn `-task dc-megablast -outfmt 6`, without `makeblastdb`, reading
-  the genome as it is (FASTA, gzip, BGZF, zstd); `--task blastn` and `--task blastn-short` do what
-  those tasks of blastn do. On 2,000 1-kb pieces against a 319 Mb butterfly
+  the genome as it is (FASTA, gzip, BGZF, zstd); `--task megablast` (blastn's default), `--task
+  blastn` and `--task blastn-short` do what those tasks of blastn do. On 2,000 1-kb pieces against a 319 Mb butterfly
   genome its output is byte-identical to blastn 2.16.0's (4.26 million lines), in about a third of
   the time. `--format sam` writes blastn's SAM (`-outfmt '17 SQ SR'`), byte-identical too apart
   from the `@PG` line, and `--format cram` the same records as CRAM, with the genome as reference.
@@ -36,7 +36,7 @@ Five commands:
   with the index given in place of the genome, which skips checking it against the genome), and
   through the library 0.09 s rather than 2.4 s (median, one thread).
 
-Not written yet: FastGA's `.1aln` output, and blastn's megablast task. `mmat --help` maps FastGA
+Not written yet: FastGA's `.1aln` output. `mmat --help` maps FastGA
 and blastn command lines to mmat's, and `mmat COMMAND --help` describes each output column by
 column.
 

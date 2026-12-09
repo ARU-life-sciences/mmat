@@ -204,7 +204,7 @@ struct SearchArgs {
     /// The genome to look in
     genome: PathBuf,
     /// blastn's task, for its seeds, scores and defaults: dc-megablast,
-    /// blastn or blastn-short (megablast is not written yet)
+    /// megablast, blastn or blastn-short
     #[arg(long, default_value = "dc-megablast", value_parser = parse_task)]
     task: Task,
     /// Report hits with e-values up to this [default: 10; 1000 for
@@ -232,8 +232,8 @@ struct PlaceArgs {
     queries: PathBuf,
     /// The genome to place them in
     genome: PathBuf,
-    /// blastn's task, for its seeds and scores: dc-megablast, blastn or
-    /// blastn-short (megablast is not written yet)
+    /// blastn's task, for its seeds and scores: dc-megablast, megablast,
+    /// blastn or blastn-short
     #[arg(long, default_value = "dc-megablast", value_parser = parse_task)]
     task: Task,
     /// Count only hits with e-values up to this

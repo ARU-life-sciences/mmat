@@ -51,28 +51,43 @@ pub(crate) struct Ungapped {
 /// (from the word's first letter), each until the score falls more than `x`
 /// below the best; to the right, also once it would turn negative.
 pub(crate) fn ungapped(q: &[u8], s: &[u8], qo: usize, so: usize, m: &Matrix, x: i32) -> Ungapped {
+    ungapped_from(q, s, qo, so, m, x, 0)
+}
+
+/// [`ungapped`] when the first `known` letters from `q[qo]`, `s[so]` are
+/// known to be the same a, c, g or t in both (a contiguous word hit's):
+/// each adds the match score, as the loop would. The loops mask each
+/// letter with 15, which changes none (every code is below 16) but spares
+/// the matrix's bounds checks; most extensions are of random word hits and
+/// end within a few letters, so these few instructions are much of
+/// blastn-short's time.
+#[inline]
+pub(crate) fn ungapped_from(q: &[u8], s: &[u8], qo: usize, so: usize, m: &Matrix, x: i32, known: usize) -> Ungapped {
     let xneg = -x;
     let mut score = 0;
     let mut sum = 0;
     let mut q_beg = qo;
-    for k in 1..=qo.min(so) {
-        sum += m[q[qo - k] as usize][s[so - k] as usize];
+    for (k, (&a, &b)) in q[..qo].iter().rev().zip(s[..so].iter().rev()).enumerate() {
+        sum += m[(a & 15) as usize][(b & 15) as usize];
         if sum > 0 {
-            q_beg = qo - k;
+            q_beg = qo - 1 - k;
             score += sum;
             sum = 0;
         } else if sum < xneg {
             break;
         }
     }
-    let avail = (q.len() - qo).min(s.len() - so);
-    let mut q_end = qo;
-    sum = 0;
+    let mut q_end = qo + known;
     let mut x_cur = xneg;
-    for k in 0..avail {
-        sum += m[q[qo + k] as usize][s[so + k] as usize];
+    if known > 0 {
+        score += known as i32 * m[0][0];
+        x_cur = (-score).max(xneg);
+    }
+    sum = 0;
+    for (k, (&a, &b)) in q[q_end..].iter().zip(&s[so + known..]).enumerate() {
+        sum += m[(a & 15) as usize][(b & 15) as usize];
         if sum > 0 {
-            q_end = qo + k + 1;
+            q_end = qo + known + k + 1;
             score += sum;
             x_cur = (-score).max(xneg);
             sum = 0;
@@ -866,6 +881,77 @@ mod tests {
         let s = codes("CCCCCACGTACGTACGTACGTACGTAAAAA");
         let u = ungapped(&q, &s, 10, 10, &sc.m, 22);
         assert_eq!((u.q, u.s, u.len, u.score), (5, 5, 20, 40));
+    }
+
+    /// The ungapped extension as BLAST writes it, letter by letter, for
+    /// [`ungapped_from_is_blasts_loop`].
+    fn ungapped_reference(q: &[u8], s: &[u8], qo: usize, so: usize, m: &Matrix, x: i32) -> Ungapped {
+        let xneg = -x;
+        let (mut score, mut sum, mut q_beg) = (0, 0, qo);
+        for k in 1..=qo.min(so) {
+            sum += m[q[qo - k] as usize][s[so - k] as usize];
+            if sum > 0 {
+                q_beg = qo - k;
+                score += sum;
+                sum = 0;
+            } else if sum < xneg {
+                break;
+            }
+        }
+        let (mut q_end, mut x_cur) = (qo, xneg);
+        sum = 0;
+        for k in 0..(q.len() - qo).min(s.len() - so) {
+            sum += m[q[qo + k] as usize][s[so + k] as usize];
+            if sum > 0 {
+                q_end = qo + k + 1;
+                score += sum;
+                x_cur = (-score).max(xneg);
+                sum = 0;
+            } else if sum < x_cur {
+                break;
+            }
+        }
+        Ungapped { q: q_beg, s: so - (qo - q_beg), len: q_end - q_beg, score }
+    }
+
+    /// [`ungapped_from`] gives what BLAST's loop gives, on random letters
+    /// (all 16 codes in some cases, the sentinel among them) with runs of
+    /// matches at the start, and with the start's matching a, c, g or t
+    /// given as known.
+    #[test]
+    fn ungapped_from_is_blasts_loop() {
+        let scorings = [Scoring::blastn(1, -3, 5, 2), Scoring::blastn(2, -3, 5, 2), Scoring::blastn(1, -2, 0, 0)];
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st % n
+        };
+        for case in 0..200_000u32 {
+            let m = &scorings[case as usize % 3].m;
+            let alpha = if case % 7 == 0 { 16 } else if case % 3 == 0 { 2 } else { 4 };
+            let (ql, sl) = (1 + rnd(60) as usize, 1 + rnd(60) as usize);
+            let mut q: Vec<u8> = (0..ql).map(|_| rnd(alpha) as u8).collect();
+            let mut s: Vec<u8> = (0..sl).map(|_| rnd(alpha) as u8).collect();
+            let (qo, so, x) = (rnd(ql as u64) as usize, rnd(sl as u64) as usize, 1 + rnd(30) as i32);
+            for k in 0..rnd(12) as usize {
+                if qo + k < ql && so + k < sl {
+                    s[so + k] = q[qo + k];
+                }
+            }
+            let (a, b) = (ungapped_reference(&q, &s, qo, so, m, x), ungapped_from(&q, &s, qo, so, m, x, 0));
+            assert_eq!(a, b, "case {case}");
+            let known = rnd(8) as usize;
+            if qo + known <= ql && so + known <= sl {
+                for k in 0..known {
+                    let c = rnd(4) as u8;
+                    (q[qo + k], s[so + k]) = (c, c);
+                }
+                let (a, b) = (ungapped_reference(&q, &s, qo, so, m, x), ungapped_from(&q, &s, qo, so, m, x, known));
+                assert_eq!(a, b, "case {case}, {known} known");
+            }
+        }
     }
 
     /// Four letters scored at once: 2 for each pair of bits that is zero

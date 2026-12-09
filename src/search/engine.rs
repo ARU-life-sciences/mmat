@@ -13,9 +13,10 @@
 
 use std::cmp::Ordering;
 
-use super::Prep;
 use super::align::{self, Dp, Edit};
+use super::greedy::Greedy;
 use super::score;
+use super::{Prep, Stride};
 use crate::genome::Genome;
 use crate::{Cigar, Op};
 
@@ -466,12 +467,22 @@ fn cut_ops(h: &mut Hsp, q_cut: i64, s_cut: i64, begin: bool) {
 /// keeps the best-scoring stretch, extends it over exact matches at both
 /// ends and says whether it still reaches `cutoff`. `s` holds the subject
 /// from `s_base`.
+///
+/// With gap costs 0 and 0 (megablast) a gap letter costs `reward / 2 -
+/// penalty`, all scores doubled if `reward` is odd; as in BLAST, the
+/// doubled running score is held to the cut-off, and halved at the end.
 #[allow(clippy::too_many_arguments)]
 fn reevaluate(h: &mut Hsp, q: &[u8], s: &[u8], s_base: i64, cutoff: i32, sc: &score::Scoring) -> bool {
     let ops = &mut h.ops;
     if ops.is_empty() {
         return false;
     }
+    let (factor, open, extend) = if sc.open == 0 && sc.extend == 0 {
+        let f = if sc.reward % 2 == 1 { 2 } else { 1 };
+        (f, 0, (sc.reward - 2 * sc.penalty) * f / 2)
+    } else {
+        (1, sc.open, sc.extend)
+    };
     let (mut qp, mut sp) = (h.q0, h.s0);
     let (mut sum, mut score) = (0i32, 0i32);
     let (mut best_q0, mut best_s0, mut best_q1, mut best_s1) = (qp, sp, qp, sp);
@@ -486,18 +497,18 @@ fn reevaluate(h: &mut Hsp, q: &[u8], s: &[u8], s_base: i64, cutoff: i32, sc: &sc
             let (op, n) = ops[idx];
             match op {
                 Edit::Sub => {
-                    sum += sc.m[q[qp as usize] as usize][sat(sp) as usize];
+                    sum += factor * sc.m[q[qp as usize] as usize][sat(sp) as usize];
                     qp += 1;
                     sp += 1;
                     opi += 1;
                 }
                 Edit::Del => {
-                    sum -= sc.open + sc.extend * n as i32;
+                    sum -= open + extend * n as i32;
                     sp += n as i64;
                     opi += n;
                 }
                 Edit::Ins => {
-                    sum -= sc.open + sc.extend * n as i32;
+                    sum -= open + extend * n as i32;
                     qp += n as i64;
                     opi += n;
                 }
@@ -533,6 +544,7 @@ fn reevaluate(h: &mut Hsp, q: &[u8], s: &[u8], s_base: i64, cutoff: i32, sc: &sc
         }
         idx += 1;
     }
+    score /= factor;
     if best_start < ops.len() && best_end < ops.len() {
         // extend over exact matches at both ends
         let (mut qi, mut si) = (best_q0, best_s0);
@@ -607,6 +619,7 @@ pub(crate) struct Worker {
     window: Option<(usize, i64, i64)>,
     inits: Vec<Init>,
     dp: Dp,
+    greedy: Greedy,
     ops_l: Vec<Edit>,
     ops_r: Vec<Edit>,
     /// a stretch of the subject backwards, for the traceback to the left
@@ -682,6 +695,7 @@ impl Worker {
             window: None,
             inits: Vec::new(),
             dp: Dp::default(),
+            greedy: Greedy::default(),
             ops_l: Vec::new(),
             ops_r: Vec::new(),
             rev: Vec::new(),
@@ -714,7 +728,10 @@ impl Worker {
         match given {
             None => {
                 score::decode(genome, c.seq, rs, re, &mut self.subj);
-                self.scan(p, &c, rs);
+                match &p.stride {
+                    Some(st) => self.scan_strided(p, st, &c, rs),
+                    None => self.scan(p, &c, rs),
+                }
             }
             Some(given) => {
                 // a chunk with no pair of hits has nothing to extend, and
@@ -832,7 +849,14 @@ impl Worker {
         // the query and 3,000 letters of gaps on either side of wherever
         // the traceback starts within h
         let (rs, re) = self.load(genome, seq, h.s0, h.s1, ctx.len as i64 + 3100);
-        if !self.trace_one(p, q, &mut h, rs, re, seq_len) || h.score <= 0 || h.ops.is_empty() {
+        if !self.trace_one(p, q, &mut h, rs, re, seq_len) {
+            return None;
+        }
+        // as the traceback stage rescores a greedy alignment
+        if p.greedy && !reevaluate(&mut h, q, &self.subj, rs, ctx.cutoff, &p.scoring) {
+            return None;
+        }
+        if h.score <= 0 || h.ops.is_empty() {
             return None;
         }
         let cigar = self.cigar(q, rs, &h);
@@ -869,8 +893,11 @@ impl Worker {
                 done.add(h);
             }
         }
-        let (mut list, extras) = purge_common(done.into_vec(), false, cut_ops);
-        for mut h in extras {
+        let (kept, extras) = purge_common(done.into_vec(), false, cut_ops);
+        // the greedy extension takes no account of ambiguity codes, so
+        // BLAST rescores every alignment; otherwise only those cut back
+        let (mut list, rescore) = if p.greedy { (Vec::new(), [kept, extras].concat()) } else { (kept, extras) };
+        for mut h in rescore {
             // what is left of it, and room to extend that over exact
             // matches to either end of the query
             let (rs, _) = self.load(genome, seq, h.s0, h.s1, qlen + 1);
@@ -964,6 +991,196 @@ impl Worker {
         self.keys = keys;
     }
 
+    /// megablast's scan (`BlastNaWordFinder` with a megablast or small
+    /// lookup table): the lookup words at every `st.step`-th position of
+    /// the BLAST chunk (counted from its start) whose letters are all a,
+    /// c, g or t, each hit made into a whole word ([`Worker::word_hit`]),
+    /// then extended one diagonal at a time ([`Worker::stride_hit`]). A
+    /// hit belongs to the piece its whole word starts in; the scan runs
+    /// on past the piece's end as far as such a word can be looked up, and
+    /// starts a warm-up before it, as [`Worker::scan`] does.
+    fn scan_strided(&mut self, p: &Prep, st: &Stride, c: &Chunk, rs: u64) {
+        let lut = st.lut as u64;
+        let ext = (p.word_len - st.lut) as u64;
+        let ws = c.start.saturating_sub(p.warmup).max(rs);
+        // whole words start at most `ext` before their hit
+        let base = ws.saturating_sub(ext).max(rs);
+        let first = c.lo + (ws - c.lo).div_ceil(st.step) * st.step;
+        // a lookup word lies inside the BLAST chunk
+        let end = (c.end + ext).min((c.hi + 1).saturating_sub(lut));
+        let qn = p.seq.len() as u64;
+        let mut hits = std::mem::take(&mut self.hits);
+        hits.clear();
+        let mut s = first;
+        while s < end {
+            let so = (s - rs) as usize;
+            let mut key = 0u32;
+            let mut clean = true;
+            for &b in &self.subj[so..so + st.lut] {
+                if b > 3 {
+                    clean = false;
+                    break;
+                }
+                key = (key << 2) | b as u32;
+            }
+            if clean && p.lookup.present(key) {
+                for &q in p.lookup.slice(key) {
+                    if let Some((q0, s0)) = self.word_hit(p, st, q as usize, s, c, rs) {
+                        let sr = s0 - base;
+                        hits.push(((sr + qn - q0 as u64) << 32) | sr);
+                    }
+                }
+                if hits.len() >= HIT_BATCH {
+                    self.stride_hits(p, st, &mut hits, base, c, rs, qn);
+                }
+            }
+            s += st.step;
+        }
+        self.stride_hits(p, st, &mut hits, base, c, rs, qn);
+        self.hits = hits;
+    }
+
+    /// `s_BlastNaExtend` (`s_BlastSmallNaExtend` for the small table): the
+    /// whole word of exact matches around the lookup hit of query position
+    /// `q` (in [`Prep::seq`]) at genome position `s`: as far left as the
+    /// matches go, up to the word's length less the lookup's, and from
+    /// there a whole word, inside the BLAST chunk and the query strand.
+    /// Returns where it starts, or None.
+    fn word_hit(&self, p: &Prep, st: &Stride, q: usize, s: u64, c: &Chunk, rs: u64) -> Option<(usize, u64)> {
+        let (lut, w) = (st.lut, p.word_len);
+        let ext = w - lut;
+        let seq = &p.seq;
+        let subj = &self.subj;
+        // a genome ambiguity code matches nothing; the small table reads a
+        // query one as its low two bits
+        let eq = |qi: usize, si: u64| {
+            let (a, b) = (seq[qi], subj[(si - rs) as usize]);
+            b < 4 && (a == b || (st.packed && a & 3 == b))
+        };
+        let ctx = &p.ctx[p.ctx_of(q)];
+        let (q_lo, q_hi) = (ctx.start, ctx.start + ctx.len);
+        let max_left = ext.min((s - c.lo) as usize).min(q - q_lo);
+        let mut left = 0;
+        while left < max_left && eq(q - 1 - left, s - 1 - left as u64) {
+            left += 1;
+        }
+        if left < ext {
+            let need = ext - left;
+            if s + (lut + need) as u64 > c.hi || q + lut + need > q_hi {
+                return None;
+            }
+            if !(0..need).all(|k| eq(q + lut + k, s + (lut + k) as u64)) {
+                return None;
+            }
+        }
+        Some((q - left, s - left as u64))
+    }
+
+    /// [`Worker::stride_hit`] on a batch of whole-word hits, one diagonal
+    /// at a time and in genome order on each, as [`Worker::two_hits`].
+    #[allow(clippy::too_many_arguments)]
+    fn stride_hits(&mut self, p: &Prep, st: &Stride, hits: &mut Vec<u64>, base: u64, c: &Chunk, rs: u64, qn: u64) {
+        sort_by_diagonal(hits, &mut self.sorted);
+        for &h in hits.iter() {
+            let sr = h & 0xffff_ffff;
+            let s = base + sr;
+            let q = (sr + qn - (h >> 32)) as usize;
+            self.stride_hit(p, st, q, s, base, (c.start..c.end).contains(&s), rs);
+        }
+        hits.clear();
+    }
+
+    /// `s_BlastnDiagHashExtendInitialHit` for megablast's whole words (one
+    /// hit enough): a word not inside what its diagonal has explored is
+    /// checked against the lookup ([`Worker::masked_word`], which may move
+    /// it along its diagonal), then extended without gaps as in
+    /// [`Worker::one_hit`]; kept only if `keep`.
+    #[allow(clippy::too_many_arguments)]
+    fn stride_hit(&mut self, p: &Prep, st: &Stride, q: usize, s: u64, base: u64, keep: bool, rs: u64) {
+        let s_pos = self.off + (s - base) as u32;
+        let d = (s_pos.wrapping_sub(q as u32) & self.mask) as usize;
+        if s_pos < self.diag[d] & !SAVED {
+            return;
+        }
+        let Some((q, s)) = self.masked_word(p, st, q, s, rs) else { return };
+        let ci = p.ctx_of(q);
+        let ctx = &p.ctx[ci];
+        let fail = self.off + (s + p.word_len as u64 - base) as u32;
+        if let Some(table) = &p.approx {
+            let qs = &p.seq[1..p.seq.len() - 1];
+            let (base_rel, s_rel, s_len) = ((rs - self.lo) as usize, (s - self.lo) as usize, (self.hi - self.lo) as usize);
+            if align::ungapped_approx(qs, q - 1, &self.subj, base_rel, s_rel, s_len, table, ctx.ungapped_x) < ctx.reduced_cutoff {
+                self.diag[d] = fail;
+                return;
+            }
+        }
+        let qo = q - ctx.start;
+        let qs = &p.seq[ctx.start..ctx.start + ctx.len];
+        let so = (s - rs) as usize;
+        let u = align::ungapped(qs, &self.subj, qo, so, &p.scoring.m, ctx.ungapped_x);
+        if u.score >= ctx.ungapped_cutoff {
+            if keep {
+                self.inits.push(Init {
+                    part: 0,
+                    ctx: ci as u32,
+                    qo: qo as u32,
+                    so: s,
+                    q0: u.q as u32,
+                    s0: rs + u.s as u64,
+                    len: u.len as u32,
+                    score: u.score,
+                });
+            }
+            let s_end = rs + (u.s + u.len) as u64;
+            self.diag[d] = (self.off + (s_end - base) as u32) | SAVED;
+        } else {
+            self.diag[d] = fail;
+        }
+    }
+
+    /// `s_TypeOfWord` (one word, with BLAST's soft masking): the whole
+    /// word at query `q`, genome `s` stands if its last lookup word is in
+    /// the lookup; its start moves right to the first lookup word that is,
+    /// its end as far (inside the query strand and the BLAST chunk), and
+    /// the lookup words back from the new end, a lookup word apart, must
+    /// all be in the lookup. A lookup word is in it if the query's is
+    /// indexed and the genome's is the same. Returns where the word then
+    /// starts, or None.
+    fn masked_word(&self, p: &Prep, st: &Stride, q: usize, s: u64, rs: u64) -> Option<(usize, u64)> {
+        let (lut, w) = (st.lut, p.word_len);
+        let masked = |qp: usize, sp: u64| {
+            let so = (sp - rs) as usize;
+            !st.indexed(qp) || self.subj[so..so + lut] != p.seq[qp..qp + lut]
+        };
+        let (mut q0, mut s0) = (q, s);
+        let (mut q_end, mut s_end) = (q + w, s + w as u64);
+        let ctx = &p.ctx[p.ctx_of(q_end)];
+        let q_range = ctx.start + ctx.len;
+        if masked(q_end - lut, s_end - lut as u64) {
+            return None;
+        }
+        while masked(q0, s0) {
+            q0 += 1;
+            s0 += 1;
+        }
+        let ext_to = w - (q_end - q0);
+        let ext_max = (q_range - q_end).min((self.hi - s_end) as usize);
+        if ext_to > ext_max {
+            return None;
+        }
+        q_end += ext_to;
+        s_end += ext_to as u64;
+        let (mut qp, mut sp) = (q_end as i64 - lut as i64, s_end as i64 - lut as i64);
+        while sp > s0 as i64 {
+            if masked(qp as usize, sp as u64) {
+                return None;
+            }
+            qp -= lut as i64;
+            sp -= lut as i64;
+        }
+        Some((q0, s0))
+    }
+
     /// Puts in `hits` the word hits from `given` that [`Worker::scan`]
     /// would find in chunk `c`, as it puts them, sorted by diagonal and
     /// then subject position. Returns where the chunk's scan would start
@@ -1054,7 +1271,11 @@ impl Worker {
         }
         let qo = q - ctx.start;
         let qs = &p.seq[ctx.start..ctx.start + ctx.len];
-        let u = align::ungapped(qs, &self.subj, qo, so, &p.scoring.m, ctx.ungapped_x);
+        // a contiguous word's letters are the same a, c, g or t in both
+        // (the lookup and the scan take only those), so each scores a match
+        let known = if p.lookup.word.key_bits == 2 * wl as u32 { wl } else { 0 };
+        debug_assert!((0..known).all(|k| p.seq[q + k] < 4 && p.seq[q + k] == self.subj[so + k]));
+        let u = align::ungapped_from(qs, &self.subj, qo, so, &p.scoring.m, ctx.ungapped_x, known);
         if u.score >= ctx.ungapped_cutoff {
             if keep {
                 self.inits.push(Init {
@@ -1149,7 +1370,12 @@ impl Worker {
                     }
                     continue;
                 }
-                let h = if from_ends { self.prelim_from_ends(p, ctx.len, q, init, rs, re) } else { self.prelim(p, ctx.len, q, init, rs, re) };
+                // (megablast's greedy extension is quick as it is)
+                let h = if from_ends && !p.greedy {
+                    self.prelim_from_ends(p, ctx.len, q, init, rs, re)
+                } else {
+                    self.prelim(p, ctx.len, q, init, rs, re)
+                };
                 if h.score >= ctx.cutoff {
                     prelim.add(h);
                 }
@@ -1163,8 +1389,11 @@ impl Worker {
     }
 
     /// `s_BlastDynProgNtGappedAlignment`: the score-only gapped extension
-    /// from an ungapped alignment.
+    /// from an ungapped alignment (for megablast, [`Worker::prelim_greedy`]).
     fn prelim(&mut self, p: &Prep, qlen: usize, q: &[u8], init: &Init, rs: i64, re: i64) -> Hsp {
+        if p.greedy {
+            return self.prelim_greedy(p, q, init, rs, re);
+        }
         let (mut qo, mut so) = (init.qo as i64, init.so as i64);
         if init.s0 as i64 + init.len as i64 >= so + 8 {
             qo += 3;
@@ -1201,6 +1430,19 @@ impl Worker {
         }
         h.score = left + right;
         h
+    }
+
+    /// The greedy branch of `BLAST_GetGappedScore` (megablast): the
+    /// score-only greedy extension from the middle of the ungapped
+    /// alignment, within the subject held in `subj` (letters `rs..re`),
+    /// its traceback to start in the middle of its longest run of matches.
+    fn prelim_greedy(&mut self, p: &Prep, q: &[u8], init: &Init, rs: i64, re: i64) -> Hsp {
+        let q_off = init.q0 as i64 + init.len as i64 / 2;
+        let s_off = init.s0 as i64 + init.len as i64 / 2;
+        let sc = &p.scoring;
+        let Worker { greedy, subj, .. } = self;
+        let g = greedy.extend(q, subj, rs, q_off, s_off, (rs, re), p.gap_x, (sc.reward, sc.penalty), false);
+        Hsp { q0: g.q0, q1: g.q1, s0: g.s0, s1: g.s1, score: g.score, gq: g.seed_q, gs: g.seed_s, ops: Vec::new(), seed: *init }
     }
 
     /// A score-only gapped extension of an ungapped hit, outward from each of
@@ -1240,7 +1482,7 @@ impl Worker {
     fn trace_one(&mut self, p: &Prep, q: &[u8], h: &mut Hsp, rs: i64, re: i64, seq_len: i64) -> bool {
         let sc = &p.scoring;
         let qlen = q.len() as i64;
-        let Worker { dp, subj, ops_l, ops_r, rev, .. } = self;
+        let Worker { dp, greedy, subj, ops_l, ops_r, rev, .. } = self;
         let subj: &[u8] = subj;
         let (mut gq, mut gs) = (h.gq, h.gs);
         align::start_nucl(q, subj, rs, h.q0, h.q1, h.s0, h.s1, &mut gq, &mut gs);
@@ -1253,6 +1495,14 @@ impl Worker {
         if seq_len >= 90_000 {
             lo = lo.max(gs - (gq + 3000));
             hi = hi.min(gs + (qlen - gq + 3000));
+        }
+        if p.greedy {
+            // BLAST_GreedyGappedAlignment with traceback, from the start
+            let g = greedy.extend(q, subj, rs, gq, gs, (lo, hi), p.gap_x_final, (sc.reward, sc.penalty), true);
+            (h.q0, h.q1, h.s0, h.s1, h.score) = (g.q0, g.q1, g.s0, g.s1, g.score);
+            (h.gq, h.gs) = (gq, gs);
+            h.ops = g.ops;
+            return true;
         }
         let gsr = (gs - rs) as usize;
         let gqu = gq as usize;

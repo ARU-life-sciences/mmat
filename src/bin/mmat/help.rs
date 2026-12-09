@@ -7,7 +7,7 @@ My minimal alignment toolkit: align genomes as FastGA does, place sequences in a
 
 'mmat align' gives FastGA's PAF (with or without CIGARs) and PSL, and 'mmat compat FastGA' runs
 FastGA's own command lines; 'mmat search' and 'mmat place' do what blastn does with -task
-dc-megablast, blastn or blastn-short, and write BLAST tables, SAM or CRAM.";
+dc-megablast, megablast, blastn or blastn-short, and write BLAST tables, SAM or CRAM.";
 
 pub const AFTER_LONG: &str = "\
 What mmat replaces:
@@ -20,11 +20,11 @@ What mmat replaces:
   makeblastdb                            not needed; mmat index for many searches of one genome
   blastn -task dc-megablast -outfmt 6    mmat search
   blastn ... -outfmt '17 SQ SR'          mmat search --format sam (or cram)
+  blastn -outfmt 6 (megablast)           mmat search --task megablast
   blastn -task blastn -outfmt 6          mmat search --task blastn (and so for blastn-short)
   blastn ... -max_target_seqs 1          mmat place (the best place, and how sure it is)
 
-Not written yet: FastGA's .1aln output, and blastn's megablast task (its default, with greedy
-gapped extension).
+Not written yet: FastGA's .1aln output.
 
 Inputs are FASTA, FASTQ or GenBank/EMBL, plain, gzip, BGZF or zstd (detected from the bytes).
 Errors go to stderr as one line starting 'mmat: ', with exit status 1 (2 for a bad command line).";
@@ -96,12 +96,14 @@ Output (--format):
 
 With GENOME.mmat there ('mmat index GENOME'), the genome is read from it rather than from GENOME,
 and a few queries' words are looked up in it rather than found by scanning the genome: the same
-hits, sooner. --index FILE names another index of GENOME, and --no-index reads GENOME.
+hits, sooner (for dc-megablast, whose seeds the index holds; the other tasks scan its genome).
+--index FILE names another index of GENOME, and --no-index reads GENOME.
 
 Examples:
   mmat search genes.fa genome.fa.gz > hits.tsv                    # dc-megablast, -outfmt 6
   mmat search -e 1e-10 -t 16 genes.fa genome.fa.gz
   mmat search --format sam genes.fa genome.fa.gz > hits.sam       # -outfmt '17 SQ SR'
+  mmat search --task megablast contigs.fa genome.fa.gz            # blastn's default: near-identical
   mmat search --task blastn repeats.fa genome.fa.gz               # words of 11, one hit enough
   mmat search --task blastn-short primers.fa genome.fa.gz         # queries under 50 bases
   mmat search gene.fa genome.fa.gz.mmat                           # an index, without its genome";

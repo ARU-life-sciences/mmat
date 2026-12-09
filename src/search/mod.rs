@@ -1,14 +1,15 @@
 //! Searching a genome for sequences as blastn does.
 //!
 //! [`search`] finds what blastn finds with `-task dc-megablast` (the
-//! default), `-task blastn` or `-task blastn-short` ([`Task`]), with the
-//! same scores and e-values, without a database: the queries are indexed
-//! (their words, both strands, DUST-masked where the task masks) and the
-//! genome streams past on all threads in pieces of 1 Mb. Seeds, the one-
-//! and two-hit tests, the ungapped and gapped X-drop extensions, the
-//! clean-up of overlapping alignments and the Karlin–Altschul statistics
-//! are ported from BLAST+ (public domain), so the alignments and numbers
-//! are BLAST's. blastn's own default task, megablast, is not written yet.
+//! default here), `-task megablast` (blastn's default), `-task blastn` or
+//! `-task blastn-short` ([`Task`]), with the same scores and e-values,
+//! without a database: the queries are indexed (their words, both
+//! strands, DUST-masked where the task masks) and the genome streams past
+//! on all threads in pieces of 1 Mb. Seeds, the one- and two-hit tests,
+//! the ungapped and gapped X-drop extensions (megablast's greedy one too),
+//! the clean-up of overlapping alignments and the Karlin–Altschul
+//! statistics are ported from BLAST+ (public domain), so the alignments
+//! and numbers are BLAST's.
 //!
 //! ```
 //! use mmat::Genome;
@@ -40,6 +41,7 @@
 
 mod align;
 mod engine;
+mod greedy;
 mod index;
 mod lookup;
 mod score;
@@ -57,9 +59,7 @@ use stats::Karlin;
 
 /// The kind of search: one of blastn's tasks, each with blastn's settings
 /// for it. Parse one from blastn's name for it (`"blastn-short"`, and so
-/// on) with [`str::parse`]; [`Task::name`] gives the name back. blastn's
-/// own default, megablast, is not written yet: its gapped extension is
-/// BLAST's greedy algorithm.
+/// on) with [`str::parse`]; [`Task::name`] gives the name back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Task {
@@ -75,11 +75,21 @@ pub enum Task {
     /// letters costs 5 + 2k, no DUST, and an e-value cut-off of 1000 by
     /// default ([`SearchOptions::for_task`]).
     BlastnShort,
+    /// `blastn -task megablast`, blastn's default, for queries much like
+    /// the genome: words of 28 letters (looked up 12, 11 or 8 at a time,
+    /// by how many query letters there are, every 17, 18 or 21 genome
+    /// letters, as BLAST's megablast lookup table does), one hit enough,
+    /// ungapped extensions stopped by the ungapped cutoff (blastn leaves
+    /// their X-drop at 0, which BLAST takes to mean the cutoff), match 1,
+    /// mismatch -2, BLAST's greedy gapped extension with a gap
+    /// letter costing 2.5 (gap costs 0 and 0; X-drops of 25 bits, then
+    /// 100), every alignment rescored for ambiguity codes, DUST.
+    Megablast,
 }
 
 impl Task {
     /// Every task, in the order blastn's help lists them.
-    pub const ALL: [Task; 3] = [Task::Blastn, Task::BlastnShort, Task::DcMegablast];
+    pub const ALL: [Task; 4] = [Task::Blastn, Task::BlastnShort, Task::DcMegablast, Task::Megablast];
 
     /// blastn's name for the task (`-task NAME`).
     pub fn name(self) -> &'static str {
@@ -87,6 +97,7 @@ impl Task {
             Task::DcMegablast => "dc-megablast",
             Task::Blastn => "blastn",
             Task::BlastnShort => "blastn-short",
+            Task::Megablast => "megablast",
         }
     }
 
@@ -110,6 +121,7 @@ impl Task {
             approx_ungapped: true,
             dust: true,
             evalue: 10.0,
+            greedy: false,
         };
         match self {
             // approx_ungapped: BLAST computes dc-megablast's ungapped
@@ -125,6 +137,20 @@ impl Task {
             },
             Task::Blastn => base,
             Task::BlastnShort => Spec { word: 7, reward: 1, dust: false, evalue: 1000.0, ..base },
+            Task::Megablast => Spec {
+                word: 28,
+                reward: 1,
+                penalty: -2,
+                gap_open: 0,
+                gap_extend: 0,
+                // blastn leaves megablast's ungapped X-drop at 0, which
+                // BLAST takes as the ungapped cutoff
+                x_ungapped: 0.0,
+                x_gapped: 25.0,
+                min_diag_sep: 6,
+                greedy: true,
+                ..base
+            },
         }
     }
 }
@@ -141,9 +167,6 @@ impl std::str::FromStr for Task {
     /// A task from blastn's name for it, in any case.
     fn from_str(s: &str) -> Result<Task> {
         let names: Vec<&str> = Task::ALL.iter().map(|t| t.name()).collect();
-        if s.eq_ignore_ascii_case("megablast") {
-            return Err(Error::invalid(format!("task megablast is not written yet: {} are", names.join(", "))));
-        }
         Task::ALL
             .into_iter()
             .find(|t| t.name().eq_ignore_ascii_case(s))
@@ -166,7 +189,8 @@ pub(crate) struct Spec {
     pub penalty: i32,
     pub gap_open: i32,
     pub gap_extend: i32,
-    /// X-drops: ungapped, preliminary gapped, and the traceback's
+    /// X-drops: ungapped (0: the ungapped cutoff, as BLAST takes it),
+    /// preliminary gapped, and the traceback's
     pub x_ungapped: f64,
     pub x_gapped: f64,
     pub x_final: f64,
@@ -181,6 +205,9 @@ pub(crate) struct Spec {
     /// the defaults of [`SearchOptions::dust`] and [`SearchOptions::evalue`]
     pub dust: bool,
     pub evalue: f64,
+    /// BLAST's greedy gapped extension (megablast's; gap costs 0 and 0)
+    /// rather than dynamic programming, and every alignment rescored
+    pub greedy: bool,
 }
 
 /// Options for [`search`] and [`place`]; the defaults are blastn's for
@@ -264,6 +291,9 @@ pub(crate) struct Prep {
     /// `seq` backwards, for extensions to the left
     pub rev: Vec<u8>,
     pub ctx: Vec<Ctx>,
+    /// each context's start, for [`Prep::ctx_of`]'s search (each of
+    /// blastn-short's word hits makes one, and [`Ctx`]s are large)
+    starts: Vec<usize>,
     /// the queries' words, by the first `lookup.word.len` letters of each
     /// (all of a discontiguous word)
     pub lookup: Lookup,
@@ -286,6 +316,10 @@ pub(crate) struct Prep {
     /// diagonals apart within which one alignment's end can be contained
     /// in another's (`-min_diag_separation`, 6 for megablast tasks)
     pub min_diag_sep: i64,
+    /// megablast's seeding, for contiguous words longer than 12 letters
+    pub stride: Option<Stride>,
+    /// the gapped extensions are BLAST's greedy ones ([`Spec::greedy`])
+    pub greedy: bool,
     /// genome letters around a piece that its extensions may use
     pub margin: u64,
     /// letters before a piece scanned only to set up the two-hit table, so
@@ -316,7 +350,7 @@ impl Prep {
     /// The query strand holding position `q` of [`Prep::seq`].
     #[inline]
     pub fn ctx_of(&self, q: usize) -> usize {
-        self.ctx.partition_point(|c| c.start <= q) - 1
+        self.starts.partition_point(|&s| s <= q) - 1
     }
 
     fn new(queries: &Genome, genome: &Genome, opts: &SearchOptions) -> Result<Prep> {
@@ -390,8 +424,12 @@ impl Prep {
                 let cutoff = kbp.cutoff(opts.evalue, searchsp);
                 let (ungapped_x, ungapped_cutoff, cutoff) = match ungapped {
                     Some(k) => {
-                        let x = (spec.x_ungapped * LN_2 / k.lambda).ceil() as i32;
                         let trigger = ((spec.gap_trigger * LN_2 + k.log_k) / k.lambda) as i32;
+                        // BLAST's X-drop of 0 bits means the ungapped cutoff
+                        let x = match (spec.x_ungapped * LN_2 / k.lambda).ceil() as i32 {
+                            0 => trigger.min(cutoff),
+                            x => x,
+                        };
                         (x, trigger.min(cutoff), cutoff)
                     }
                     None => (0, i32::MAX, i32::MAX),
@@ -423,7 +461,12 @@ impl Prep {
         for (&m, &c) in masked.iter().zip(&seq) {
             before.push(before.last().unwrap() + (m || c > 3) as u32);
         }
-        let lookup = Lookup::build(word, &seq, |p| p + word_len <= seq.len() && before[p + word_len] == before[p]);
+        let (lookup, stride) = if spec.template.is_none() && spec.word > 12 {
+            let (st, usable) = Stride::new(&seq, &masked, word_len);
+            (Lookup::build(Word::contiguous(st.lut), &seq, |p| usable[p]), Some(st))
+        } else {
+            (Lookup::build(word, &seq, |p| p + word_len <= seq.len() && before[p + word_len] == before[p]), None)
+        };
         // the smallest gapped λ of the strands with statistics
         let min_lambda = ctx
             .iter()
@@ -436,7 +479,9 @@ impl Prep {
         let diag_size = (seq.len() + max_len + 128).next_power_of_two();
         let rev = seq.iter().rev().copied().collect();
         let approx = spec.approx_ungapped && word_len >= 11;
+        let starts = ctx.iter().map(|c| c.start).collect();
         Ok(Prep {
+            starts,
             seq,
             rev,
             ctx,
@@ -450,12 +495,91 @@ impl Prep {
             gap_x,
             gap_x_final,
             min_diag_sep: spec.min_diag_sep,
+            stride,
+            greedy: spec.greedy,
             margin: 2 * max_len as u64 + 3100 + word_len as u64,
             // inside the margin, with a whole query's ungapped extension to
             // the left still in it
             warmup: max_len as u64 + 3100,
             diag_size,
         })
+    }
+}
+
+/// How BLAST seeds a search with contiguous words longer than 12 letters
+/// (megablast's 28): it looks up shorter words (`lut` letters, 12, 11 or
+/// 8 by how many query letters it indexes, `BlastChooseNaLookupTable`), at
+/// every `step`-th genome position, and makes each hit into a whole word
+/// of exact matches around it; the query words it indexes are those
+/// inside unmasked stretches long enough for a whole word.
+pub(crate) struct Stride {
+    pub lut: usize,
+    pub step: u64,
+    /// the small lookup table's word extension, which reads query letters
+    /// packed two bits each, an ambiguity code as its low two bits
+    pub packed: bool,
+    /// one bit per query position: is the lookup word starting there in
+    /// the lookup?
+    indexed: Vec<u64>,
+}
+
+impl Stride {
+    /// The seeding for words of `word` letters of the query strands `seq`
+    /// (sentinels and DUST-masked letters marked in `masked`), and which
+    /// positions' lookup words are indexed (before checking their letters).
+    fn new(seq: &[u8], masked: &[bool], word: usize) -> (Stride, Vec<bool>) {
+        // BLAST's lookup segments: the strands' unmasked stretches
+        let mut segs = Vec::new();
+        let (mut entries, mut max_off) = (0usize, 0usize);
+        let mut i = 0;
+        while i < seq.len() {
+            if masked[i] {
+                i += 1;
+                continue;
+            }
+            let a = i;
+            while i < seq.len() && !masked[i] {
+                i += 1;
+            }
+            // EstimateNumTableEntries: each stretch's length less one;
+            // BLAST's offsets lack mmat's leading sentinel
+            entries += i - a - 1;
+            max_off = max_off.max(i - 2);
+            segs.push((a, i));
+        }
+        let lut = if entries < 8500 {
+            8
+        } else if entries < 300_000 {
+            11
+        } else {
+            12
+        };
+        // the small table, unless BLAST's 15-bit offsets would not do
+        let packed = lut == 8 && max_off < 32768;
+        // s_FillContigMBTable: no word from a stretch shorter than a whole
+        // word
+        let mut usable = vec![false; seq.len()];
+        for (a, b) in segs {
+            if b - a >= word {
+                usable[a..=b - lut].fill(true);
+            }
+        }
+        let mut indexed = vec![0u64; seq.len().div_ceil(64)];
+        let mut clean = 0;
+        for (p, &c) in seq.iter().enumerate() {
+            clean = if c < 4 { clean + 1 } else { 0 };
+            if clean >= lut && usable[p + 1 - lut] {
+                let w = p + 1 - lut;
+                indexed[w / 64] |= 1 << (w % 64);
+            }
+        }
+        (Stride { lut, step: (word - lut + 1) as u64, packed, indexed }, usable)
+    }
+
+    /// Is the lookup word starting at query position `p` in the lookup?
+    #[inline]
+    pub fn indexed(&self, p: usize) -> bool {
+        self.indexed[p / 64] & (1 << (p % 64)) != 0
     }
 }
 
@@ -1322,11 +1446,53 @@ q96	chr	100.000	11	0	0	550	560	991	1001	1.3	21.1
 q96	chr	100.000	11	0	0	616	626	2479	2489	1.3	21.1
 ";
 
+    /// `blastn -task megablast -outfmt 6` on [`TASK_QUERY`]: the query's
+    /// copy, by the greedy extension.
+    const TASK_MEGABLAST: &str = "q\tchr\t91.829\t257\t17\t3\t48\t303\t546\t799\t7.35e-102\t355\n";
+
+    /// A case for megablast's ungapped X-drop, which blastn leaves at 0
+    /// and BLAST then takes as the ungapped cutoff (13 here, not the 11 of
+    /// 20 bits): one of the 2,000 pieces (LR990601.1_3293001-3294000) and
+    /// 1,400 letters of P. napi (FR997699.1:5557801-5559200), at `-e 1e-12`.
+    /// The ungapped extension runs further with the larger X-drop, which
+    /// moves the middle of its hit, where the greedy extension starts:
+    /// from there it passes the cutoff, and the traceback gives the line
+    /// below. With an X-drop of 20 bits (`blastn -xdrop_ungap 20`), blastn
+    /// gives no line.
+    const XDROP_QUERY: &str = "\
+AATATGCTTGTTTGTTGAAGGCATCGCTATCACAGCCACCCACTCGCTTATTTACTTTACGCCTCCTCTTCGGACTTTATATAATGAATTGATACATTCA\
+CAACAGTATTATGCCCATGCTAAGTGATTATTCTTGATGgtgcaattaataaaatatgatttgatTTTGCTCCATgtttaatctaaaaaatagCGTAGcg\
+aaaagttaaatatattttattttatttgtttctaaaatgtatgataaaaGGTAGCCACTAATCATATATGttaccaataaataaaaaatacaattaaaat\
+ttatacaagataaaataaaatatgtacaatatttaagCACAATAAAATTCCAGGACTACATCGGATTTGATTCGAGAACAGCGATCTCTTAATagttttt\
+tctgtttatatagtattttttaatataaaatataatatgacccatggacactcatatTGCCAGAAttgctcgcaagtgcgttaccAGCccaaaataactt\
+aatataataaaatgcgtTTGTTGGTCAAGTTGATGGGTGTTCTTCTCTGGGCGAGGCGGCGACGTTCTTTGGAgttaatcactacatattataaaacaaa\
+gtcgctttctctgtccctatgtccctttgtatgcttaaatctttgaaactacgcaacggattttgatgcggtttttttaatagatagagtgattcaagag\
+gaagggatataagtataaacatataacatccattaaatagtgaagaagtactgttatttttgaggtttctaatgtgatgtcgtaaataattacatttttt\
+ccgcttacattgcaaacgcaggctgaaccctacgagttttatcaaaataatgtactaagtattgtacacattgaaaaggtctacagaaaagtccgtgatg\
+gtatatgtctatctcttatggataacccacatttttatattcaacgttcacagattttctgtagtgtatttactatcagcattgcacccgtgcgaagccg";
+    const XDROP_GENOME: &str = "\
+GGGAAACGTTCCCTTCCAGTTGATCTCATCTAATATGTCTATTACTCCGTCCCCAGACCCCACGATAAGGCAGCCATCGTCCATTATCATTATTGTCTCA\
+ATGCCTAAAACATAATCAGTCAGCGCTTACGGATTTGTCCTTACCATGTATCACGcgatataaaaactaaatcagtcttactatatagaataaataattt\
+gtagttACTGgtttgtctcttttcatcacaatgTTAACACGGCTTAATGGAAAGAGAATTAATTTAGTTACCCgtgaaataatttagtttttaagaatAA\
+GTGAACTGTAAATTTTGGTATAGCCTTCTAGATAAAGTAAATTGGAAATTCTAGATAAAGGAACTGCTGTGCAAGTGTTATTCAGATAAAATTGCTTATA\
+CTTCCGTGATAAACAGTCATCGATCGAAATTTCTCACTgactattaatatataataaaagtaaatgacaaaaaagttttctgtagaccttgtGTAggtac\
+ttagtacattattttgataaatctcgtagggttgagcctgcgtttgcaatgtaagcggatttttttttaatatttacgacatcacattagaaacctcaat\
+ctcgatggatgttattatatatatatatataaaccttcctcttcaatcactctatctattaaaaaaccgcatcaaaatccgttgcgtagttttaaagatt\
+taagcatacatagcGACAAAGATAGTGActttttttatactatgtagtgatagtaaaattcaaagtaaaaaataataagtgacttaagagagagagagag\
+agagacagAGTGACATTACCTTGACTGTAGCATAAAGACTCGGGTCGTTTTCCTTTCTTCCATGGACCGCATTTTGCCAAACAGCCGAGTAAAGATGGCT\
+TGCAATGCGACACATCTTCCATTGGATCCGGAGGGTAGTTTAAGGAGAATTTTATCATATCACCCGAtctataaacatattttcttgtactTTGTTGGTC\
+GCGTATCCATGCAAGTAAATCAAAGCAATTCactaatattcaaatatattaagagGCTGCAATAATAGCTAGCAATAGTTtcagttttgtttaaatttaa\
+tcaaaatattttatatataaatcattaGTAATTTTTAGAAGTTCCATTGTTACGTTGTTCCAGCTATCCCATAGGAGTCATCGTGGCTGATCGCAATGCA\
+GCGTACACTCCGACGCAATTTTCCTAATGTTACATCGACAACATCTAGGTTCTTGCTCGCCGCACGAATATTCCATACTCGAAGGTTCGCTAGAATCAAG\
+AATAGgcaatcttttaaaaaaagcttATCTAcacttattaacattaaagacccacataaaaatgtaatacttCGGacctaatactaataatatgttcgat";
+    const XDROP_MEGABLAST: &str = "q\tchr\t80.351\t285\t24\t22\t578\t861\t751\t498\t4.50e-51\t187\n";
+
     /// blastn 2.16.0's output for its one-hit tasks, line for line: the
     /// query's copy and an 11-letter hit for blastn; for blastn-short,
     /// hits of 7 to 45 letters, a poly-A stretch among them, many with the
-    /// same score; and the cases of the containment tree, the preliminary
-    /// e-value test and the order of cut alignments.
+    /// same score; the cases of the containment tree, the preliminary
+    /// e-value test and the order of cut alignments; and megablast's, on
+    /// the query's copy and on its ungapped X-drop.
     #[test]
     fn one_hit_tasks_give_blastns_output() {
         let genome = Genome::from_seqs([("chr", TASK_GENOME)]);
@@ -1337,6 +1503,8 @@ q96	chr	100.000	11	0	0	616	626	2479	2489	1.3	21.1
             (Task::BlastnShort, Genome::from_seqs([("q0", TREE_QUERY)]), &Genome::from_seqs([("chr", TREE_GENOME)]), None, TREE_BLASTN_SHORT),
             (Task::Blastn, Genome::from_seqs([("q13", REAP_QUERY)]), &Genome::from_seqs([("chr", REAP_GENOME)]), Some(0.004), REAP_BLASTN),
             (Task::Blastn, Genome::from_seqs([("q96", ORDER_QUERY)]), &Genome::from_seqs([("chr", ORDER_GENOME)]), None, ORDER_BLASTN),
+            (Task::Megablast, Genome::from_seqs([("q", TASK_QUERY)]), &genome, None, TASK_MEGABLAST),
+            (Task::Megablast, Genome::from_seqs([("q", XDROP_QUERY)]), &Genome::from_seqs([("chr", XDROP_GENOME)]), Some(1e-12), XDROP_MEGABLAST),
         ];
         for (task, queries, genome, evalue, want) in cases {
             for threads in [1, 2] {
@@ -1364,13 +1532,15 @@ q96	chr	100.000	11	0	0	616	626	2479	2489	1.3	21.1
             assert_eq!(t.to_string(), t.name());
         }
         assert_eq!("BLASTN-Short".parse::<Task>().unwrap(), Task::BlastnShort);
-        assert!("megablast".parse::<Task>().unwrap_err().to_string().contains("not written yet"));
+        assert_eq!("megablast".parse::<Task>().unwrap(), Task::Megablast);
         assert!("tblastx".parse::<Task>().unwrap_err().to_string().contains("blastn-short"));
         // each task's own defaults, as blastn's
         let short = SearchOptions::for_task(Task::BlastnShort);
         assert_eq!((short.evalue, short.dust), (1000.0, false));
         let blastn = SearchOptions::for_task(Task::Blastn);
         assert_eq!((blastn.evalue, blastn.dust), (10.0, true));
+        let mega = SearchOptions::for_task(Task::Megablast);
+        assert_eq!((mega.evalue, mega.dust), (10.0, true));
         assert_eq!(SearchOptions::default().task, Task::DcMegablast);
     }
 }

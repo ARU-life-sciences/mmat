@@ -34,12 +34,14 @@ pub(crate) const COMPLEMENT: [u8; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 13, 12, 1
 /// A score for every pair of blastna codes.
 pub(crate) type Matrix = [[i32; 16]; 16];
 
-/// blastn's scoring: the matrix, the match score, and affine gap costs (a
-/// gap of `k` costs `open + k * extend`).
+/// blastn's scoring: the matrix, the match and mismatch scores, and
+/// affine gap costs (a gap of `k` costs `open + k * extend`; 0 and 0 for
+/// megablast's greedy extension, whose gaps cost by the letter).
 #[derive(Clone, Debug)]
 pub(crate) struct Scoring {
     pub m: Matrix,
     pub reward: i32,
+    pub penalty: i32,
     pub open: i32,
     pub extend: i32,
 }
@@ -74,7 +76,7 @@ impl Scoring {
             m[15][i] = i32::MIN / 2;
             m[i][15] = i32::MIN / 2;
         }
-        Scoring { m, reward, open, extend }
+        Scoring { m, reward, penalty, open, extend }
     }
 }
 

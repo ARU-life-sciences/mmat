@@ -7,7 +7,7 @@
 //!   alignments, in less time, with no index kept on disk;
 //! - **placing pieces of sequence in a genome** (genes, contigs, repeat
 //!   monomers, organellar fragments, primers), with e-values, as blastn
-//!   does (its dc-megablast, blastn and blastn-short tasks), without a
+//!   does (its dc-megablast, megablast, blastn and blastn-short tasks), without a
 //!   database step, or with a saved [`Index`] of the genome for many
 //!   searches of it.
 //!
@@ -26,7 +26,7 @@
 //!   [`align::align_sam`] (and `align::align_cram`) writes them as SAM (and
 //!   CRAM) records, and [`align::counts`] the counts FastGA's `-v` prints.
 //! - [`search::search`] finds what blastn finds with `-task dc-megablast`,
-//!   `blastn` or `blastn-short` ([`search::Task`]), with its scores and
+//!   `megablast`, `blastn` or `blastn-short` ([`search::Task`]), with its scores and
 //!   e-values, and [`search::place`] each query's best place and how sure
 //!   it is. [`sam::Writer`] writes the hits as blastn's
 //!   SAM (`-outfmt '17 SQ SR'`), byte for byte, and places as SAM with one
@@ -36,7 +36,7 @@
 //!   instance, read no FASTA and look each query's words up rather than
 //!   scanning the genome: the same hits, sooner.
 //!
-//! Not written yet: FastGA's `.1aln` output, and blastn's megablast task.
+//! Not written yet: FastGA's `.1aln` output.
 //! The repository's `PLAN.md` has the stages and their results.
 //!
 //! Options structs ([`align::AlignOptions`], [`search::SearchOptions`],

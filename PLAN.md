@@ -164,11 +164,71 @@ EPYC 7713 node, 16 threads (jobs 564027-564029; the build before the last fix, t
 blastn 7:41 (makeblastdb 3 s) against mmat 2:45 and 2:39; dc-megablast 5:08 against 1:48 and 1:51;
 blastn-short 37:56 against mmat 40:06
 (job 564028): no faster than blastn, and mmat's CPU time is the higher (24,984 s against 19,799);
-its words of 7 give many more one-hit extensions, a place to look for speed. megablast is not written yet: its gapped extension is BLAST's greedy algorithm
-(`BLAST_GreedyAlign`, non-affine at its default gap costs of 0 and 0), with its own seeding (words
-of 28 letters from a megablast lookup table) and the re-evaluation of every alignment with
-ambiguities; blastn's output for it is saved (`bench/agents/tasks/blastn_megablast.out`, 1:12 at
-8 threads, job 450265).
+its words of 7 give many more one-hit extensions, a place to look for speed.
+
+**megablast** (9 Dec 2026). `--task megablast` (`Task::Megablast`, blastn's default task; `mmat
+place` takes it too) gives blastn 2.16.0's `-task megablast` output. It differs from the other tasks
+in three places. Its seeds are words of 28 letters, which BLAST finds by looking up shorter words (12,
+11 or 8 letters, by how many query positions it indexes, `BlastChooseNaLookupTable`) at every 17th,
+18th or 21st genome letter and growing each hit into 28 exact matches around it (`s_BlastNaExtend`,
+`s_BlastSmallNaExtend`), past words that lie in masked stretches (`s_TypeOfWord`); mmat does the same
+(`Stride`, `scan_strided`), one hit being enough. Its gapped extension is BLAST's greedy algorithm
+(`BLAST_GreedyGappedAlignment` at gap costs of 0 and 0, ported in `search/greedy.rs` with its
+`s_ReduceGaps`): the preliminary stage scores it from the middle of the ungapped hit on the packed
+genome, the traceback runs it again from `BlastGetStartForGappedAlignmentNucl`'s start at the final
+X-drop, and every alignment is then rescored (`Blast_HSPReevaluateWithAmbiguitiesGapped`, with the
+gap cost the greedy distance implies). The third took longest to find: blastn's `CBlastOptionsLocal`
+allocates its word options zeroed and megablast's defaults (`SetMBInitialWordOptionsDefaults`) set
+only the window, so megablast's ungapped X-drop stays at 0, which `BlastInitialWordParametersUpdate`
+takes to mean the ungapped cutoff (13 on the case in the tests, not the 11 that blastn's help text's
+20 bits would give); `blastn -xdrop_ungap 20` changes blastn's own output. Before this was found,
+the 2,000 pieces gave 83 lines that differed (job 583496): longer ungapped hits move the start of
+the greedy extension, and with it the path or the score. To tell such causes apart, BLAST's core
+sources were built into a small harness that runs its own greedy code on given starts
+(`bench/agents/megablast/cblast/`); on 22,000 random cases (both stages, nine pairs of scores,
+X-drops from 10 to 100) mmat's port gives the same box, score, start and path as BLAST's.
+
+Results, with the build that adds megablast (`bench/agents/megablast/mmat.final`): the 2,000 pieces
+at `-evalue 1e-10` are byte-identical to blastn's output (job 450265), all 1,164,355 lines (job
+594641, 0:31 at 4 threads); fuzzing gives blastn's output in all 800 megablast cases (jobs
+594649-594652), and the other three tasks stay identical in all of theirs (2,400 cases, jobs
+594653-594672), as do their 2,000 pieces (dc-megablast all 4,260,830 lines, job 597332; blastn
+6,340,283 of 6,340,285, the piece whose blastn output depends on its batch, as before, job 597334).
+With blastn-short's speed-ups below as well (`mmat.final2`), the same again: megablast and
+dc-megablast byte-identical (jobs 599808, 599809), blastn as before (job 599810), blastn-short
+byte-identical (job 599811), and all 3,200 fuzz cases of the four tasks identical (jobs
+599812-599832); the tests pass in release and debug (job 599833). Times on one EPYC 7713 node, 16 threads
+(job 594648): blastn 0:56 (makeblastdb 3 s) against mmat 0:12 in each of three runs, with the same
+CPU time (155 s against 152 s), as blastn keeps fewer than three of its threads busy. `mmat place
+--task megablast` extends its preliminary alignments as search does (greedily from the middle of the
+ungapped hit; the extension from the two ends is for the affine tasks). On the 2,000 pieces at one
+thread it finds 1,893 of the 1,894 pieces blastn finds and gives blastn's best place for 1,871 of
+them (98.84%, 33 s) at the default 64 candidates, and for 1,882 (99.42%, 42 s) at `-k 256` (jobs
+602097, 602118); dc-megablast's 99% gate is thus met only with more candidates. A megablast
+search through a genome index scans its genome and gives the same output; `mmat index` itself
+stays dc-megablast's only. Two parts of BLAST are left out, as for blastn: the hash of diagonals that
+forgets old entries (`s_BlastnDiagHashExtendInitialHit`), which mmat's table of diagonals does not, and
+query batches: BLAST chooses its lookup table per batch of 5,000,000 query letters
+(`GetQueryBatchSize`), mmat for all queries at once, which gives the same choice up to 5 Mb of
+queries and can give another for a last, small batch beyond that.
+
+**blastn-short's time** (9 Dec 2026). On 20 of the pieces against the whole genome at one thread
+(`bench/agents/megablast/prof/`), mmat makes 2.08 billion word hits, of which 1.44 billion get past
+their diagonals to an ungapped extension; these read 18 letters each on average (26.2 billion in
+all) and 0.16% of them pass, so the time goes on many short extensions (47% of it in
+`align::ungapped`, 27% in the loop over hits, at 2.5 instructions a cycle and 1.8% of branches
+mispredicted). Two changes leave the output as it was. The extension no longer scores its word's own
+letters, which in a contiguous word's hit are the same a, c, g or t in both (7 of the 18), and it
+indexes the score matrix without bounds checks (`ungapped_from`, tested against BLAST's loop on
+random letters). And a hit's query strand is found in an array of the strands' starts rather than
+among their records (`Prep::starts`). On all 2,000 pieces against 2 Mb of P. napi at one thread (job
+599276), mmat took 156 s and 152 s before and 130 s after (17% less; blastn 363 s), with blastn's
+output each time; scoring the extension with selects in place of branches made it slower (141 s)
+and was dropped. On the whole genome at 16 threads (EPYC 7713, job 599811, both builds in the one
+job), the build before took 22:28 (20,983 CPU seconds) and the build after 19:15 (17,768), 14% less,
+both with all 3,247,269 of blastn's lines; CPU use, sampled every 5 s, stays at 16 cores to the last
+few minutes. The 40:06 of job 564028 (24,984 CPU seconds) for the build before thus came from its
+node, not from the build, so only times taken in one job compare; blastn was not rerun here.
 
 **`mmat place`** gives each piece's best place, the bits of its best place elsewhere and how many
 places pass `-e` (preliminary alignments over the cutoff), fast:
