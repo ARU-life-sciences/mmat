@@ -51,7 +51,7 @@ Its documentation is on [docs.rs](https://docs.rs/mmat).
 ## Install
 
 Binaries for Linux (x86-64) and macOS (Intel and Apple Silicon) are on the
-[releases page](https://github.com/ARU-life-sciences/mmat/releases). With Rust 1.88 or later:
+[releases page](https://github.com/ARU-life-sciences/mmat/releases). With Rust 1.91 or later:
 
 ```sh
 cargo install mmat

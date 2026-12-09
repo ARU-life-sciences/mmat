@@ -230,10 +230,9 @@ fn writer_and_no_alignments() {
 }
 
 /// The CRAM, read back with mmst against the reference: the records
-/// `-F sam` writes (CRAM keeps `M`), header and all, but for QUAL where
-/// the bases or the reference's under them have IUPAC letters other than
-/// N: mmst 0.2.2 stores such bases without saying there are no qualities,
-/// and readers give `?` (fixed in mmst 0.2.4).
+/// `-F sam` writes (CRAM keeps `M`), header and all, QUAL included (mmst
+/// 0.2.4 marks reads with no qualities as such where it stores IUPAC
+/// letters whole).
 #[cfg(feature = "cram")]
 #[test]
 fn cram_reads_back_as_the_sam() {
@@ -244,7 +243,6 @@ fn cram_reads_back_as_the_sam() {
     let gb = Genome::open(data("b.fa.gz")).unwrap();
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mmat-align-sam-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut lossy = 0;
     for (case, a, b, seq) in [("pair", &ga, Some(&gb), true), ("selfa", &ga, None, true), ("pairnoseq", &ga, Some(&gb), false)] {
         let tb = b.unwrap_or(a);
         let o = opts(2);
@@ -280,20 +278,9 @@ fn cram_reads_back_as_the_sam() {
         assert_eq!(back.len(), ours.len(), "{case}");
         assert!(ours.len() > 50);
         for (x, y) in back.iter().zip(&ours) {
-            if x[10] != y[10] {
-                let (ti, pos) = (tb.find(&y[2]).unwrap(), y[3].parse::<u64>().unwrap() - 1);
-                let t: u64 = runs(&y[5]).iter().filter(|r| "MD".contains(r.1)).map(|r| r.0).sum();
-                let mut tr = Vec::new();
-                tb.letters(ti, pos, pos + t, &mut tr);
-                let iupac = |s: &[u8]| s.iter().any(|c| !b"ACGTNacgtn".contains(c));
-                assert!(iupac(y[9].as_bytes()) || iupac(&tr), "{case}: {}", y[0]);
-                lossy += 1;
-            }
-            assert_eq!((&x[..10], &x[11..]), (&y[..10], &y[11..]), "{case}");
+            assert_eq!(x, y, "{case}");
         }
     }
-    // the reads written whole (as of mmst 0.2.2)
-    assert!(lossy < 30, "{lossy}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

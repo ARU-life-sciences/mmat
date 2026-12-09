@@ -171,18 +171,13 @@ fn cram_reads_back_as_the_sam() {
                 mmst::sam::format_record(&mut back, r, &header);
             }
         }
-        // (lossy: the qualities of the records with IUPAC letters, below)
         let back = records(&String::from_utf8_lossy(&back));
         let ours = records(&text);
         assert_eq!(back.len(), ours.len(), "{kind}");
         for (b, o) in back.iter().zip(&ours) {
-            // mmst 0.2.2 stores a read without qualities that needs a base
-            // feature (an IUPAC letter other than N) without them, and
-            // decoders (htslib, htsjdk, mmst) then give its qualities as
-            // '?'; reported, to be fixed in mmst
-            let iupac = o[9].bytes().any(|c| !b"ACGTN".contains(&c));
-            assert_eq!(b[..10], o[..10], "{kind}");
-            assert!(b[10] == o[10] || iupac, "{kind}: {}", b[10]);
+            // QUAL too: mmst 0.2.4 marks a read with no qualities as such
+            // when it stores a base whole (an IUPAC letter other than N)
+            assert_eq!(b[..11], o[..11], "{kind}");
             assert_eq!(b.len(), o.len());
             for (bt, ot) in b[11..].iter().zip(&o[11..]) {
                 match (bt.strip_prefix(&ot[..5]), ot.split_at(5)) {

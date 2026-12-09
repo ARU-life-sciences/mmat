@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT AND BSD-3-Clause"
 description = "My minimal alignment toolkit: whole-genome alignment as FastGA makes it, and BLAST-like placement of sequences in a genome, in one library and one command."
-rust-version = "1.88"
+rust-version = "1.91"
 readme = "README.md"
 repository = "https://github.com/ARU-life-sciences/mmat"
 keywords = ["alignment", "genomics", "bioinformatics", "fastga", "blast"]
@@ -20,7 +20,7 @@ thiserror = "2"
 anyhow = "1"
 clap = { version = "4.5", features = ["derive", "wrap_help"], optional = true }
 # CRAM output (pure Rust, no C libraries)
-mmst = { version = "0.2.2", optional = true }
+mmst = { version = "0.2.4", optional = true }
 
 [dev-dependencies]
 # reads gzipped test data (already in the tree through mmft, with its backend)

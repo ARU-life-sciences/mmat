@@ -36,6 +36,8 @@
   given as the genome), with the same output, and refuse an index whose genome file has changed.
   One query against a 319 Mb genome: 0.52 s rather than 0.96 s from the command line, 0.09 s
   rather than 2.4 s through the library. Library: `mmat::Index`, `mmat::IndexOptions`.
+- mmst 0.2.4: CRAM records without qualities that contain IUPAC letters other than N now read
+  back with no qualities (mmst 0.2.2 gave `?`s). mmat now needs Rust 1.91 (mmst's zflate).
 - `libc` is now a dependency on all Unix systems; the crate leaves out `tests/`.
 
 ## 0.1.0 (Whiteochloa)
