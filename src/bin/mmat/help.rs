@@ -30,8 +30,9 @@ Inputs are FASTA, FASTQ or GenBank/EMBL, plain, gzip, BGZF or zstd (detected fro
 Errors go to stderr as one line starting 'mmat: ', with exit status 1 (2 for a bad command line).";
 
 pub const ALIGN_AFTER: &str = "\
-Output (-F): FastGA's lines, in FastGA's order at one thread at any -t (by the query's contig, then
-start, the target's contig and strand). Writes nothing if there are no alignments (FastGA fails).
+Output (-F): FastGA's lines, or for sam and cram records of the same alignments, in FastGA's order
+at one thread at any -t (by the query's contig, then start, the target's contig and strand). Writes
+nothing if there are no alignments (FastGA fails; SAM and CRAM: the header alone).
   paf    FastGA -paf, its default: no CIGAR. Columns 10 and 11 are estimates from the differences,
          as FastGA's; dv:f: is the divergence and df:i: the differences.
   pafx   FastGA -pafx: each alignment's path found again from its trace points, as FastGA's
@@ -42,6 +43,18 @@ start, the target's contig and strand). Writes nothing if there are no alignment
          fewer than its =.
   pafm   FastGA -pafm: the same with M for = and X.
   psl    FastGA -psl: PSL lines (no header), the blocks of the same paths.
+  sam    a record per alignment: the query genome's sequence as QNAME and the target's (the
+         query's, with itself) as RNAME, as in PAF and minimap2's SAM (whose reference comes
+         first; here it is second). The -pafx path between hard clips, with M for = and X
+         (--eqx: = and X), matches told from mismatches by the bases as samtools calmd tells
+         them; SEQ the query's bases as they align (--no-seq: '*'); MAPQ 255 and NM:i (the X, I
+         and D). Of a query sequence's alignments, the one with most matches is primary; going
+         down by matches, one overlapping a primary or supplementary one by over half the
+         shorter is secondary (0x100), any other supplementary (0x800), as minimap2 marks them.
+         The header lists every target sequence; query sequences with no alignment get no record.
+  cram   the same records as CRAM 3.1 (to -o FILE, or redirected), with the target genome as
+         the reference (samtools view -T TARGET.fa); its CIGARs read back with M. Records are in
+         the query's order, as for sam: samtools sort puts them in the reference's, for an index.
 
 --counts prints FastGA's -v lines instead of the alignments, and --counts=tsv the same counts as a
 header and one row: for the query's index and then the target's, its 40-mers kept and dropped and
@@ -57,6 +70,8 @@ Examples:
   mmat align genome.fa.gz > self.paf                              # a genome against itself
   mmat align -F pafx A.fa.gz B.fa.gz > out.paf                    # FastGA -pafx: with CIGARs
   mmat align -F psl A.fa.gz B.fa.gz > out.psl                     # FastGA -psl
+  mmat align -F sam --eqx A.fa.gz B.fa.gz > a_on_b.sam            # SAM, B the reference
+  mmat align -F cram -o a_on_b.cram A.fa.gz B.fa.gz               # the same as CRAM
   mmat align --counts=tsv A.fa.gz B.fa.gz > counts.tsv            # the counts alone, as a table";
 
 pub const SEARCH_AFTER: &str = "\

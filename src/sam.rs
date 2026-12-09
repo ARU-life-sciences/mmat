@@ -25,6 +25,12 @@
 //!   its whole sequence, as [`Writer::write_unmapped`] writes.
 //! - [`Writer::write`]: any [`Alignment`], hard-clipped as a hit, with only
 //!   `NM:i` (the SAM specification's).
+//! - [`align_sam`](crate::align::align_sam) and `align_cram` write genome
+//!   alignments as such records, with flags for primary, secondary and
+//!   supplementary records (see there).
+//!
+//! [`Writer::eqx`] writes CIGARs with `=` and `X` rather than `M`, and
+//! [`Writer::seq`] can leave the bases out (`*`).
 //!
 //! Numbers are formatted as blastn's SAM has them: `EV` and `BS` as C's
 //! `%g` (six significant digits), with e-values below 1e-180 as 0; `PI`
@@ -108,6 +114,8 @@ const I: u8 = 1;
 const D: u8 = 2;
 const S: u8 = 4;
 const H: u8 = 5;
+const EQ: u8 = 7;
+const X: u8 = 8;
 const OP_LETTERS: &[u8; 9] = b"MIDNSHP=X";
 
 /// A tag's value: an integer, or a real number kept as the text written.
@@ -128,6 +136,40 @@ struct Rec<'q> {
     tags: Vec<([u8; 2], Val)>,
 }
 
+/// How records are written: CIGARs with `=` and `X` or with `M`, and
+/// with the bases or without.
+#[derive(Clone, Copy)]
+struct Style {
+    eqx: bool,
+    seq: bool,
+}
+
+impl Default for Style {
+    fn default() -> Style {
+        Style { eqx: false, seq: true }
+    }
+}
+
+/// What a genome alignment's record is among its query sequence's: SAM
+/// wants one primary record a query, the rest secondary (`0x100`) or
+/// supplementary (`0x800`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Primary,
+    Secondary,
+    Supplementary,
+}
+
+impl Role {
+    fn flag(self) -> u16 {
+        match self {
+            Role::Primary => 0,
+            Role::Secondary => 0x100,
+            Role::Supplementary => 0x800,
+        }
+    }
+}
+
 /// How the query outside the alignment shows in a record.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Clip {
@@ -139,7 +181,7 @@ enum Clip {
 
 /// The complement of an upper-case IUPAC nucleotide letter (other letters
 /// are their own).
-fn complement(b: u8) -> u8 {
+pub(crate) fn complement(b: u8) -> u8 {
     match b {
         b'A' => b'T',
         b'C' => b'G',
@@ -204,7 +246,7 @@ fn pident(identities: u64, columns: u64) -> String {
 
 impl<'q> Rec<'q> {
     /// A mapped record for `aln`, and its counts.
-    fn mapped(aln: &Alignment, query: &'q Genome, target: &Genome, clip: Clip) -> (Rec<'q>, crate::Counts) {
+    fn mapped(aln: &Alignment, query: &'q Genome, target: &Genome, clip: Clip, style: Style) -> (Rec<'q>, crate::Counts) {
         let q = &aln.query;
         let qlen = query.seq_len(q.seq);
         // the clips in the record's order: the query reverse-complemented
@@ -218,6 +260,8 @@ impl<'q> Rec<'q> {
         }
         for (o, n) in path.iter() {
             let c = match o {
+                Op::Match if style.eqx => EQ,
+                Op::Mismatch if style.eqx => X,
                 Op::Match | Op::Mismatch => M,
                 Op::Insertion => I,
                 Op::Deletion => D,
@@ -232,6 +276,7 @@ impl<'q> Rec<'q> {
         }
         let mut seq = Vec::new();
         match clip {
+            _ if !style.seq => {}
             Clip::Hard => query.letters(q.seq, q.start, q.end, &mut seq),
             Clip::Soft => query.letters(q.seq, 0, qlen, &mut seq),
         }
@@ -255,8 +300,8 @@ impl<'q> Rec<'q> {
     }
 
     /// A hit as blastn writes it.
-    fn hit(hit: &Hit, query: &'q Genome, target: &Genome) -> Rec<'q> {
-        let (mut r, n) = Rec::mapped(&hit.aln, query, target, Clip::Hard);
+    fn hit(hit: &Hit, query: &'q Genome, target: &Genome, style: Style) -> Rec<'q> {
+        let (mut r, n) = Rec::mapped(&hit.aln, query, target, Clip::Hard, style);
         r.tags = vec![
             (*b"AS", Val::Int(hit.score as i64)),
             (*b"EV", Val::Real(evalue(hit.evalue))),
@@ -267,27 +312,30 @@ impl<'q> Rec<'q> {
         r
     }
 
-    /// Any alignment: hard clips and `NM`.
-    fn alignment(aln: &Alignment, query: &'q Genome, target: &Genome) -> Rec<'q> {
-        let (mut r, n) = Rec::mapped(aln, query, target, Clip::Hard);
+    /// Any alignment: hard clips and `NM`, flagged as `role` says.
+    fn alignment(aln: &Alignment, role: Role, query: &'q Genome, target: &Genome, style: Style) -> Rec<'q> {
+        let (mut r, n) = Rec::mapped(aln, query, target, Clip::Hard, style);
+        r.flag |= role.flag();
         r.tags = vec![(*b"NM", Val::Int(n.diffs() as i64))];
         r
     }
 
     /// A query with no alignment: flag 4 and its whole sequence.
-    fn unmapped(seq: usize, query: &'q Genome) -> Rec<'q> {
+    fn unmapped(seq: usize, query: &'q Genome, style: Style) -> Rec<'q> {
         let mut s = Vec::new();
-        query.letters(seq, 0, query.seq_len(seq), &mut s);
+        if style.seq {
+            query.letters(seq, 0, query.seq_len(seq), &mut s);
+        }
         s.make_ascii_uppercase();
         Rec { name: query.name(seq), flag: 4, at: None, mapq: 0, cigar: Vec::new(), seq: s, tags: Vec::new() }
     }
 
     /// A placement: its best hit soft-clipped, or unmapped.
-    fn placement(seq: usize, pl: &Placement, query: &'q Genome, target: &Genome) -> Rec<'q> {
+    fn placement(seq: usize, pl: &Placement, query: &'q Genome, target: &Genome, style: Style) -> Rec<'q> {
         let Some(best) = &pl.best else {
-            return Rec::unmapped(seq, query);
+            return Rec::unmapped(seq, query, style);
         };
-        let (mut r, n) = Rec::mapped(&best.aln, query, target, Clip::Soft);
+        let (mut r, n) = Rec::mapped(&best.aln, query, target, Clip::Soft, style);
         r.tags = vec![
             (*b"AS", Val::Int(best.score as i64)),
             (*b"EV", Val::Real(evalue(best.evalue))),
@@ -439,6 +487,7 @@ pub struct Writer<'a, W: Write> {
     program: Option<Program>,
     header: Header,
     temp_dir: Option<PathBuf>,
+    style: Style,
     started: bool,
     seen: Vec<bool>,
     order: Vec<usize>,
@@ -457,6 +506,7 @@ impl<'a, W: Write> Writer<'a, W> {
             program: None,
             header: Header::All,
             temp_dir: None,
+            style: Style::default(),
             started: false,
             seen: vec![false; target.len()],
             order: Vec::new(),
@@ -477,6 +527,20 @@ impl<'a, W: Write> Writer<'a, W> {
         self
     }
 
+    /// Writes CIGARs with `=` and `X` (minimap2's `--eqx`) rather than `M`
+    /// [default: `M`, as blastn's SAM has it].
+    pub fn eqx(mut self, eqx: bool) -> Self {
+        self.style.eqx = eqx;
+        self
+    }
+
+    /// Writes the bases in SEQ, or with `false` leaves them out (`*`)
+    /// [default: the bases].
+    pub fn seq(mut self, seq: bool) -> Self {
+        self.style.seq = seq;
+        self
+    }
+
     /// Where held records go past 64 MiB with [`Header::Blastn`]
     /// [default: [`std::env::temp_dir`], so `$TMPDIR`].
     pub fn temp_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -486,27 +550,27 @@ impl<'a, W: Write> Writer<'a, W> {
 
     /// Writes a hit of a sequence of `query`, as blastn does.
     pub fn write_hit(&mut self, hit: &Hit, query: &Genome) -> Result<()> {
-        let r = Rec::hit(hit, query, self.target);
+        let r = Rec::hit(hit, query, self.target, self.style);
         self.put(&r)
     }
 
     /// Writes the record for sequence `seq` of `query` placed as `placement`
     /// says: its best hit, or unmapped.
     pub fn write_placement(&mut self, seq: usize, placement: &Placement, query: &Genome) -> Result<()> {
-        let r = Rec::placement(seq, placement, query, self.target);
+        let r = Rec::placement(seq, placement, query, self.target, self.style);
         self.put(&r)
     }
 
     /// Writes an alignment of a sequence of `query`, with `NM` as its only
     /// tag.
     pub fn write(&mut self, aln: &Alignment, query: &Genome) -> Result<()> {
-        let r = Rec::alignment(aln, query, self.target);
+        let r = Rec::alignment(aln, Role::Primary, query, self.target, self.style);
         self.put(&r)
     }
 
     /// Writes sequence `seq` of `query` as unmapped.
     pub fn write_unmapped(&mut self, seq: usize, query: &Genome) -> Result<()> {
-        let r = Rec::unmapped(seq, query);
+        let r = Rec::unmapped(seq, query, self.style);
         self.put(&r)
     }
 
@@ -559,6 +623,25 @@ impl<'a, W: Write> Writer<'a, W> {
     }
 }
 
+/// A writer of genome alignments' records: [`Writer`] or `CramWriter`.
+pub(crate) trait Sink {
+    /// The genome the records' positions are on.
+    fn target(&self) -> &Genome;
+    /// Writes `aln`, of a sequence of `query`, flagged as `role` says.
+    fn put_role(&mut self, aln: &Alignment, role: Role, query: &Genome) -> Result<()>;
+}
+
+impl<W: Write> Sink for Writer<'_, W> {
+    fn target(&self) -> &Genome {
+        self.target
+    }
+
+    fn put_role(&mut self, aln: &Alignment, role: Role, query: &Genome) -> Result<()> {
+        let r = Rec::alignment(aln, role, query, self.target, self.style);
+        self.put(&r)
+    }
+}
+
 #[cfg(feature = "cram")]
 pub use cram::CramWriter;
 
@@ -568,7 +651,7 @@ mod cram {
     use std::io::Write;
     use std::sync::{Arc, OnceLock};
 
-    use super::{Program, Rec, Val, header_text};
+    use super::{Program, Rec, Role, Sink, Style, Val, header_text};
     use crate::search::Placement;
     use crate::{Alignment, Error, Genome, Hit, Result};
 
@@ -637,7 +720,7 @@ mod cram {
                     return Err(Error::invalid(format!("{}: a CIGAR run of {n} is too long for CRAM", self.name)));
                 }
                 r.cigar.push((n as u32) << 4 | op as u32);
-                if matches!(op, super::M | super::D) {
+                if matches!(op, super::M | super::D | super::EQ | super::X) {
                     ref_len += n as i64;
                 }
             }
@@ -719,6 +802,7 @@ mod cram {
         batch: Vec<mmst::Record>,
         pending: Vec<Vec<mmst::Record>>,
         threads: usize,
+        style: Style,
     }
 
     impl<'a, W: Write> CramWriter<'a, W> {
@@ -747,12 +831,21 @@ mod cram {
                 batch: Vec::new(),
                 pending: Vec::new(),
                 threads: 0,
+                style: Style::default(),
             })
         }
 
         /// Names `program` in an `@PG` line.
         pub fn program(mut self, program: Program) -> Self {
             self.program = Some(program);
+            self
+        }
+
+        /// Writes the bases, or with `false` leaves them out (CRAM's unknown
+        /// bases; readers give `*`) [default: the bases]. CRAM keeps no `=`
+        /// or `X` in CIGARs: readers give `M`.
+        pub fn seq(mut self, seq: bool) -> Self {
+            self.style.seq = seq;
             self
         }
 
@@ -767,26 +860,26 @@ mod cram {
         /// Writes a hit of a sequence of `query`, as
         /// [`Writer::write_hit`](super::Writer::write_hit).
         pub fn write_hit(&mut self, hit: &Hit, query: &Genome) -> Result<()> {
-            let r = Rec::hit(hit, query, self.target).cram()?;
+            let r = Rec::hit(hit, query, self.target, self.style).cram()?;
             self.put(r)
         }
 
         /// Writes a placement, as
         /// [`Writer::write_placement`](super::Writer::write_placement).
         pub fn write_placement(&mut self, seq: usize, placement: &Placement, query: &Genome) -> Result<()> {
-            let r = Rec::placement(seq, placement, query, self.target).cram()?;
+            let r = Rec::placement(seq, placement, query, self.target, self.style).cram()?;
             self.put(r)
         }
 
         /// Writes an alignment, as [`Writer::write`](super::Writer::write).
         pub fn write(&mut self, aln: &Alignment, query: &Genome) -> Result<()> {
-            let r = Rec::alignment(aln, query, self.target).cram()?;
+            let r = Rec::alignment(aln, Role::Primary, query, self.target, self.style).cram()?;
             self.put(r)
         }
 
         /// Writes sequence `seq` of `query` as unmapped.
         pub fn write_unmapped(&mut self, seq: usize, query: &Genome) -> Result<()> {
-            let r = Rec::unmapped(seq, query).cram()?;
+            let r = Rec::unmapped(seq, query, self.style).cram()?;
             self.put(r)
         }
 
@@ -847,6 +940,17 @@ mod cram {
             self.encode()?;
             self.w.take().expect("started").finish().map_err(cram_err)?;
             Ok(())
+        }
+    }
+
+    impl<W: Write> Sink for CramWriter<'_, W> {
+        fn target(&self) -> &Genome {
+            self.target
+        }
+
+        fn put_role(&mut self, aln: &Alignment, role: Role, query: &Genome) -> Result<()> {
+            let r = Rec::alignment(aln, role, query, self.target, self.style).cram()?;
+            self.put(r)
         }
     }
 }

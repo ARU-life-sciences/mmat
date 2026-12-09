@@ -5,7 +5,8 @@
 //! `-paf`), and [`align_psl`] its PSL (`-psl`): the same lines once sorted
 //! (FastGA's order depends on its threads, FG-12; mmat's is FastGA's at one
 //! thread). [`align_each`] hands over the same alignments, in the same
-//! order, as [`GenomeAlignment`]s; [`counts`] gives the numbers FastGA's
+//! order, as [`GenomeAlignment`]s; [`align_sam`] (and `align_cram`) writes
+//! them as SAM (or CRAM) records; [`counts`] gives the numbers FastGA's
 //! `-v` prints. FastGA builds
 //! an index of each genome on disk (GIXmake); mmat builds the same index in
 //! 4,096 parts by first 6 bases, kept in memory up to a limit (`--memory`) and
@@ -49,6 +50,7 @@ mod realign;
 mod seeds;
 mod spec;
 mod store;
+mod to_sam;
 #[cfg(test)]
 mod tests_fastga;
 mod wave;
@@ -61,6 +63,9 @@ use std::time::{Duration, Instant};
 
 pub use index::IndexCounts;
 pub use seeds::SeedCounts;
+#[cfg(feature = "cram")]
+pub use to_sam::align_cram;
+pub use to_sam::align_sam;
 
 use crate::paf::CigarTag;
 use crate::{Cigar, Error, Genome, Result, Span, par};

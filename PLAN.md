@@ -668,6 +668,60 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    2.3 to 4.5 times faster with paths in every format. Peak memory with paths was 2.02, 1.88, 2.02
    and 5.41 GB against 1.96, 1.86, 1.95 and 5.27 GB without (FastGA's search 1.56, 1.57, 2.76 and
    4.01 GB, its converter about 0.2 GB).
+14. SAM and CRAM from `align` (9 Dec 2026). `mmat align -F sam` writes a record per alignment in
+   the PAF's order, and `-F cram` the same records as CRAM through `sam::CramWriter`. The second
+   genome, PAF's target, is the reference (RNAME, with an `@SQ` line for each of its sequences, or
+   the first genome's with itself) and the first genome's sequences are the queries (QNAME), as
+   PAF's columns have them, as minimap2 writes SAM and as `paftools.js sam2paf` reads it back; it
+   is the reverse of minimap2's argument order, which takes the reference first. The CIGAR is the
+   `-pafx` path between hard clips (soft clips would put whole chromosomes in SEQ), with M for =
+   and X unless `--eqx` asks for them (SAM only: CRAM keeps M); SEQ is the aligned query bases,
+   upper case, reverse-complemented on the reverse strand (`--no-seq` writes `*`); MAPQ is 255 and
+   `NM:i` the CIGAR's X, I and D, not FastGA's df, which can be a few more (FG-25). A column is =
+   or X as the bases say, as `samtools calmd` reads them: the path compares two-bit codes, in which
+   FastGA reads IUPAC letters other than N as a, so an alignment whose spans hold any letter but a,
+   c, g or t is compared again letter by letter. SAM wants one primary record a query: as minimap2
+   marks them (its mask level 0.5), the alignment with the most matches (PAF column 10, then the
+   longest, then the first) is primary, and going down that order one that overlaps a primary or
+   supplementary alignment on the query by more than half the shorter of the two is secondary
+   (0x100), and any other supplementary (0x800), so the records without 0x100 tile each query
+   sequence and those with it are its other copies. Query sequences without an alignment get no
+   record (minimap2's `--sam-hit-only`), and with no alignments the header alone is written. The
+   library gains `align::align_sam` and `align::align_cram` (given a writer of the reference
+   genome), `GenomeAlignment::alignment` (an `Alignment`, for its CIGAR, cs string or `verify`),
+   and the builders `sam::Writer::eqx`, `sam::Writer::seq` and `sam::CramWriter::seq`. FastGA
+   writes no SAM, so the checks are of consistency: `tests/align_sam.rs` checks every record of the
+   fixture cases against FastGA's `-pafx` line and the bases, the flags against the rule, `-F sam`
+   and `--no-seq` against `--eqx`, the CRAM read back by mmst, and the command line;
+   `bench/alignsam_pairs.sh` runs `-F paf`, `pafx`, `sam --eqx`, `sam`, `sam --no-seq`, `cram` and
+   `cram --no-seq` on a genome pair and `bench/alignsam_check.py` checks each record against its
+   `-pafx` line in the same way, the CRAM read back by `samtools view` and `mmst view`, `samtools
+   quickcheck`, and `samtools calmd -e` on the sorted SAM (NM as mmat's, = and X where the bases
+   say). On the four genome pairs (one job each at 8 threads; with the final build, as3_napi
+   596640, as3_napiself 596649 and as3_bats 590026, and pieris with the build before it, 581809,
+   whose `-F sam --eqx` output is the final build's byte for byte on all four pairs, jobs
+   586826-586849) every record matched its `-pafx` line, every = and X its bases and every NM
+   calmd's: napi 578,204 records over 43 query sequences (43 primary, 188,512 supplementary,
+   389,649 secondary), pieris 270,888 over 39 (211,132 supplementary, 59,717 secondary), napiself
+   1,827,888 over 43 (215,546 supplementary, 1,612,299 secondary), and the bats 1,228,430 over 122
+   (879,672 supplementary, 348,636 secondary). Comparing the bases again changed no column on these
+   pairs. `samtools view` read the CRAM back as the SAM's records, as `mmst view` did for napi and
+   pieris (581808, 581809); for the others it was stopped after 30 minutes, as mmst (0.2.0 and
+   0.2.2 tried; 0.2.4's source is the same there) loads a whole reference sequence again for each
+   record of a slice over several sequences, keeping four (`CACHED` in its reference.rs), and
+   records in the query's order make every slice span several: pieris took 953 s against samtools'
+   2.3 s, napi 4,644 s against 3.2 s, and pieris sorted by position 1.6 s (job 584687). The CRAM is
+   about the PAF's size, 42.5, 29.7, 91.1 and 215.7 MB for napi, pieris, napiself and the bats
+   against 60.6, 28.9, 194.5 and 140.5 MB of PAF, 197, 132, 482 and 949 MB of `-pafx`, and 961,
+   338, 1,731 and 2,937 MB of `-F sam --eqx`; without the bases (`--no-seq`) the CRAM is 17.8,
+   11.6, 42.9 and 69.6 MB. Writing SAM or CRAM takes a few seconds more than `-pafx`, as each
+   record's query bases are read and written on the one thread that writes: in jobs 586826-586849,
+   run alternately twice, `-F sam --eqx` took 44, 43 to 47, 73 to 74 and 187 to 197 s against 39,
+   40 to 43, 61 to 62 and 158 to 159 s for `-pafx`, and `-F cram --no-seq` 44, 39, 70 and 175 s;
+   with the bases, `-F cram` took 40, 88 and 240 s on napi, napiself and the bats against `-F
+   paf`'s 34, 65 and 189 s (jobs 596640, 596649, 590026). Before the bases were compared again only
+   where a span holds a letter other than a, c, g or t, comparing every alignment's cost up to 14 s
+   more (napiself and the bats).
 
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;

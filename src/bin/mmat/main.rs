@@ -77,6 +77,10 @@ enum AlignFormat {
     Pafm,
     /// PSL (FastGA -psl)
     Psl,
+    /// SAM: a record per alignment, the target genome the reference
+    Sam,
+    /// CRAM: the same records, with the target genome as the reference
+    Cram,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -143,9 +147,16 @@ struct AlignArgs {
     #[arg(short = 'P', long, value_name = "DIR")]
     temp_dir: Option<PathBuf>,
     /// Output format: paf, pafx, pafm or psl (FastGA -paf, -pafx, -pafm,
-    /// -psl)
+    /// -psl), or sam or cram (see Output below)
     #[arg(short = 'F', long, value_enum, default_value_t = AlignFormat::Paf, value_name = "FORMAT", hide_possible_values = true)]
     format: AlignFormat,
+    /// With -F sam: CIGARs of =, X, I and D rather than M, I and D
+    /// (minimap2's --eqx)
+    #[arg(long)]
+    eqx: bool,
+    /// With -F sam or cram: no bases in the records (SEQ '*')
+    #[arg(long)]
+    no_seq: bool,
     /// Print the counts of seeds, chains and alignments, and no alignments:
     /// FastGA's -v lines, or with --counts=tsv a table
     #[arg(
@@ -570,6 +581,16 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
         AlignFormat::Pafm => CigarTag::M,
         _ => CigarTag::None,
     };
+    let sam_out = matches!(a.format, AlignFormat::Sam | AlignFormat::Cram) && a.counts.is_none();
+    if a.eqx && a.format != AlignFormat::Sam {
+        bail!("--eqx is for -F sam (CRAM keeps no = or X: its readers give M)");
+    }
+    if a.no_seq && !sam_out {
+        bail!("--no-seq is for -F sam or cram");
+    }
+    if a.format == AlignFormat::Cram && a.counts.is_none() {
+        check_cram(&a.common.out)?;
+    }
     let mut w = output(&a.common.out)?;
     let run = |q: &Genome, t: Option<&Genome>, w: &mut dyn Write| -> anyhow::Result<()> {
         match a.counts {
@@ -582,8 +603,24 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
                 w.write_all(text.as_bytes())?;
             }
             None => {
+                let tg = t.unwrap_or(q);
                 let n = match a.format {
                     AlignFormat::Psl => mmat::align::align_psl(q, t, &opts, w)?,
+                    AlignFormat::Sam => {
+                        let mut sw = sam::Writer::new(&mut *w, tg).program(program()).eqx(a.eqx).seq(!a.no_seq);
+                        let n = mmat::align::align_sam(q, t, &opts, &mut sw)?;
+                        sw.finish()?;
+                        n
+                    }
+                    #[cfg(feature = "cram")]
+                    AlignFormat::Cram => {
+                        let mut cw = cram_writer(&mut *w, tg, a.common.threads)?.seq(!a.no_seq);
+                        let n = mmat::align::align_cram(q, t, &opts, &mut cw)?;
+                        cw.finish()?;
+                        n
+                    }
+                    #[cfg(not(feature = "cram"))]
+                    AlignFormat::Cram => unreachable!("refused by check_cram"),
                     _ => mmat::align::align(q, t, &opts, w)?,
                 };
                 if a.verbose {

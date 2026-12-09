@@ -17,7 +17,7 @@ use std::process::Command;
 
 use mmat::align::{AlignOptions, GenomeAlignment, align, align_each, align_psl, counts};
 use mmat::paf::CigarTag;
-use mmat::{Alignment, Genome, Op};
+use mmat::{Genome, Op};
 
 fn data(f: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/align").join(f)
@@ -226,7 +226,7 @@ fn paths_match_fastga() {
                 assert!(more <= 4 && eq == x.matches() + more, "{x:?}");
                 assert_eq!(c.counts().columns(), x.block_len());
                 extra += more;
-                Alignment::new(x.query, x.target, x.reverse, c).unwrap().verify(a, tb).unwrap();
+                x.alignment().unwrap().verify(a, tb).unwrap();
                 Ok(())
             })
             .unwrap();

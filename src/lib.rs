@@ -23,7 +23,8 @@
 //!   (`-pafx`, `-pafm` or `-paf`, as [`align::AlignOptions::cigar`] says),
 //!   and [`align::align_psl`] its PSL (`-psl`), the same lines as FastGA's
 //!   once sorted; [`align::align_each`] gives the same alignments as values,
-//!   and [`align::counts`] the counts FastGA's `-v` prints.
+//!   [`align::align_sam`] (and `align::align_cram`) writes them as SAM (and
+//!   CRAM) records, and [`align::counts`] the counts FastGA's `-v` prints.
 //! - [`search::search`] finds what blastn finds with `-task dc-megablast`,
 //!   `blastn` or `blastn-short` ([`search::Task`]), with its scores and
 //!   e-values, and [`search::place`] each query's best place and how sure

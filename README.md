@@ -22,6 +22,9 @@ Five commands:
   `-F pafx` and `-F pafm` add FastGA's CIGARs (`-pafx`, `-pafm`) and `-F psl` writes its PSL
   (`-psl`): on the same four pairs the same lines once sorted, at 16 threads 2.3 to 4.5 times
   faster than FastGA and its converter together, and 1 to 19 seconds slower than without.
+  `-F sam` and `-F cram` write the same alignments as SAM or CRAM records, with the second genome
+  as the reference (PAF's target) and the -pafx paths as CIGARs (`--eqx` for = and X), primary,
+  supplementary and secondary as minimap2 marks them (FastGA writes no SAM).
   `--counts` gives the counts FastGA's `-v` prints, `--counts=tsv` the same as a table.
 - `mmat compat FastGA ARGS...`: FastGA's own command line, unchanged (`-pafx -T16 A.fa B.fa`),
   run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb` and `.gix` files) is
@@ -40,8 +43,9 @@ column.
 The library (`mmat`, the same crate) gives the same results as values: `mmat::align::align_each`
 each genome alignment, `mmat::search::search` each query's hits and `mmat::search::place` its
 place, with the alignment's CIGAR if asked for (`AlignOptions::cigar`), and writers for PAF,
-BLAST tables, SAM and CRAM (`mmat::sam`; CRAM through [mmst](https://crates.io/crates/mmst), the
-default `cram` feature); `mmat::Index` searches a saved index, one query at a time if need be.
+BLAST tables, SAM and CRAM (`mmat::sam`, and `mmat::align::align_sam` for genome alignments; CRAM
+through [mmst](https://crates.io/crates/mmst), the default `cram` feature); `mmat::Index` searches
+a saved index, one query at a time if need be.
 Its documentation is on [docs.rs](https://docs.rs/mmat).
 
 ## Install
