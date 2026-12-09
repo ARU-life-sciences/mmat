@@ -22,6 +22,11 @@
   from the `@PG` line; `--format cram` the same records as CRAM 3.1, with the genome as the
   reference. `mmat place --format sam|cram`: one record per query. Library: `mmat::sam::Writer`,
   and `sam::CramWriter` through mmst (the `cram` feature, on by default, pure Rust).
+- `mmat align -F sam` and `-F cram` write the alignments as SAM or CRAM records, with the second
+  genome as the reference; one primary record per query sequence, the others secondary or
+  supplementary as minimap2 marks them. `--eqx` gives = and X CIGARs (SAM only) and `--no-seq`
+  leaves the bases out. Library: `align::align_sam`, `align::align_cram`,
+  `GenomeAlignment::alignment`, `sam::Writer::eqx` and `seq`, `sam::CramWriter::seq`.
 - `mmat index GENOME` saves the genome with the places of its dc-megablast seed words
   (`GENOME.mmat`). `search` and `place` use it when it is there (or with `--index`, or a `.mmat`
   given as the genome), with the same output, and refuse an index whose genome file has changed.
