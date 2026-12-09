@@ -509,6 +509,49 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    limit, raise the scan's peak (the bats 2.46 GB against 2.19, napi 0.74 against 0.58), and on the
    butterflies the rise carries into the later phases.
 
+12. Memory, and the seed merge (9 Dec 2026). After step 11 mmat's peak was above FastGA's on the
+   butterflies: 1.46 to 1.60 GB on napi against 1.00. A build that counted its live allocations (job
+   451852) showed that on napi the process held 1.5 GB in the chains with 0.85 GB in use: glibc
+   keeps what a thread frees in its arena for the next allocation, and each phase frees blocks of
+   sizes the next does not ask for (the index's blocks, the parts' entries, the seeds' blocks), so
+   what the scan and the tables freed stayed resident under the chains. Three changes, none to what
+   is aligned. `malloc_trim` hands the free memory back after the scan, after the tables and after
+   each bucket of seeds (a fixed mmap threshold, `MALLOC_MMAP_THRESHOLD_`, held 1.26 GB instead but
+   took 15% longer, job 450707; without the trim after each bucket napi peaked at 1.03 to 1.08 GB
+   against 0.98 to 1.02, and napi with itself at 0.95 to 0.96 against 0.83 to 0.86, at the same
+   speed, job 569198). The search threads' two contig buffers are made as long as the longest contig
+   from the start: grown as contigs came, each could reach twice that, and napi's 16 took 357 MB,
+   not 242. And a thread hands its seeds of a bucket to the store 1,024 at a time, not 4,096: at
+   4,096 a thread's blocks for napi's 392 buckets took 25 MB, 200 MB over 8 threads in the tables.
+   In job 562042 (two runs of each build, alternating with bffe79e's, on one node) the peak fell to
+   1.00 GB on napi (bffe79e 1.57), 0.88 to 0.93 on pieris (1.47 to 1.50), 0.83 on napi with itself
+   (1.37 to 1.47) and 3.40 to 3.42 on the bats (4.54 to 4.59, FastGA 4.79), now near what
+   `AlignOptions::memory` says (the genomes, 1.5 times the budget and 64 MB a thread: 1.07 GB for
+   napi, 3.07 for the bats), where it had been 0.5 to 1.5 GB above. The times are as they were: napi
+   30.2 and 27.9 s (bffe79e 30.1 and 27.3), pieris 24.5 and 25.3 (23.8 and 23.5), napiself 45.8 and
+   48.1 (50.1 and 48.6), the bats 143.6 and 147.8 (142.9 and 144.9), with their tables 56.8 and 56.2
+   s (54.1 and 54.6) and chains 67.8 and 69.7 (69.9 and 70.4); memory handed back is faulted in
+   again when it is next asked for, some 10 s more system time on the bats (99 to 103 s against 88
+   to 91). One change was for speed, and it barely shows: the seed merge compares 40-mers as their
+   index entries, under a mask of the bases they must share, where it shifted each 40-mer out of its
+   entry and counted the leading zeros of two (`merges_match_their_first_form` checks that both
+   merges and both self merges give the first form's seeds and counts on random tables with long
+   shared prefixes). Its thread-seconds were lower in every case of jobs 558660 and 562042, by 1 to
+   15%, but the tables' sort and 40-mers vary as much between nodes: the bats' tables took 49.5 to
+   50.9 s against 55.5 to 55.6 in job 558660, and 56.2 to 56.8 against 54.1 to 54.6 in 562042. Tried
+   and left out: a radix pass on bases 7 to 10 before the tables' sort, with a scratch buffer kept
+   per thread (the bats' sort 145 to 149 thread-seconds against 145 to 147, and up to 0.4 GB more,
+   job 455471; step 11 found the same without the scratch); trimming every 64 parts in the tables as
+   well (no lower peak on the bats, 3.7 s more, job 454969); holding the chains to half the budget
+   (napi 1.02 GB but 6 s more, the bats 20 s more, job 452940); and putting each bucket's seeds in
+   place by contig pair as they are read, counted first, then sorting each pair's (the bats' sorting
+   took 36 to 37 thread-seconds against 61, but reading 50 against 23, the writes to thousands of
+   pairs' places missing the cache, and their chains 62.1 to 65.5 s against 63.0 to 67.4; on napi,
+   with a few pairs to a bucket, reading took 5.9 to 6.2 thread-seconds against 2.0 to 2.1 and
+   sorting 7.2 to 7.6 against 8.3 to 8.4; job 558660). So the bats' tables and chains are where step
+   11 left them, about 55 and 68 s on these nodes; what is left there is the waves (29% of the bats'
+   profile, job 451381), the two sorts (17%) and the merge (13%).
+
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;
 jobs 93721-93723, 95591-95592, 97411-97412). The waves (forward_wave and reverse_wave) are 76 to

@@ -437,6 +437,7 @@ pub(crate) fn rc40(x: u128) -> u128 {
 }
 
 /// Bases two 40-mers share at their start (40 if equal).
+#[cfg(test)]
 #[inline]
 pub(crate) fn lcp(x: u128, y: u128) -> u32 {
     if x == y { KMER as u32 } else { ((x ^ y).leading_zeros() - (128 - 2 * KMER as u32)) / 2 }
@@ -459,9 +460,17 @@ impl Table<'_> {
     }
 
     /// The `i`th 40-mer.
+    #[cfg(test)]
     #[inline]
     pub fn kmer(&self, i: usize) -> u128 {
         self.keys[self.start[i] as usize] >> 48
+    }
+
+    /// The entry of the `i`th 40-mer's first position: the 40-mer in the
+    /// top 80 bits, so that two compare as their 40-mers do, unless equal.
+    #[inline]
+    pub fn head(&self, i: usize) -> u128 {
+        self.keys[self.start[i] as usize]
     }
 
     /// How many times the `i`th 40-mer is seen.
@@ -482,6 +491,18 @@ impl Table<'_> {
     pub fn entries(&self, r: Range<usize>) -> &[u128] {
         &self.keys[self.start[r.start] as usize..self.start[r.end] as usize]
     }
+}
+
+/// The bases two entries' 40-mers share from their start (40 if equal).
+#[inline]
+pub(crate) fn lcp_entries(x: u128, y: u128) -> u32 {
+    ((x ^ y).leading_zeros() / 2).min(KMER as u32)
+}
+
+/// The bits of an entry that hold the first `len` bases of its 40-mer.
+#[inline]
+pub(crate) fn first_bases(len: u32) -> u128 {
+    !0u128 << (128 - 2 * len)
 }
 
 /// An entry's position.

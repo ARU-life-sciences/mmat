@@ -336,6 +336,8 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         Some(b) => Some(Side::new(b, threads, share(b), &dir)?),
         None => None,
     };
+    // the scan's blocks are freed, but glibc keeps them
+    trim();
     clock.lap("index scan");
     let other = sb.as_ref().unwrap_or(&sa);
     let frame = Frame { a_max: sa.longest, b_max: other.longest, a: sa.pack, b: other.pack };
@@ -465,6 +467,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         drop(s.parts);
         s.contigs
     });
+    trim();
     clock.lap(&format!(
         "tables and merge ({} index entries spilled, {:.2} GB; thread-seconds: 40-mers {:.1}, sort {:.1}, merge {:.1})",
         diag.entries_spilled,
@@ -508,8 +511,13 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     let mut outs: Vec<hits::PairOut> = Vec::new();
     let chains_start = Instant::now();
     // each thread loads contigs into the memory it loaded them into before
-    // (two buffers, as FastGA's threads have), not fresh memory each time
-    let spare: Vec<Mutex<Vec<Vec<u8>>>> = (0..threads.max(1)).map(|_| Mutex::new(Vec::new())).collect();
+    // (two buffers, as FastGA's threads have), not fresh memory each time;
+    // each as long as the longest contig with what follows it (the closing
+    // 4s and up to 1 kB of tail), from the start: grown as contigs came,
+    // a buffer could reach twice that (napi's 16 were 357 MB, not 242)
+    let cap = a_max.max(b_max) as usize + 2048;
+    let spare: Vec<Mutex<Vec<Vec<u8>>>> =
+        (0..threads.max(1)).map(|_| Mutex::new(vec![Vec::with_capacity(cap), Vec::with_capacity(cap)])).collect();
     par::sized(
         threads,
         sizes,
@@ -553,10 +561,13 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
                 }
             }
             *spare[thread].lock().unwrap() = w.take_spare();
+            let nseeds = s.len();
+            drop(s);
+            trim();
             let bt = BucketTime {
                 unpacked: w.unpacked,
                 bucket: bi,
-                seeds: s.len() as u64,
+                seeds: nseeds as u64,
                 pairs: npairs,
                 take: take.as_secs_f64(),
                 sort: sort.as_secs_f64(),
@@ -825,8 +836,25 @@ impl Clock {
     }
 }
 
-/// A thread hands its seeds of a bucket to the store this many at a time.
-const FLUSH: usize = 1 << 12;
+/// Hands the memory malloc holds free back to the system. glibc keeps
+/// what a thread frees in its arena for the next allocation, and each phase
+/// frees blocks of sizes the next does not ask for: on napi the process
+/// held 1.5 GB with 0.85 GB in use (`MMAT_TIMES` against a count of the
+/// allocations). Trimmed after the scan, after the tables and after each
+/// bucket of seeds, it peaked at 1.0 GB, at the same speed; cutting the
+/// mmap threshold instead held 1.26 GB and took 15% longer (jobs 450707,
+/// 451852, 454969).
+fn trim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only releases free memory
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// A thread hands its seeds of a bucket to the store this many at a time
+/// (16 kB: each thread has a block for each of up to 512 buckets).
+const FLUSH: usize = 1 << 10;
 /// Groups of contigs of each genome for the buckets of seeds.
 const GROUPS: usize = 16;
 

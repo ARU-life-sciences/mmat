@@ -2,7 +2,10 @@
 //! genome's index is matched to the second's as far as it can be, and seeds
 //! are made where that longest match is rare enough.
 
-use super::index::{KMER, Table, lcp, post};
+use super::index::{KMER, Table, first_bases, lcp_entries, post};
+
+/// The position bits of an index entry.
+const POST: u128 = (1 << 48) - 1;
 
 /// Counts as FastGA reports them after its seed merge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,30 +46,34 @@ const MIN_SEED: u32 = 12;
 /// its seed length; if the 40-mers of `b` that share that prefix are seen
 /// fewer than `freq` times in all, each forward position of `x` is paired
 /// with each of their positions. `seed(a_post, b_post, len)` gets each pair.
+///
+/// The 40-mers are compared as their entries ([`Table::head`]): `x`'s with
+/// its position cleared is below every entry of a greater or equal 40-mer.
 pub(crate) fn merge(a: &Table, b: &Table, freq: u32, n: &mut SeedCounts, mut seed: impl FnMut(u64, u64, u32)) {
     let nb = b.len();
     let mut p = 0;
     for ai in 0..a.len() {
-        let x = a.kmer(ai);
-        while p < nb && b.kmer(p) < x {
+        let x = a.head(ai) & !POST;
+        while p < nb && b.head(p) < x {
             p += 1;
         }
-        let below = if p > 0 { lcp(x, b.kmer(p - 1)) } else { 0 };
-        let above = if p < nb { lcp(x, b.kmer(p)) } else { 0 };
+        let below = if p > 0 { lcp_entries(x, b.head(p - 1)) } else { 0 };
+        let above = if p < nb { lcp_entries(x, b.head(p)) } else { 0 };
         let len = below.max(above);
         if len < MIN_SEED {
             continue;
         }
         // the 40-mers of b sharing len bases with x lie around p; stop
         // counting at freq
+        let shared = first_bases(len);
         let mut total = 0;
         let mut lo = p;
-        while lo > 0 && lcp(x, b.kmer(lo - 1)) >= len && total < freq {
+        while lo > 0 && (x ^ b.head(lo - 1)) & shared == 0 && total < freq {
             lo -= 1;
             total += b.count(lo);
         }
         let mut hi = p;
-        while hi < nb && lcp(x, b.kmer(hi)) >= len && total < freq {
+        while hi < nb && (x ^ b.head(hi)) & shared == 0 && total < freq {
             total += b.count(hi);
             hi += 1;
         }
@@ -89,6 +96,53 @@ pub(crate) fn merge(a: &Table, b: &Table, freq: u32, n: &mut SeedCounts, mut see
         }
     }
     debug_assert!(MIN_SEED <= KMER as u32);
+}
+
+/// [`merge`] as it was written first, comparing 40-mers, for the tests.
+#[cfg(test)]
+pub(crate) fn merge_ref(a: &Table, b: &Table, freq: u32, n: &mut SeedCounts, mut seed: impl FnMut(u64, u64, u32)) {
+    use super::index::lcp;
+    let nb = b.len();
+    let mut p = 0;
+    for ai in 0..a.len() {
+        let x = a.kmer(ai);
+        while p < nb && b.kmer(p) < x {
+            p += 1;
+        }
+        let below = if p > 0 { lcp(x, b.kmer(p - 1)) } else { 0 };
+        let above = if p < nb { lcp(x, b.kmer(p)) } else { 0 };
+        let len = below.max(above);
+        if len < MIN_SEED {
+            continue;
+        }
+        let mut total = 0;
+        let mut lo = p;
+        while lo > 0 && lcp(x, b.kmer(lo - 1)) >= len && total < freq {
+            lo -= 1;
+            total += b.count(lo);
+        }
+        let mut hi = p;
+        while hi < nb && lcp(x, b.kmer(hi)) >= len && total < freq {
+            total += b.count(hi);
+            hi += 1;
+        }
+        if total >= freq {
+            continue;
+        }
+        let bs = b.entries(lo..hi);
+        for &ae in a.entries(ai..ai + 1) {
+            let ap = post(ae);
+            if ap & 1 != 0 {
+                continue;
+            }
+            n.seeds += total as u64;
+            n.length += total as u64 * len as u64;
+            n.positions += 1;
+            for &be in bs {
+                seed(ap, post(be), len);
+            }
+        }
+    }
 }
 
 /// What the self merge counts, before FastGA's halving: seeds and their
@@ -168,6 +222,87 @@ pub(crate) fn merge_self(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl F
     // lcp with a neighbour in the same 12-base panel, else 11 (FastGA's
     // sentinel)
     let near = |x: u128, i: usize| {
+        let l = lcp_entries(x, a.head(i));
+        if l >= MIN_SEED { l } else { MIN_SEED - 1 }
+    };
+    let mut prev: Option<u128> = None;
+    for xi in 0..nk {
+        // its entry with the position cleared (see [`merge`])
+        let x = a.head(xi) & !POST;
+        if prev.is_some_and(|p| x >> 104 != p >> 104) {
+            panel = xi;
+        }
+        prev = Some(x);
+        let pfx = (x >> 112) as usize & 0xffff;
+        n.kmers[pfx] += 1;
+        let c = a.count(xi);
+        // FastGA counts every seed's length as this, even those of 40
+        let below = if xi > 0 { near(x, xi - 1) } else { MIN_SEED - 1 };
+        let above = if xi + 1 < nk { near(x, xi + 1) } else { MIN_SEED - 1 };
+        let len = below.max(above);
+        let own = a.entries(xi..xi + 1);
+        if c > 1 {
+            let pairs = c as u64 * (c as u64 - 1);
+            n.seeds[pfx] += pairs;
+            n.length[pfx] += pairs * len as u64;
+            n.positions += c as u64;
+            for &p in own {
+                for &q in own {
+                    if p != q {
+                        seed(post(p), post(q), KMER as u32);
+                    }
+                }
+            }
+            continue;
+        }
+        if len < MIN_SEED {
+            n.positions += 1;
+            continue;
+        }
+        let shared = first_bases(len);
+        let mut total = 1;
+        let mut lo = xi;
+        while lo > 0 && (x ^ a.head(lo - 1)) & shared == 0 && total < freq {
+            lo -= 1;
+            total += a.count(lo);
+        }
+        let mut hi = xi + 1;
+        while hi < nk && (x ^ a.head(hi)) & shared == 0 && total < freq {
+            total += a.count(hi);
+            hi += 1;
+        }
+        if total >= freq {
+            continue;
+        }
+        n.seeds[pfx] += total as u64 - 1;
+        n.length[pfx] += (total as u64 - 1) * len as u64;
+        n.positions += 1;
+        let p = post(own[0]);
+        for &q in a.entries(lo..hi) {
+            if post(q) != p {
+                seed(p, post(q), len);
+            }
+        }
+        // where the range and this 40-mer's position are in the ring
+        let (first, mine) = (a.first(lo) - a.first(panel), a.first(xi) - a.first(panel));
+        if mine / RING > first / RING {
+            seed(p, p, len);
+        }
+    }
+}
+
+/// [`merge_self`] as it was written first, comparing 40-mers, for the
+/// tests.
+#[cfg(test)]
+pub(crate) fn merge_self_ref(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u64, u64, u32)) {
+    use super::index::lcp;
+    const RING: u32 = 4096;
+    let nk = a.len();
+    // the first 40-mer of the current 12-base panel
+    let mut panel = 0;
+    // lcp with a neighbour in the same 12-base panel, else 11 (FastGA's
+    // sentinel)
+    let near = |x: u128, i: usize| {
         let l = lcp(x, a.kmer(i));
         if l >= MIN_SEED { l } else { MIN_SEED - 1 }
     };
@@ -231,6 +366,64 @@ pub(crate) fn merge_self(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl F
         let (first, mine) = (a.first(lo) - a.first(panel), a.first(xi) - a.first(panel));
         if mine / RING > first / RING {
             seed(p, p, len);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::index::{IndexCounts, table};
+
+    /// A part's index entries: 40-mers from a few, each a variant of one
+    /// before it past its first 12 bases (so many share prefixes of 12 to
+    /// 39 bases), each seen 1 to 14 times at random positions.
+    fn entries(seed: u64, n: usize) -> Vec<u128> {
+        let mut x = seed;
+        let mut next = move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x >> 11
+        };
+        let part = 0x5a5u128 << 68;
+        let mut kmers: Vec<u128> = Vec::new();
+        let mut out = Vec::new();
+        while out.len() < n {
+            let k = if kmers.is_empty() || next() % 5 == 0 {
+                part | ((next() as u128) << 40 | next() as u128) & ((1 << 68) - 1)
+            } else {
+                // change a base at 13 to 40 of an earlier 40-mer
+                let k = kmers[next() as usize % kmers.len()];
+                let at = 12 + next() % 28;
+                let sh = 2 * (39 - at);
+                k & !(3 << sh) | ((next() as u128 & 3) << sh)
+            };
+            kmers.push(k);
+            for _ in 0..1 + next() % 14 {
+                out.push(k << 48 | (next() & ((1 << 48) - 1)) as u128);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn merges_match_their_first_form() {
+        for s in 0..40 {
+            let (mut ka, mut kb) = (entries(s, 3000), entries(s + 1000, 3000));
+            // b shares some of a's 40-mers
+            kb.extend(ka.iter().step_by(3).map(|&e| e ^ 0x10));
+            let mut na = IndexCounts::default();
+            let (ta, tb) = (table(&mut ka, 10, &mut na), table(&mut kb, 10, &mut na));
+            let (mut n1, mut n2) = (SeedCounts::default(), SeedCounts::default());
+            let (mut s1, mut s2) = (Vec::new(), Vec::new());
+            merge(&ta, &tb, 10, &mut n1, |a, b, l| s1.push((a, b, l)));
+            merge_ref(&ta, &tb, 10, &mut n2, |a, b, l| s2.push((a, b, l)));
+            assert!(!s1.is_empty() && s1 == s2 && n1 == n2);
+            let (mut r1, mut r2) = (SelfRaw::new(), SelfRaw::new());
+            let (mut s1, mut s2) = (Vec::new(), Vec::new());
+            merge_self(&ta, 10, &mut r1, |a, b, l| s1.push((a, b, l)));
+            merge_self_ref(&ta, 10, &mut r2, |a, b, l| s2.push((a, b, l)));
+            assert!(!s1.is_empty() && s1 == s2);
+            assert!(r1.seeds == r2.seeds && r1.length == r2.length && r1.kmers == r2.kmers && r1.positions == r2.positions);
         }
     }
 }

@@ -37,6 +37,17 @@ pub(crate) trait Record: Copy + Send + Default {
     /// The record after `last` in a block, from `b` at `*i`, moving `*i`
     /// past it.
     fn decode(b: &[u8], i: &mut usize, last: Self) -> Self;
+
+    /// Appends the `n` records of a block's bytes `b` to `out`.
+    fn decode_block(b: &[u8], n: usize, out: &mut Vec<Self>) {
+        out.reserve(n);
+        let (mut i, mut last) = (0, Self::default());
+        for _ in 0..n {
+            last = Self::decode(b, &mut i, last);
+            out.push(last);
+        }
+        debug_assert_eq!(i, b.len());
+    }
 }
 
 /// A seed ([`super::chain::Placed`]): its 16 bytes.
@@ -50,6 +61,13 @@ impl Record for u128 {
         let x = u128::from_le_bytes(b[*i..*i + 16].try_into().expect("16 bytes"));
         *i += 16;
         x
+    }
+
+    /// The bytes as they are (a copy, where the loop of
+    /// [`Record::decode`]s does not become one).
+    fn decode_block(b: &[u8], n: usize, out: &mut Vec<u128>) {
+        debug_assert_eq!(b.len(), 16 * n);
+        out.extend(b.as_chunks::<16>().0.iter().map(|&c| u128::from_le_bytes(c)));
     }
 }
 
@@ -117,17 +135,6 @@ impl<R: Record> Block<R> {
         self.n = 0;
         self.last = R::default();
     }
-}
-
-/// Appends the `n` records of a block's bytes `b` to `out`.
-fn decode_block<R: Record>(b: &[u8], n: usize, out: &mut Vec<R>) {
-    out.reserve(n);
-    let (mut i, mut last) = (0, R::default());
-    for _ in 0..n {
-        last = R::decode(b, &mut i, last);
-        out.push(last);
-    }
-    debug_assert_eq!(i, b.len());
 }
 
 /// A bucket's blocks in memory: their bytes and records.
@@ -273,7 +280,7 @@ impl<R: Record> Store<R> {
     /// Takes all of bucket `b`'s records (in no particular order).
     pub(crate) fn take(&self, b: usize) -> Result<Vec<R>> {
         let mut v = Vec::with_capacity(self.len(b));
-        self.drain(b, |bytes, n| decode_block(bytes, n, &mut v))?;
+        self.drain(b, |bytes, n| R::decode_block(bytes, n, &mut v))?;
         Ok(v)
     }
 
@@ -283,7 +290,7 @@ impl<R: Record> Store<R> {
         let mut recs = Vec::new();
         self.drain(b, |bytes, n| {
             recs.clear();
-            decode_block(bytes, n, &mut recs);
+            R::decode_block(bytes, n, &mut recs);
             each(&recs);
         })
     }
@@ -469,7 +476,7 @@ mod tests {
                 blk.push(x);
             }
             let mut got: Vec<u64> = Vec::new();
-            decode_block(&blk.bytes, blk.len(), &mut got);
+            u64::decode_block(&blk.bytes, blk.len(), &mut got);
             assert_eq!(got, want[..n], "{n}");
         }
     }
@@ -503,7 +510,7 @@ mod tests {
         let bytes = blk.bytes.len();
         assert!(bytes < 2 * want.len() + want.len() / 50, "{bytes} bytes for {} positions", want.len());
         let mut got: Vec<u64> = Vec::new();
-        decode_block(&blk.bytes, blk.len(), &mut got);
+        u64::decode_block(&blk.bytes, blk.len(), &mut got);
         assert_eq!(got, want);
     }
 }
