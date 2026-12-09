@@ -12,8 +12,8 @@ use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mmat::align::{AlignOptions, Counts, IndexCounts};
 use mmat::paf::CigarTag;
-use mmat::search::{SearchOptions, Task, place, search};
-use mmat::{Genome, blast, sam};
+use mmat::search::{Placement, SearchOptions, Task, place, search};
+use mmat::{Genome, Hit, Index, IndexOptions, blast, sam};
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +42,9 @@ enum Cmd {
     /// Place each sequence in a genome: its best hit, and how sure it is
     #[command(after_help = help::PLACE_AFTER)]
     Place(PlaceArgs),
+    /// Index a genome for many searches and places (GENOME.mmat)
+    #[command(after_help = help::INDEX_AFTER)]
+    Index(IndexArgs),
     /// Run a FastGA command line as it is: mmat compat FastGA ARGS...
     #[command(subcommand)]
     Compat(CompatCmd),
@@ -207,6 +210,8 @@ struct SearchArgs {
     #[arg(long, value_enum, default_value = "blast", value_name = "FORMAT")]
     format: SearchFormat,
     #[command(flatten)]
+    use_index: UseIndex,
+    #[command(flatten)]
     common: Common,
 }
 
@@ -235,7 +240,35 @@ struct PlaceArgs {
     #[arg(long, value_enum, default_value = "tsv", value_name = "FORMAT")]
     format: PlaceFormat,
     #[command(flatten)]
+    use_index: UseIndex,
+    #[command(flatten)]
     common: Common,
+}
+
+#[derive(Args)]
+struct UseIndex {
+    /// Use this index of the genome [default: GENOME.mmat, if there is one]
+    #[arg(long, value_name = "FILE", conflicts_with = "no_index")]
+    index: Option<PathBuf>,
+    /// Read the genome, even if GENOME.mmat is there
+    #[arg(long)]
+    no_index: bool,
+}
+
+#[derive(Args)]
+struct IndexArgs {
+    /// The genome to index
+    genome: PathBuf,
+    /// The index file [default: GENOME.mmat]
+    #[arg(short, long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// The blastn task whose seeds to index (only dc-megablast so far; the
+    /// other tasks search an index by scanning its genome)
+    #[arg(long, default_value = "dc-megablast", value_parser = parse_task)]
+    task: Task,
+    /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
+    #[arg(short, long, default_value_t = 0, hide_default_value = true)]
+    threads: usize,
 }
 
 /// The output file, or stdout.
@@ -255,6 +288,89 @@ fn open_both(queries: &Path, genome: &Path) -> anyhow::Result<(Genome, Genome)> 
         let q = q.join().expect("reading the queries panicked")?;
         Ok((q, g))
     })
+}
+
+/// GENOME.mmat, where `mmat index GENOME` puts the index.
+fn index_path(genome: &Path) -> PathBuf {
+    let mut p = genome.as_os_str().to_owned();
+    p.push(".mmat");
+    p.into()
+}
+
+/// The genome to search: read, or an index of it.
+enum Target {
+    Genome(Genome),
+    Index(Index),
+}
+
+impl Target {
+    fn genome(&self) -> &Genome {
+        match self {
+            Target::Genome(g) => g,
+            Target::Index(ix) => ix.genome(),
+        }
+    }
+
+    /// [`search`], or the index's [`Index::search_all`].
+    fn search(&self, queries: &Genome, opts: &SearchOptions, each: impl FnMut(usize, Vec<Hit>) -> mmat::Result<()>) -> mmat::Result<()> {
+        match self {
+            Target::Genome(g) => search(queries, g, opts, each),
+            Target::Index(ix) => ix.search_all(queries, opts, each),
+        }
+    }
+
+    /// [`place`], or the index's [`Index::place_all`].
+    fn place(&self, queries: &Genome, opts: &SearchOptions, each: impl FnMut(usize, Placement) -> mmat::Result<()>) -> mmat::Result<()> {
+        match self {
+            Target::Genome(g) => place(queries, g, opts, each),
+            Target::Index(ix) => ix.place_all(queries, opts, each),
+        }
+    }
+}
+
+/// Reads the queries, and at the same time the genome or its index: the
+/// index given, else GENOME itself if it is an index (a .mmat file), else
+/// GENOME.mmat if there is one. An index found or given for GENOME must
+/// have been built from GENOME as it is now.
+fn open_target(queries: &Path, genome: &Path, u: &UseIndex) -> anyhow::Result<(Genome, Target)> {
+    let auto = index_path(genome);
+    let found = match &u.index {
+        _ if u.no_index => None,
+        Some(ix) => Some((ix.clone(), true)),
+        None if genome.extension().is_some_and(|e| e == "mmat") => Some((genome.to_path_buf(), false)),
+        None if auto.is_file() => Some((auto, true)),
+        None => None,
+    };
+    let Some((path, check)) = found else {
+        let (q, g) = open_both(queries, genome)?;
+        return Ok((q, Target::Genome(g)));
+    };
+    std::thread::scope(|s| {
+        let q = s.spawn(|| Genome::open(queries));
+        let ix = Index::open(&path)?;
+        if check && !ix.built_from(genome)? {
+            bail!(
+                "{} was not built from {} as it is now: index it again (mmat index), or give --no-index",
+                path.display(),
+                genome.display()
+            );
+        }
+        let q = q.join().expect("reading the queries panicked")?;
+        Ok((q, Target::Index(ix)))
+    })
+}
+
+fn run_index(a: IndexArgs) -> anyhow::Result<()> {
+    let mut opts = IndexOptions::default();
+    opts.task = a.task;
+    opts.threads = a.threads;
+    let out = match a.out {
+        Some(o) => o,
+        None if a.genome == Path::new("-") => bail!("give the index file (-o FILE) for a genome from stdin"),
+        None => index_path(&a.genome),
+    };
+    Index::build_from_file(&a.genome, &opts)?.save(&out)?;
+    Ok(())
 }
 
 /// A task from blastn's name for it.
@@ -296,14 +412,15 @@ fn run_search(a: SearchArgs) -> anyhow::Result<()> {
     if a.format == SearchFormat::Cram {
         check_cram(&a.common.out)?;
     }
-    let (queries, genome) = open_both(&a.queries, &a.genome)?;
+    let (queries, target) = open_target(&a.queries, &a.genome, &a.use_index)?;
+    let genome = target.genome();
     let out = output(&a.common.out)?;
     match a.format {
         SearchFormat::Blast => {
             let mut w = blast::Writer::new(out);
-            search(&queries, &genome, &opts, |_, hits| {
+            target.search(&queries, &opts, |_, hits| {
                 for h in &hits {
-                    w.write(h, &queries, &genome)?;
+                    w.write(h, &queries, genome)?;
                 }
                 Ok(())
             })?;
@@ -312,8 +429,8 @@ fn run_search(a: SearchArgs) -> anyhow::Result<()> {
         SearchFormat::Sam => {
             // blastn's header lists the sequences hit, so the records are
             // held (past 64 MiB in a temp file in $TMPDIR) until the end
-            let mut w = sam::Writer::new(out, &genome).header(sam::Header::Blastn).program(program());
-            search(&queries, &genome, &opts, |_, hits| {
+            let mut w = sam::Writer::new(out, genome).header(sam::Header::Blastn).program(program());
+            target.search(&queries, &opts, |_, hits| {
                 for h in &hits {
                     w.write_hit(h, &queries)?;
                 }
@@ -323,8 +440,8 @@ fn run_search(a: SearchArgs) -> anyhow::Result<()> {
         }
         #[cfg(feature = "cram")]
         SearchFormat::Cram => {
-            let mut w = cram_writer(out, &genome, a.common.threads)?;
-            search(&queries, &genome, &opts, |_, hits| {
+            let mut w = cram_writer(out, genome, a.common.threads)?;
+            target.search(&queries, &opts, |_, hits| {
                 for h in &hits {
                     w.write_hit(h, &queries)?;
                 }
@@ -348,20 +465,21 @@ fn run_place(a: PlaceArgs) -> anyhow::Result<()> {
     if a.format == PlaceFormat::Cram {
         check_cram(&a.common.out)?;
     }
-    let (queries, genome) = open_both(&a.queries, &a.genome)?;
+    let (queries, target) = open_target(&a.queries, &a.genome, &a.use_index)?;
+    let genome = target.genome();
     let out = output(&a.common.out)?;
     match a.format {
-        PlaceFormat::Tsv => place_tsv(&queries, &genome, &opts, out),
+        PlaceFormat::Tsv => place_tsv(&queries, &target, &opts, out),
         PlaceFormat::Sam => {
-            let mut w = sam::Writer::new(out, &genome).program(program());
-            place(&queries, &genome, &opts, |qi, pl| w.write_placement(qi, &pl, &queries))?;
+            let mut w = sam::Writer::new(out, genome).program(program());
+            target.place(&queries, &opts, |qi, pl| w.write_placement(qi, &pl, &queries))?;
             w.finish()?;
             Ok(())
         }
         #[cfg(feature = "cram")]
         PlaceFormat::Cram => {
-            let mut w = cram_writer(out, &genome, a.common.threads)?;
-            place(&queries, &genome, &opts, |qi, pl| w.write_placement(qi, &pl, &queries))?;
+            let mut w = cram_writer(out, genome, a.common.threads)?;
+            target.place(&queries, &opts, |qi, pl| w.write_placement(qi, &pl, &queries))?;
             w.finish()?;
             Ok(())
         }
@@ -371,12 +489,13 @@ fn run_place(a: PlaceArgs) -> anyhow::Result<()> {
 }
 
 /// place's table: a header, then a line per query.
-fn place_tsv(queries: &Genome, genome: &Genome, opts: &SearchOptions, mut w: impl Write) -> anyhow::Result<()> {
+fn place_tsv(queries: &Genome, target: &Target, opts: &SearchOptions, mut w: impl Write) -> anyhow::Result<()> {
+    let genome = target.genome();
     writeln!(
         w,
         "#query\tqlen\tqstart\tqend\tstrand\ttarget\ttlen\ttstart\ttend\tpident\tlength\tevalue\tbits\thits\tnext_bits"
     )?;
-    place(queries, genome, opts, |qi, pl| {
+    target.place(queries, opts, |qi, pl| {
         let name = queries.name(qi);
         let qlen = queries.seq_len(qi);
         let Some(best) = &pl.best else {
@@ -490,6 +609,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Align(a) => run_align(a),
         Cmd::Search(a) => run_search(a),
         Cmd::Place(a) => run_place(a),
+        Cmd::Index(a) => run_index(a),
         Cmd::Compat(CompatCmd::Fastga(a)) => compat::fastga(&a.args),
     }
 }

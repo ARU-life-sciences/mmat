@@ -17,7 +17,7 @@ What mmat replaces:
   FastGA -pafx, -pafm, -psl              mmat align -F pafx, -F pafm, -F psl
   FastGA -v                              mmat align -v; --counts[=tsv] for the counts alone
   FastGA ARGS...                         mmat compat FastGA ARGS... (FastGA's command line as it is)
-  makeblastdb                            not needed
+  makeblastdb                            not needed; mmat index for many searches of one genome
   blastn -task dc-megablast -outfmt 6    mmat search
   blastn ... -outfmt '17 SQ SR'          mmat search --format sam (or cram)
   blastn -task blastn -outfmt 6          mmat search --task blastn (and so for blastn-short)
@@ -79,12 +79,17 @@ Output (--format):
          GENOME (plain or bgzipped) or mmst view -T GENOME. Reals in tags are single-precision, as
          in BAM, so e-values below about 1e-38 read back as 0.
 
+With GENOME.mmat there ('mmat index GENOME'), the genome is read from it rather than from GENOME,
+and a few queries' words are looked up in it rather than found by scanning the genome: the same
+hits, sooner. --index FILE names another index of GENOME, and --no-index reads GENOME.
+
 Examples:
   mmat search genes.fa genome.fa.gz > hits.tsv                    # dc-megablast, -outfmt 6
   mmat search -e 1e-10 -t 16 genes.fa genome.fa.gz
   mmat search --format sam genes.fa genome.fa.gz > hits.sam       # -outfmt '17 SQ SR'
   mmat search --task blastn repeats.fa genome.fa.gz               # words of 11, one hit enough
-  mmat search --task blastn-short primers.fa genome.fa.gz         # queries under 50 bases";
+  mmat search --task blastn-short primers.fa genome.fa.gz         # queries under 50 bases
+  mmat search gene.fa genome.fa.gz.mmat                           # an index, without its genome";
 
 pub const PLACE_AFTER: &str = "\
 Output (--format):
@@ -97,6 +102,9 @@ Output (--format):
          search's tags, but NM:i as SAM counts it (mismatches and gap columns), with XN:i (hits)
          and XB:f (next_bits, left out if none). A query with no hit is unmapped (flag 4).
   cram   the same records as CRAM 3.1, as search --format cram writes them.
+
+Uses GENOME.mmat ('mmat index GENOME') as 'mmat search' does: the same places, sooner for a few
+queries.
 
 Examples:
   mmat place pieces.fa genome.fa.gz > placed.tsv
@@ -120,3 +128,16 @@ FastGA would align those instead.
 Examples:
   mmat compat FastGA -pafx -T16 A.fa.gz B.fa.gz > out.paf
   mmat compat FastGA -psl -v genome.fa > self.psl";
+
+pub const INDEX_AFTER: &str = "\
+Writes GENOME.mmat (or -o FILE): the genome, packed, and where each of its seed words is, about 4
+bytes per letter of the genome. 'mmat search' and 'mmat place' use GENOME.mmat when it is there
+(or the index given with --index, or GENOME itself if it is a .mmat file): they read no FASTA, and
+look a few queries' words up rather than scanning the genome for them. The hits are the same as
+without the index. An index of GENOME as it was is refused (its size and a hash of its bytes are
+compared): index it again.
+
+Examples:
+  mmat index genome.fa.gz                                          # writes genome.fa.gz.mmat
+  for g in genes/*.fa; do mmat search $g genome.fa.gz > $g.tsv; done   # each uses the index
+  mmat place pieces.fa genome.fa.gz.mmat > placed.tsv              # the index without the genome";

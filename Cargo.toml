@@ -26,8 +26,8 @@ mmst = { version = "0.2.2", optional = true }
 # reads gzipped test data (already in the tree through mmft, with its backend)
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# madvise, for huge pages under the query lookup
+[target.'cfg(unix)'.dependencies]
+# madvise, for huge pages under the query lookup; mmap, for index files
 libc = "0.2"
 
 [features]

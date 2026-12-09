@@ -4,7 +4,7 @@ use crate::mem::{huge_pages, prefetch};
 
 /// A seed word: a template of `len` bases of which the positions marked
 /// `true` must match. Contiguous words mark them all.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Word {
     pub len: usize,
     /// (mask, shift) pairs that gather the cared-for bases of a window of
@@ -164,6 +164,21 @@ impl Lookup {
         if let Some(x) = self.positions.get(self.offsets[k as usize] as usize) {
             prefetch(x);
         }
+    }
+
+    /// Every key that some query word has, in order, with the positions
+    /// of those words: for a genome index to look up.
+    pub fn keys(&self) -> impl Iterator<Item = (u32, &[u32])> + '_ {
+        self.presence.iter().enumerate().flat_map(move |(i, &bits)| {
+            let mut b = bits;
+            std::iter::from_fn(move || {
+                (b != 0).then(|| {
+                    let k = 64 * i as u32 + b.trailing_zeros();
+                    b &= b - 1;
+                    (k, self.slice(k))
+                })
+            })
+        })
     }
 
     /// Number of words indexed.

@@ -707,6 +707,61 @@ which only said they were not written, and says instead what is not written yet.
 unchanged: the PAF and `-v` of napi (578,204 lines) and of napi with itself (1,827,888) are
 byte-identical to 9e95f52's (job 355948).
 
+## Stage 5: `mmat index` (9 Dec 2026)
+
+**Where the time goes without an index** (job 452283, P. napi, 319 Mb, EPYC 7713, 8 threads).
+Reading and packing the gzipped genome takes 1.1 s. A search for one 1 kb query takes 0.70 s
+through the library on 8 threads and 2.4 s on one, nearly all of it the scan of the genome (the
+query's words have about 0.9 million hits in it); from the command line, reading included, it takes
+1.0 s and 4.8 CPU seconds. In the 2,000-piece batch (158 s) the scan is 50 of 1,149 CPU seconds
+and the traceback 1,054, and in `place`'s (22 s) the scan is 51 of 151. So an index of the genome
+cannot make the batch much faster (at most the scan and the 1 s of reading), but it removes most
+of the work of a search for a few queries.
+
+**What was built.** `mmat index GENOME` writes `GENOME.mmat`: the packed genome, and for each
+22-bit key of dc-megablast's 11-of-18 template the places in the genome where a word with that
+key starts (4 bytes each while the packed genome is under 4 Gb, else 8), as offsets and positions,
+the layout of the query lookup. The file is little-endian, with a versioned header and sections on
+4,096-byte boundaries (`src/search/index.rs` documents it); for napi it is 1.43 GB and takes 13 s
+to build (70 CPU seconds, 1.55 GB of memory). `search` and `place` use `GENOME.mmat` when it is
+there (or `--index FILE`, or a `.mmat` file given as the genome; `--no-index` reads the genome),
+and refuse one whose genome file has changed: the header keeps the file's size and a hash of its
+bytes, which takes 0.17 s to check for napi's 107 MB. With an index the genome is read from it,
+and when the queries' word hits are few (times the threads, at most one per 4 genome letters, and
+at most 2^26) they are looked up rather than scanned for. A piece of the genome then takes its
+hits from that list, in the order the scan would have found them (by diagonal and subject
+position), and is not decoded at all if no two hits on one diagonal are close enough to be a pair:
+everything after the word hits is the same code. Otherwise the index's genome is scanned as
+before. The file is mapped into memory; on a node where it is not yet in the page cache, the
+pages a search needs are read in on up to 32 threads at once, as Lustre gives a page one at a
+time in 3.7 ms and sixteen at a time in 0.48 ms each (job 461112). On a node with a fresh copy of
+the index (job 461704), the first one-query search then took 2.0 s rather than 14.5 s and the first
+twenty 0.60 s each rather than 3.1 s; with the file in memory, 0.27 s rather than 0.23 s (finding
+which pages are missing costs about 30 ms). (Asking the system to read them, `MADV_WILLNEED`, did
+nothing on Lustre.) The library's
+`Index` (`build`, `build_from_file`, `save`, `open`, `built_from`, `genome`) searches one query in
+the calling thread (`search`, `place`) or a set on many threads (`search_all`, `place_all`).
+
+**Results** (job 455651, same machine type). Every output is byte-identical with and without the
+index: the 2,000 pieces searched one at a time from the command line, concatenated, are blastn's
+4.26 million lines, as are the same 2,000 searched one at a time through the library, and the
+batch searched with the index; the 200 one-query places and the batch's places are those without
+the index; and on 1 to 256 queries at once looking up and scanning give the same lines at 1 and 8
+threads. The search fuzz (jobs 456094, 456096, 456098: 200 cases each of the edge, repeat and chunk
+modes, each searched without an index, with its words looked up, and with the index's genome
+scanned) gives the same output all three ways in all 600 cases; against blastn the only
+differences are the five repeat cases among the 27 known (above). From the command line a
+one-query search takes 0.52 s rather than 0.96 s with the index checked against the genome, and
+0.36 s with the index named as the genome (CPU 1.1 and 0.86 s rather than 4.8); the 2,000 pieces
+one at a time took 1,061 s rather than about 1,900. Through the library, in one thread, a query
+takes 0.086 s rather than 2.4 s (medians; 0.45 s on average, as queries with many hits spend most
+of their time in the traceback, which the index does not change): the 2,000 took 907 s rather than
+about 5,000. Placing one query takes 0.080 s rather than 2.3 s (median; 0.15 s on average). How
+many queries are worth looking up (wall seconds, lookup / scan, napi, 1 kb queries): at 8
+threads 0.55 / 0.76 for one query, 0.43 / 0.79 for 4, 0.91 / 0.97 for 16, 5.0 / 4.2 for 64 and
+27 / 21 for 256; at one thread 0.51 / 2.66, 0.63 / 2.85, 1.61 / 3.72 and 17.8 / 19.3 for 1, 4,
+16 and 64, and 111 / 106 for 256.
+
 ## Builds
 
 `cargo build`/`cargo test` run on farm22-agentic1 (52 cores; `-j 8`), outside Claude's sandbox

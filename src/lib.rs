@@ -8,7 +8,8 @@
 //! - **placing pieces of sequence in a genome** (genes, contigs, repeat
 //!   monomers, organellar fragments, primers), with e-values, as blastn
 //!   does (its dc-megablast, blastn and blastn-short tasks), without a
-//!   database step.
+//!   database step, or with a saved [`Index`] of the genome for many
+//!   searches of it.
 //!
 //! The two share one [`Genome`] type, one [`Alignment`] type, and writers
 //! for PAF ([`paf`]), BLAST tables ([`blast`]), and SAM and CRAM
@@ -29,14 +30,18 @@
 //!   it is. [`sam::Writer`] writes the hits as blastn's
 //!   SAM (`-outfmt '17 SQ SR'`), byte for byte, and places as SAM with one
 //!   record per query; `sam::CramWriter` the same records as CRAM.
+//! - [`Index`] (`mmat index`) saves a genome with the places of its seed
+//!   words, so that many searches of it, one query at a time for
+//!   instance, read no FASTA and look each query's words up rather than
+//!   scanning the genome: the same hits, sooner.
 //!
 //! Not written yet: FastGA's `.1aln` output, and blastn's megablast task.
 //! The repository's `PLAN.md` has the stages and their results.
 //!
-//! Options structs ([`align::AlignOptions`], [`search::SearchOptions`]),
-//! the structs of counts, placements and genome alignments, [`sam::Program`],
-//! and the [`Error`], [`search::Task`], [`paf::CigarTag`] and
-//! [`sam::Header`] enums are
+//! Options structs ([`align::AlignOptions`], [`search::SearchOptions`],
+//! [`IndexOptions`]), the structs of counts, placements and genome
+//! alignments, [`sam::Program`], and the [`Error`], [`search::Task`],
+//! [`paf::CigarTag`] and [`sam::Header`] enums are
 //! `#[non_exhaustive]`, so that settings, figures and kinds can be added
 //! without breaking callers: start options from `Default::default()` and
 //! set fields, and give a `match` a `_` arm.
@@ -108,7 +113,7 @@
 //!   `cram` (default) adds `sam::CramWriter` and the commands' `--format
 //!   cram`, through [mmst](https://docs.rs/mmst) (pure Rust, no C
 //!   libraries). The library alone, with `default-features = false`,
-//!   depends on mmft, thiserror and anyhow.
+//!   depends on mmft, thiserror and anyhow, and on libc on Unix.
 
 #![warn(missing_docs)]
 
@@ -127,3 +132,4 @@ pub use alignment::{Alignment, Cigar, Counts, Hit, Op, Span};
 pub use error::{Error, Result};
 pub use genome::{Genome, Run};
 pub use par::default_threads;
+pub use search::{Index, IndexOptions};

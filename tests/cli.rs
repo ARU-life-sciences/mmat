@@ -133,6 +133,37 @@ fn place_writes_one_line_per_query() {
     assert_eq!(lines[3], "q3\t400\t*\t*\t*\t*\t*\t*\t*\t*\t*\t*\t*\t0\t*");
 }
 
+/// `mmat index GENOME` writes GENOME.mmat, which search and place then
+/// use, with the same output; an index of a changed genome is refused.
+#[test]
+fn search_and_place_use_the_index() {
+    let s = Scratch::new("index");
+    let (q, g) = inputs(&s);
+    let without = stdout(&run(&["search", "-t", "2", &q, &g]));
+    let placed = stdout(&run(&["place", &q, &g]));
+    stdout(&run(&["index", "-t", "2", &g]));
+    let ix = format!("{g}.mmat");
+    assert!(std::path::Path::new(&ix).is_file());
+    assert_eq!(stdout(&run(&["search", "-t", "2", &q, &g])), without);
+    assert_eq!(stdout(&run(&["search", "-t", "1", &q, &ix])), without);
+    assert_eq!(stdout(&run(&["search", "--no-index", &q, &g])), without);
+    assert_eq!(stdout(&run(&["place", &q, &g])), placed);
+    let other = s.path("other.mmat");
+    stdout(&run(&["index", "-o", other.to_str().unwrap(), &g]));
+    assert_eq!(stdout(&run(&["place", "--index", other.to_str().unwrap(), &q, &g])), placed);
+    // the genome changes: its index is refused, not used
+    let text = std::fs::read_to_string(&g).unwrap();
+    std::fs::write(&g, text.replacen("ACGT", "ACGA", 1)).unwrap();
+    let o = run(&["search", &q, &g]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("was not built from"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(run(&["search", "--no-index", &q, &g]).status.success());
+    let o = run(&["search", &q, &q]);
+    assert!(o.status.success(), "no index of the queries: they are read");
+    let o = run(&["search", &q, other.to_str().unwrap().trim_end_matches(".mmat")]);
+    assert!(!o.status.success());
+}
+
 #[test]
 fn errors_name_what_is_wrong() {
     let s = Scratch::new("errors");

@@ -567,6 +567,106 @@ fn unpack_words_avx2(words: &[u64], out: &mut [u8]) {
     }
 }
 
+/// A genome as bytes, for the files of [`crate::search::Index`]: all
+/// little-endian `u64`s. Five counts (sequences, bytes of names, packed
+/// words, runs, masked stretches); per sequence its name's range in the
+/// names, length, first word, and ranges of runs and of masked stretches
+/// (eight numbers); the packed words (with the zero word that ends them);
+/// the runs (start, end, letter); the masked stretches (start, end); the
+/// names, padded with zeros to a multiple of 8 bytes.
+impl Genome {
+    /// Writes the genome as bytes; returns how many.
+    pub(crate) fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<u64> {
+        let mut n = 0u64;
+        let mut put = |w: &mut dyn std::io::Write, x: u64| {
+            n += 8;
+            w.write_all(&x.to_le_bytes())
+        };
+        for x in [self.seqs.len(), self.names.len(), self.words.len(), self.runs.len(), self.masked.len()] {
+            put(w, x as u64)?;
+        }
+        for e in &self.seqs {
+            for x in [e.name.start, e.name.end, e.len as usize, e.word, e.runs.start, e.runs.end, e.masked.start, e.masked.end] {
+                put(w, x as u64)?;
+            }
+        }
+        for &x in &self.words {
+            put(w, x)?;
+        }
+        for r in &self.runs {
+            for x in [r.start, r.end, r.letter as u64] {
+                put(w, x)?;
+            }
+        }
+        for m in &self.masked {
+            put(w, m.start)?;
+            put(w, m.end)?;
+        }
+        let pad = self.names.len().next_multiple_of(8) - self.names.len();
+        w.write_all(self.names.as_bytes())?;
+        w.write_all(&[0u8; 8][..pad])?;
+        Ok(n + (self.names.len() + pad) as u64)
+    }
+
+    /// The genome that [`Genome::write_to`] wrote to `b`, or what is wrong
+    /// with `b`.
+    pub(crate) fn read_from(b: &[u8]) -> std::result::Result<Genome, String> {
+        let mut at = 0usize;
+        let mut take = |n: usize| -> std::result::Result<&[u8], String> {
+            let end = at.checked_add(n).ok_or("a count too large")?;
+            let s = b.get(at..end).ok_or("the genome is cut short")?;
+            at = end;
+            Ok(s)
+        };
+        let u64s = |s: &[u8]| s.as_chunks::<8>().0.iter().map(|&c| u64::from_le_bytes(c)).collect::<Vec<u64>>();
+        let size = |x: u64| usize::try_from(x).map_err(|_| "a count too large".to_string());
+        let bytes = |n: usize, each: usize| n.checked_mul(each).ok_or("a count too large");
+        let head = u64s(take(40)?);
+        let (n_seqs, names_len, n_words, n_runs, n_masked) =
+            (size(head[0])?, size(head[1])?, size(head[2])?, size(head[3])?, size(head[4])?);
+        let entries = u64s(take(bytes(n_seqs, 64)?)?);
+        let words = u64s(take(bytes(n_words, 8)?)?);
+        let runs: Vec<Run> = u64s(take(bytes(n_runs, 24)?)?)
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[start, end, letter]| Run { start, end, letter: letter as u8 })
+            .collect();
+        let masked: Vec<Range<u64>> = u64s(take(bytes(n_masked, 16)?)?).as_chunks::<2>().0.iter().map(|&[a, b]| a..b).collect();
+        let names = take(names_len.next_multiple_of(8))?;
+        let names = String::from_utf8(names[..names_len].to_vec()).map_err(|_| "a name is not UTF-8")?;
+        let mut seqs = Vec::with_capacity(n_seqs);
+        let mut total = 0u64;
+        for e in entries.as_chunks::<8>().0 {
+            let bad = || format!("sequence {} is out of bounds", seqs.len());
+            let within = |a: u64, b: u64, n: usize| (a <= b && b <= n as u64).then_some(a as usize..b as usize);
+            let name = within(e[0], e[1], names_len).filter(|n| names.is_char_boundary(n.start) && names.is_char_boundary(n.end));
+            let (len, word) = (e[2], size(e[3])?);
+            // the sequence's words, and at least one after them (the next
+            // sequence's, or the zero word), which `kmer` may read
+            let words_fit = word.checked_add(size(len.div_ceil(32))?).is_some_and(|x| x < n_words);
+            let (Some(name), true, Some(rs), Some(ms)) = (name, words_fit, within(e[4], e[5], n_runs), within(e[6], e[7], n_masked))
+            else {
+                return Err(bad());
+            };
+            // in order, not overlapping, inside the sequence
+            fn ordered(mut spans: impl Iterator<Item = (u64, u64)>, len: u64) -> bool {
+                spans.try_fold(0, |last, (a, b)| (last <= a && a < b && b <= len).then_some(b)).is_some()
+            }
+            if !ordered(runs[rs.clone()].iter().map(|r| (r.start, r.end)), len) || !ordered(masked[ms.clone()].iter().map(|m| (m.start, m.end)), len) {
+                return Err(bad());
+            }
+            total += len;
+            seqs.push(Entry { name, len, word, runs: rs, masked: ms });
+        }
+        let mut g = Genome { seqs, names, by_name: Vec::new(), words, runs, masked, total };
+        let mut by_name: Vec<usize> = (0..g.seqs.len()).collect();
+        by_name.sort_by(|&a, &b| g.name(a).cmp(g.name(b)));
+        g.by_name = by_name;
+        Ok(g)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

@@ -4,7 +4,7 @@ My minimal alignment toolkit: a Rust library and command for two jobs, aligning 
 [FastGA](https://github.com/thegenemyers/FASTGA) does (the same alignments, faster, with no index files),
 and placing pieces of sequence in a genome with e-values as blastn does (without a database step).
 
-Four commands:
+Five commands:
 
 - `mmat search QUERIES GENOME`: blastn `-task dc-megablast -outfmt 6`, without `makeblastdb`, reading
   the genome as it is (FASTA, gzip, BGZF, zstd); `--task blastn` and `--task blastn-short` do what
@@ -21,11 +21,17 @@ Four commands:
   threads it is 2.5 to 4.3 times faster than FastGA, a genome against itself included.
   `-F pafx` and `-F pafm` add FastGA's CIGARs (`-pafx`, `-pafm`) and `-F psl` writes its PSL
   (`-psl`): on the same four pairs the same lines once sorted, at 16 threads 2.3 to 4.5 times
-  faster than FastGA and its converter together, and 1 to 19 seconds slower than without. `--counts` gives the counts FastGA's `-v` prints,
-  `--counts=tsv` the same as a table.
+  faster than FastGA and its converter together, and 1 to 19 seconds slower than without.
+  `--counts` gives the counts FastGA's `-v` prints, `--counts=tsv` the same as a table.
 - `mmat compat FastGA ARGS...`: FastGA's own command line, unchanged (`-pafx -T16 A.fa B.fa`),
   run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb` and `.gix` files) is
   refused in one line.
+- `mmat index GENOME`: saves the genome, packed, with the places of its seed words, as
+  `GENOME.mmat` (1.4 GB for the 319 Mb genome, built in 13 s). `search` and `place` use it when it
+  is there, with the same output: they read no FASTA, and look a few queries' words up rather than
+  scanning the genome. A one-query search of that genome takes 0.52 s rather than 0.96 s (0.36 s
+  with the index given in place of the genome, which skips checking it against the genome), and
+  through the library 0.09 s rather than 2.4 s (median, one thread).
 
 Not written yet: FastGA's `.1aln` output, and blastn's megablast task. `mmat --help` maps FastGA
 and blastn command lines to mmat's, and `mmat COMMAND --help` describes each output column by
@@ -35,8 +41,8 @@ The library (`mmat`, the same crate) gives the same results as values: `mmat::al
 each genome alignment, `mmat::search::search` each query's hits and `mmat::search::place` its
 place, with the alignment's CIGAR if asked for (`AlignOptions::cigar`), and writers for PAF,
 BLAST tables, SAM and CRAM (`mmat::sam`; CRAM through [mmst](https://crates.io/crates/mmst), the
-default `cram` feature). Its documentation is on
-[docs.rs](https://docs.rs/mmat).
+default `cram` feature); `mmat::Index` searches a saved index, one query at a time if need be.
+Its documentation is on [docs.rs](https://docs.rs/mmat).
 
 ## Install
 

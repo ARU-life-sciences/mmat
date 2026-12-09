@@ -119,6 +119,13 @@ enum Prelim {
 /// alignments it skipped as inside them, each with its query strand.
 pub(crate) type PieceOut = (Vec<(u32, Hsp)>, Vec<(u32, Init)>);
 
+/// Word hits found in a genome [`Index`](super::Index) rather than by
+/// scanning, for [`Worker::run_prelim`]: each `(genome position <<
+/// GIVEN_Q_BITS) | query position`, sorted, the genome position counted as
+/// [`Genome::packed_start`] counts them and the query position as the
+/// scan's (in all the query strands).
+pub(crate) const GIVEN_Q_BITS: u32 = 31;
+
 impl Prelim {
     fn seed(&self) -> &Init {
         match self {
@@ -693,15 +700,32 @@ impl Worker {
     /// ([`Worker::prelims`]) and those with a common end purged here;
     /// without, as BLAST does, and left for [`Worker::traceback`] with the
     /// ungapped alignments skipped as inside them.
-    pub fn run_prelim(&mut self, p: &Prep, genome: &Genome, c: Chunk, from_ends: bool) -> PieceOut {
+    ///
+    /// The word hits are found by scanning the chunk, or taken from
+    /// `given`, all the queries' hits in the genome from an
+    /// [`Index`](super::Index) ([`GIVEN_Q_BITS`]).
+    pub fn run_prelim(&mut self, p: &Prep, genome: &Genome, c: Chunk, from_ends: bool, given: Option<&[u64]>) -> PieceOut {
         let rs = c.start.saturating_sub(p.margin).max(c.lo);
         let re = (c.end + p.margin).min(c.hi);
         self.subj.clear();
         self.window = None;
-        score::decode(genome, c.seq, rs, re, &mut self.subj);
         (self.lo, self.hi) = (c.lo, c.hi);
         self.inits.clear();
-        self.scan(p, &c, rs);
+        match given {
+            None => {
+                score::decode(genome, c.seq, rs, re, &mut self.subj);
+                self.scan(p, &c, rs);
+            }
+            Some(given) => {
+                // a chunk with no pair of hits has nothing to extend, and
+                // its letters are not needed
+                let Some(ws) = self.given_hits(p, genome, &c, rs, given) else { return (Vec::new(), Vec::new()) };
+                score::decode(genome, c.seq, rs, re, &mut self.subj);
+                let mut hits = std::mem::take(&mut self.hits);
+                self.two_hits_sorted(p, &mut hits, ws, c.start, rs, p.seq.len() as u64);
+                self.hits = hits;
+            }
+        }
         for i in &mut self.inits {
             i.part = c.part;
         }
@@ -940,12 +964,47 @@ impl Worker {
         self.keys = keys;
     }
 
+    /// Puts in `hits` the word hits from `given` that [`Worker::scan`]
+    /// would find in chunk `c`, as it puts them, sorted by diagonal and
+    /// then subject position. Returns where the chunk's scan would start
+    /// (subject positions count from there), or None if no two hits on
+    /// one diagonal are close enough to be a pair.
+    fn given_hits(&mut self, p: &Prep, genome: &Genome, c: &Chunk, rs: u64, given: &[u64]) -> Option<u64> {
+        let wl = p.lookup.word.len as u64;
+        // as the scan: words from ws, starting before the chunk's end and
+        // ending inside its BLAST chunk
+        let ws = c.start.saturating_sub(p.warmup).max(rs);
+        let end = c.end.min((c.hi + 1).saturating_sub(wl));
+        let base = genome.packed_start(c.seq);
+        let qn = p.seq.len() as u64;
+        let at = |s: u64| given.partition_point(|&h| h >> GIVEN_Q_BITS < base + s);
+        self.hits.clear();
+        if ws < end {
+            for &h in &given[at(ws)..at(end)] {
+                let sr = (h >> GIVEN_Q_BITS) - base - ws;
+                let q = h & ((1 << GIVEN_Q_BITS) - 1);
+                self.hits.push(((sr + qn - q) << 32) | sr);
+            }
+        }
+        self.hits.sort_unstable();
+        // a pair is two hits on a diagonal at most `window` apart, and
+        // then so are two hits in a row on it (this skip holds for the
+        // two-hit rule only: a task that extends single hits must not skip)
+        let pair = self.hits.windows(2).any(|h| h[0] >> 32 == h[1] >> 32 && (h[1] - h[0]) <= p.window as u64);
+        pair.then_some(ws)
+    }
+
     /// The two-hit stage on a batch of word hits, one diagonal at a time:
     /// a diagonal's state depends only on the hits on it, in subject
     /// order, so this finds what taking the hits in subject order finds,
     /// with the two-hit table read in order rather than at random.
     fn two_hits(&mut self, p: &Prep, hits: &mut Vec<u64>, ws: u64, start: u64, rs: u64, qn: u64) {
         sort_by_diagonal(hits, &mut self.sorted);
+        self.two_hits_sorted(p, hits, ws, start, rs, qn);
+    }
+
+    /// [`Worker::two_hits`] on hits sorted already.
+    fn two_hits_sorted(&mut self, p: &Prep, hits: &mut Vec<u64>, ws: u64, start: u64, rs: u64, qn: u64) {
         for &h in hits.iter() {
             let sr = h & 0xffff_ffff;
             let s = ws + sr;

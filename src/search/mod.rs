@@ -40,9 +40,12 @@
 
 mod align;
 mod engine;
+mod index;
 mod lookup;
 mod score;
 mod stats;
+
+pub use index::{Index, IndexOptions};
 
 use std::f64::consts::LN_2;
 
@@ -464,12 +467,22 @@ const CHUNK: u64 = 1 << 20;
 /// grouped by genome sequence, the sequence with the best hit first, and
 /// sorted by e-value within one; queries with no hits are passed an empty
 /// list. The output is the same at any thread count.
-pub fn search<F>(queries: &Genome, genome: &Genome, opts: &SearchOptions, mut each: F) -> Result<()>
+pub fn search<F>(queries: &Genome, genome: &Genome, opts: &SearchOptions, each: F) -> Result<()>
+where
+    F: FnMut(usize, Vec<Hit>) -> Result<()>,
+{
+    search_in(queries, genome, None, opts, each)
+}
+
+/// [`search`], with the word hits taken from `index` (of `genome`) when
+/// that is quicker than scanning the genome for them.
+fn search_in<F>(queries: &Genome, genome: &Genome, index: Option<&Index>, opts: &SearchOptions, mut each: F) -> Result<()>
 where
     F: FnMut(usize, Vec<Hit>) -> Result<()>,
 {
     let p = Prep::new(queries, genome, opts)?;
-    let per_query = prelim_stage(&p, genome, opts, false)?;
+    let given = index.and_then(|ix| ix.word_hits(&p, par::resolve(opts.threads)));
+    let per_query = prelim_stage(&p, genome, opts, false, given.as_deref())?;
     // the traceback stage, as BLAST runs it: per query strand and genome
     // sequence, on the preliminary alignments from all of the sequence
     let groups = per_query.into_iter().enumerate().flat_map(|(qi, (mut list, mut skipped))| {
@@ -533,7 +546,7 @@ type Prelims = (Vec<(usize, u32, Hsp)>, Vec<(u32, u32, Init)>);
 /// The preliminary stage on every piece of the genome, on all threads, per
 /// query. For [`search`] the pieces lie in BLAST's chunks of each
 /// sequence, which bound their extensions; [`place`] uses whole sequences.
-fn prelim_stage(p: &Prep, genome: &Genome, opts: &SearchOptions, from_ends: bool) -> Result<Vec<Prelims>> {
+fn prelim_stage(p: &Prep, genome: &Genome, opts: &SearchOptions, from_ends: bool, given: Option<&[u64]>) -> Result<Vec<Prelims>> {
     let chunks = (0..genome.len()).flat_map(|seq| {
         let n = genome.seq_len(seq);
         let parts = if from_ends { vec![(0, n)] } else { subject_chunks(n) };
@@ -552,7 +565,7 @@ fn prelim_stage(p: &Prep, genome: &Genome, opts: &SearchOptions, from_ends: bool
         256,
         chunks,
         || Worker::new(p),
-        |w, c| Ok((c.seq, w.run_prelim(p, genome, c, from_ends))),
+        |w, c| Ok((c.seq, w.run_prelim(p, genome, c, from_ends, given))),
         |(seq, (found, skipped))| {
             for (ci, h) in found {
                 per_query[p.ctx[ci as usize].query].0.push((seq, ci, h));
@@ -586,12 +599,22 @@ pub struct Placement {
 /// a search's work spared for a query with many copies in the genome. The
 /// best alignment found is [`search`]'s first hit when that comes from one
 /// of the candidates. Calls `each` with every query's index in order.
-pub fn place<F>(queries: &Genome, genome: &Genome, opts: &SearchOptions, mut each: F) -> Result<()>
+pub fn place<F>(queries: &Genome, genome: &Genome, opts: &SearchOptions, each: F) -> Result<()>
+where
+    F: FnMut(usize, Placement) -> Result<()>,
+{
+    place_in(queries, genome, None, opts, each)
+}
+
+/// [`place`], with the word hits taken from `index` (of `genome`) when that
+/// is quicker than scanning the genome for them.
+fn place_in<F>(queries: &Genome, genome: &Genome, index: Option<&Index>, opts: &SearchOptions, mut each: F) -> Result<()>
 where
     F: FnMut(usize, Placement) -> Result<()>,
 {
     let p = Prep::new(queries, genome, opts)?;
-    let per_query = prelim_stage(&p, genome, opts, true)?.into_iter().map(|(list, _)| list);
+    let given = index.and_then(|ix| ix.word_hits(&p, par::resolve(opts.threads)));
+    let per_query = prelim_stage(&p, genome, opts, true, given.as_deref())?.into_iter().map(|(list, _)| list);
     par::ordered(
         opts.threads,
         per_query.enumerate(),
