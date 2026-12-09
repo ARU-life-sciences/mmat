@@ -110,13 +110,65 @@ pass, extends it (`a_skipped_hit_is_extended_if_its_container_goes`, where mmat 
 line). Of 3,272 cases screened across piece edges, 2 brought a seed back and 1 changed the output, to
 blastn's; in the 2,000 pieces no seed is brought back. Keeping the skipped seeds costs 0.05 GB.
 
-One difference remains, and it has nothing to do with pieces: with queries rich in tandem repeats
-(`bench/search_fuzz.py repeat`), 27 of 1,050 cases differ from blastn by one or two lines, the same
-before and after these changes and wherever the pieces start. In seed 83, blastn has a 37-letter
-alignment (q7 843-879) that looks like the rescored remnant of one cut back by the purge of common
-endpoints to where 809-1095 starts; mmat traces no alignment it could come from, so the difference
-lies before the purge (the preliminary stage, or one traceback). The cases are in
-`bench/fuzz/repeat_open.tar.gz`.
+**BLAST's containment tree** (closed 9 Dec 2026). One difference had nothing to do with pieces: with
+queries rich in tandem repeats (`bench/search_fuzz.py repeat`), 27 of 1,050 cases differed from
+blastn by one or two lines (kept in `bench/fuzz/repeat_open.tar.gz`). It came from BLAST's interval
+tree, which mmat had taken for a plain set of the alignments found so far. `BlastIntervalTreeAddHSP`
+(`eQueryAndSubject`, in the preliminary stage, the traceback and the last containment pass) does not
+put an alignment in the tree if one already there shares its start or its end (in query and
+subject) and is better (by score, then the shorter on the query, then on the subject), and takes out
+those it beats; the alignment stays in the list all the same. So when a traceback runs on to the end
+of a better alignment (to be cut back later by the purge of common endpoints), what lies inside it
+is still extended. mmat's index now does the same (`BoxIndex::add`). With it all 27 open cases give
+blastn's output (jobs 563010 and 564018), the 2,000 pieces stay byte-identical (job 561849, 2:47 at 8
+threads), and the dc-megablast fuzz cases are all identical (see below). It mattered more for the
+one-hit tasks, where it was most of the differences.
+
+**blastn's other tasks** (9 Dec 2026). `--task blastn` and `--task blastn-short` (`Task::Blastn`,
+`Task::BlastnShort`; `mmat place` takes `--task` too) give blastn 2.16.0's `-task blastn` and
+`-task blastn-short` output. Each task is a set of blastn's settings (`Spec`: word and template,
+two-hit window or one hit, scores, gap costs, X-drops, minimum diagonal separation, DUST, e-value),
+which the genome index can serve as well. blastn has words of 11 and blastn-short of 7, both seeded
+by one hit (`s_BlastnDiagTableExtendInitialHit` with no window: a hit is skipped if its diagonal's
+last extension reaches past it, and an extension that passes leaves the diagonal at its end, one
+that fails at the word's end); blastn's ungapped extensions are first scored four letters at a time
+(`s_NuclUngappedExtend`, redone exactly only if within 80% of the cutoff); scores are 2/-3 for blastn
+and 1/-3 for blastn-short, gaps 5 + 2k for both (beyond blastn-short's table, so it takes the
+ungapped λ, K and H with β 0); the ungapped Karlin values are per query strand (on the reverse
+complement's letter counts for the minus strand), which orders blastn-short's many equal hits;
+alignments within 50 diagonals can contain each other (6 for dc-megablast); blastn-short has no DUST
+and an e-value cutoff of 1000. Three differences found on the way lay in code all tasks share and
+are fixed: BLAST's containment tree (above); BLAST's drop of preliminary alignments whose e-value
+misses `-evalue` before the traceback (`s_Blast_HSPListReapByPrelimEvalue`: with scores of 2 the
+e-value rounds an odd cutoff score down, so an alignment scoring just the cutoff goes, and with it
+what its traceback would have found; `one_hit_tasks_give_blastns_output` holds a case); and the
+order in which the purge of common endpoints leaves the alignments it cuts back (each goes to just
+past those still in play, so the last cut comes first), which decides between two that tie after
+rescoring (3 lines of blastn's 6,340,285, in two pieces; the test holds one).
+
+Results, the 2,000 pieces at `-evalue 1e-10` against blastn's output for each task (jobs 450267,
+450269, 450265 for megablast's), with the build that has all three fixes (`mmat-t4`): dc-megablast
+byte-identical, all 4,260,830 lines (job 565607, 2:59 at 8 threads); blastn 6,340,283 of 6,340,285
+lines identical (job 565604; 1,999 of 2,000 pieces identical, the gate passes); blastn-short
+byte-identical, all 3,247,269 lines (job 565605, 45:38 at 8 threads). blastn's two lines are one piece, LR990594.1_6539001-6540000, whose alignments
+ending at its first letter (minus strand) blastn itself gives two ways: alone, or with one letter
+per batch (`BATCH_SIZE=1000`), as 12-183 (74.011%, the baseline's); with the 99 pieces after it in a
+batch (queries 400-499, or all in one batch), as 1-183 (72.362%, mmat's), with the same score.
+blastn's result thus depends on which pieces share its query batch (likely through its ungapped
+extension, which reads four letters at a time past the query's end into the next query of the
+batch); mmat does not imitate blastn's batches. Fuzzing (8 jobs of 25 seeds per mode and task, one
+thread): every case identical to blastn for all three tasks, in all four modes (`chunk`, `edge`,
+`repeat`, `short`: 800 cases per task, jobs 565608-565619), and the 27 open cases (565622); v0.1.0
+differs from blastn in 5 of the 200 dc-megablast `repeat` cases, the new build in none. Times on one
+EPYC 7713 node, 16 threads (jobs 564027-564029; the build before the last fix, the same speed):
+blastn 7:41 (makeblastdb 3 s) against mmat 2:45 and 2:39; dc-megablast 5:08 against 1:48 and 1:51;
+blastn-short 37:56 against mmat 40:06
+(job 564028): no faster than blastn, and mmat's CPU time is the higher (24,984 s against 19,799);
+its words of 7 give many more one-hit extensions, a place to look for speed. megablast is not written yet: its gapped extension is BLAST's greedy algorithm
+(`BLAST_GreedyAlign`, non-affine at its default gap costs of 0 and 0), with its own seeding (words
+of 28 letters from a megablast lookup table) and the re-evaluation of every alignment with
+ambiguities; blastn's output for it is saved (`bench/agents/tasks/blastn_megablast.out`, 1:12 at
+8 threads, job 450265).
 
 **`mmat place`** gives each piece's best place, the bits of its best place elsewhere and how many
 places pass `-e` (preliminary alignments over the cutoff), fast:

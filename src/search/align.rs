@@ -83,6 +83,68 @@ pub(crate) fn ungapped(q: &[u8], s: &[u8], qo: usize, so: usize, m: &Matrix, x: 
     Ungapped { q: q_beg, s: so - (qo - q_beg), len: q_end - q_beg, score }
 }
 
+/// `nucl_score_table`: the score of four letters packed two bits each,
+/// indexed by query byte XOR subject byte (a group of two bits that is not
+/// zero is a mismatch).
+pub(crate) fn approx_table(reward: i32, penalty: i32) -> [i32; 256] {
+    let mut t = [0; 256];
+    for (i, v) in t.iter_mut().enumerate() {
+        *v = (0..4).map(|k| if (i >> (2 * k)) & 3 != 0 { penalty } else { reward }).sum();
+    }
+    t
+}
+
+/// The approximate first pass of `s_NuclUngappedExtend`: the score of an
+/// ungapped extension of the word hit at query `q_off`, subject `s_off`,
+/// taken four letters at a time from the first subject offset at or after
+/// `s_off` that is a multiple of 4, to the left and to the right, each way
+/// until its sum falls more than `x` below zero. Offsets are BLAST's: `q`
+/// holds all query strands as BLAST concatenates them (strands apart by a
+/// sentinel, no sentinel at either end), so a block may take letters of
+/// the next strand, as BLAST's does; subject offsets count from the start
+/// of the BLAST chunk, `s_len` long, of which `s` holds the letters from
+/// `base`. Query letters are packed as BLAST packs them, codes above 3
+/// spilling into their neighbours' bits; a subject ambiguity code is read
+/// as its two low bits (BLAST reads a random base there).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ungapped_approx(q: &[u8], q_off: usize, s: &[u8], base: usize, s_off: usize, s_len: usize, table: &[i32; 256], x: i32) -> i32 {
+    let xneg = -x;
+    let pad = (4 - s_off % 4) % 4;
+    let (q_ext, s_ext) = (q_off + pad, s_off + pad);
+    let qb = |i: usize| ((q[i] as u32) << 6 | (q[i + 1] as u32) << 4 | (q[i + 2] as u32) << 2 | q[i + 3] as u32) as u8;
+    let sb = |r: usize| {
+        let i = r - base;
+        ((s[i] & 3) << 6) | ((s[i + 1] & 3) << 4) | ((s[i + 2] & 3) << 2) | (s[i + 3] & 3)
+    };
+    let (mut score, mut sum) = (0, 0);
+    // to the left (the buffer reaches as far as an extension can)
+    let n = (q_ext.min(s_ext) / 4).min(s_ext.saturating_sub(base) / 4);
+    for i in 1..=n {
+        sum += table[(qb(q_ext - 4 * i) ^ sb(s_ext - 4 * i)) as usize];
+        if sum > 0 {
+            score += sum;
+            sum = 0;
+        }
+        if sum < xneg {
+            break;
+        }
+    }
+    // to the right, from the same offsets
+    let n = (q.len().saturating_sub(q_ext).min(s_len.saturating_sub(s_ext)) / 4).min((base + s.len()).saturating_sub(s_ext) / 4);
+    sum = 0;
+    for i in 0..n {
+        sum += table[(qb(q_ext + 4 * i) ^ sb(s_ext + 4 * i)) as usize];
+        if sum > 0 {
+            score += sum;
+            sum = 0;
+        }
+        if sum < xneg {
+            break;
+        }
+    }
+    score
+}
+
 /// Working memory for the gapped routines, reused between calls.
 #[derive(Default)]
 pub(crate) struct Dp {
@@ -804,6 +866,34 @@ mod tests {
         let s = codes("CCCCCACGTACGTACGTACGTACGTAAAAA");
         let u = ungapped(&q, &s, 10, 10, &sc.m, 22);
         assert_eq!((u.q, u.s, u.len, u.score), (5, 5, 20, 40));
+    }
+
+    /// Four letters scored at once: 2 for each pair of bits that is zero
+    /// (a match), -3 for each that is not.
+    #[test]
+    fn approx_table_scores_four_letters() {
+        let t = approx_table(2, -3);
+        assert_eq!((t[0], t[0b11], t[0b0100_0001], t[0xff]), (8, 3, -2, -12));
+    }
+
+    /// The approximate extension takes whole blocks of four from the
+    /// subject's first multiple of 4 at or after the word: from 12 here, 3
+    /// blocks to the left and 7 to the right of 40 matching letters; then
+    /// with a block of mismatches 8 letters in, the left stops there (it
+    /// falls 12 below its best, more than x = 10) and the right goes on.
+    #[test]
+    fn approx_extension_takes_blocks_of_four() {
+        let t = approx_table(2, -3);
+        let q = codes("ACGTTGCAAGCTAGCTAGGATCGATCGTAGCTAGCTTTGA");
+        assert_eq!(ungapped_approx(&q, 10, &q, 0, 10, q.len(), &t, 10), 80);
+        let mut s = q.clone();
+        for c in &mut s[4..8] {
+            *c = (*c + 1) % 4;
+        }
+        assert_eq!(ungapped_approx(&q, 10, &s, 0, 10, s.len(), &t, 10), 8 + 56);
+        // the subject held from 4 on, as from a later piece: the left
+        // extension stops where the letters held do
+        assert_eq!(ungapped_approx(&q, 10, &q[4..], 4, 10, q.len(), &t, 10), 16 + 56);
     }
 
     #[test]

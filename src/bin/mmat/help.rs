@@ -6,8 +6,8 @@ pub const LONG_ABOUT: &str = "\
 My minimal alignment toolkit: align genomes as FastGA does, place sequences in a genome as blastn does.
 
 'mmat align' gives FastGA's PAF (with or without CIGARs) and PSL, and 'mmat compat FastGA' runs
-FastGA's own command lines; 'mmat search' and 'mmat place' do what blastn -task dc-megablast does,
-and write BLAST tables, SAM or CRAM.";
+FastGA's own command lines; 'mmat search' and 'mmat place' do what blastn does with -task
+dc-megablast, blastn or blastn-short, and write BLAST tables, SAM or CRAM.";
 
 pub const AFTER_LONG: &str = "\
 What mmat replaces:
@@ -20,9 +20,11 @@ What mmat replaces:
   makeblastdb                            not needed
   blastn -task dc-megablast -outfmt 6    mmat search
   blastn ... -outfmt '17 SQ SR'          mmat search --format sam (or cram)
+  blastn -task blastn -outfmt 6          mmat search --task blastn (and so for blastn-short)
   blastn ... -max_target_seqs 1          mmat place (the best place, and how sure it is)
 
-Not written yet: FastGA's .1aln output, and blastn's other tasks.
+Not written yet: FastGA's .1aln output, and blastn's megablast task (its default, with greedy
+gapped extension).
 
 Inputs are FASTA, FASTQ or GenBank/EMBL, plain, gzip, BGZF or zstd (detected from the bytes).
 Errors go to stderr as one line starting 'mmat: ', with exit status 1 (2 for a bad command line).";
@@ -58,8 +60,9 @@ Examples:
   mmat align --counts=tsv A.fa.gz B.fa.gz > counts.tsv            # the counts alone, as a table";
 
 pub const SEARCH_AFTER: &str = "\
-Hits are those blastn -task dc-megablast finds; e-values count the whole genome as the database, as
-makeblastdb would.
+Hits are those blastn finds with the same -task (dc-megablast unless --task says otherwise); e-values
+count the whole genome as the database, as makeblastdb would. Each task has blastn's defaults: -e 10
+(1000 for blastn-short), and DUST on the queries for all but blastn-short.
 
 Output (--format):
   blast  blastn -outfmt 6, the default: qseqid sseqid pident length mismatch gapopen qstart qend
@@ -79,7 +82,9 @@ Output (--format):
 Examples:
   mmat search genes.fa genome.fa.gz > hits.tsv                    # dc-megablast, -outfmt 6
   mmat search -e 1e-10 -t 16 genes.fa genome.fa.gz
-  mmat search --format sam genes.fa genome.fa.gz > hits.sam       # -outfmt '17 SQ SR'";
+  mmat search --format sam genes.fa genome.fa.gz > hits.sam       # -outfmt '17 SQ SR'
+  mmat search --task blastn repeats.fa genome.fa.gz               # words of 11, one hit enough
+  mmat search --task blastn-short primers.fa genome.fa.gz         # queries under 50 bases";
 
 pub const PLACE_AFTER: &str = "\
 Output (--format):

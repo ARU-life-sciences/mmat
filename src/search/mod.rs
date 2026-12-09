@@ -1,13 +1,14 @@
 //! Searching a genome for sequences as blastn does.
 //!
-//! [`search`] finds what `blastn -task dc-megablast` finds, with the same
-//! scores and e-values, without a database: the queries are indexed (their
-//! discontiguous words, 11 of 18 letters, both strands, DUST-masked) and
-//! the genome streams past on all threads in pieces of 1 Mb. Seeds, the
-//! two-hit window, the ungapped and gapped X-drop extensions, the
+//! [`search`] finds what blastn finds with `-task dc-megablast` (the
+//! default), `-task blastn` or `-task blastn-short` ([`Task`]), with the
+//! same scores and e-values, without a database: the queries are indexed
+//! (their words, both strands, DUST-masked where the task masks) and the
+//! genome streams past on all threads in pieces of 1 Mb. Seeds, the one-
+//! and two-hit tests, the ungapped and gapped X-drop extensions, the
 //! clean-up of overlapping alignments and the Karlin–Altschul statistics
 //! are ported from BLAST+ (public domain), so the alignments and numbers
-//! are BLAST's.
+//! are BLAST's. blastn's own default task, megablast, is not written yet.
 //!
 //! ```
 //! use mmat::Genome;
@@ -47,26 +48,147 @@ use std::f64::consts::LN_2;
 
 use crate::{Alignment, Error, Genome, Hit, Result, Span, par};
 use engine::{BoxIndex, Chunk, Found, Hsp, Init, Worker, subject_chunks};
-use lookup::{Lookup, TEMPLATE_11_18_CODING, Word};
+use lookup::{Lookup, Word};
 use score::{SENTINEL, Scoring};
 use stats::Karlin;
 
-/// The kind of search: one of blastn's tasks.
+/// The kind of search: one of blastn's tasks, each with blastn's settings
+/// for it. Parse one from blastn's name for it (`"blastn-short"`, and so
+/// on) with [`str::parse`]; [`Task::name`] gives the name back. blastn's
+/// own default, megablast, is not written yet: its gapped extension is
+/// BLAST's greedy algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Task {
     /// `blastn -task dc-megablast`: words of 11 letters out of 18 (the
     /// coding template), two hits on a diagonal within 40 letters, match 2,
-    /// mismatch -3, a gap of k letters costs 5 + 2k.
+    /// mismatch -3, a gap of k letters costs 5 + 2k, DUST.
     DcMegablast,
+    /// `blastn -task blastn`: words of 11 letters, one hit enough, match 2,
+    /// mismatch -3, a gap of k letters costs 5 + 2k, DUST.
+    Blastn,
+    /// `blastn -task blastn-short`, for queries of under 50 letters: words
+    /// of 7 letters, one hit enough, match 1, mismatch -3, a gap of k
+    /// letters costs 5 + 2k, no DUST, and an e-value cut-off of 1000 by
+    /// default ([`SearchOptions::for_task`]).
+    BlastnShort,
 }
 
-/// Options for [`search`] and [`place`]; the defaults are blastn's. Start
-/// from them and set what differs (more settings may come, so the struct
-/// cannot be written out in full):
+impl Task {
+    /// Every task, in the order blastn's help lists them.
+    pub const ALL: [Task; 3] = [Task::Blastn, Task::BlastnShort, Task::DcMegablast];
+
+    /// blastn's name for the task (`-task NAME`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Task::DcMegablast => "dc-megablast",
+            Task::Blastn => "blastn",
+            Task::BlastnShort => "blastn-short",
+        }
+    }
+
+    /// blastn's settings for the task.
+    pub(crate) fn spec(self) -> Spec {
+        // what blastn's tasks share: an ungapped X-drop of 20 bits, a gap
+        // trigger of 27 bits, a final gapped X-drop of 100 bits
+        let base = Spec {
+            template: None,
+            word: 11,
+            window: 0,
+            reward: 2,
+            penalty: -3,
+            gap_open: 5,
+            gap_extend: 2,
+            x_ungapped: 20.0,
+            x_gapped: 30.0,
+            x_final: 100.0,
+            gap_trigger: 27.0,
+            min_diag_sep: 50,
+            approx_ungapped: true,
+            dust: true,
+            evalue: 10.0,
+        };
+        match self {
+            // approx_ungapped: BLAST computes dc-megablast's ungapped
+            // extensions approximately first too, but mmat 0.1.0 did not,
+            // and its output, blastn's on every case tried, is kept
+            Task::DcMegablast => Spec {
+                template: Some(lookup::TEMPLATE_11_18_CODING),
+                word: 18,
+                window: 40,
+                min_diag_sep: 6,
+                approx_ungapped: false,
+                ..base
+            },
+            Task::Blastn => base,
+            Task::BlastnShort => Spec { word: 7, reward: 1, dust: false, evalue: 1000.0, ..base },
+        }
+    }
+}
+
+impl std::fmt::Display for Task {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for Task {
+    type Err = Error;
+
+    /// A task from blastn's name for it, in any case.
+    fn from_str(s: &str) -> Result<Task> {
+        let names: Vec<&str> = Task::ALL.iter().map(|t| t.name()).collect();
+        if s.eq_ignore_ascii_case("megablast") {
+            return Err(Error::invalid(format!("task megablast is not written yet: {} are", names.join(", "))));
+        }
+        Task::ALL
+            .into_iter()
+            .find(|t| t.name().eq_ignore_ascii_case(s))
+            .ok_or_else(|| Error::invalid(format!("unknown task '{s}': blastn's tasks here are {}", names.join(", "))))
+    }
+}
+
+/// What blastn sets for a task, as the search uses it: the seed, the
+/// scores, the X-drops (in bits) and the statistics follow from these.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Spec {
+    /// a discontiguous template, or contiguous words of `word` letters
+    pub template: Option<&'static str>,
+    /// letters a seed spans
+    pub word: usize,
+    /// two hits on a diagonal within this many letters start an
+    /// extension; with 0, one hit does
+    pub window: u32,
+    pub reward: i32,
+    pub penalty: i32,
+    pub gap_open: i32,
+    pub gap_extend: i32,
+    /// X-drops: ungapped, preliminary gapped, and the traceback's
+    pub x_ungapped: f64,
+    pub x_gapped: f64,
+    pub x_final: f64,
+    /// ungapped score (bits) that sends a seed on to gapped extension
+    pub gap_trigger: f64,
+    /// `-min_diag_separation`: 6 for the megablast tasks, 50 otherwise
+    pub min_diag_sep: i64,
+    /// ungapped extensions first scored four letters at a time and redone
+    /// exactly only if that comes near the cut-off, as BLAST does for
+    /// words of 11 letters or more
+    pub approx_ungapped: bool,
+    /// the defaults of [`SearchOptions::dust`] and [`SearchOptions::evalue`]
+    pub dust: bool,
+    pub evalue: f64,
+}
+
+/// Options for [`search`] and [`place`]; the defaults are blastn's for
+/// dc-megablast, and [`SearchOptions::for_task`] gives those of another
+/// task. Start from them and set what differs (more settings may come,
+/// so the struct cannot be written out in full):
 ///
 /// ```
-/// let mut opts = mmat::search::SearchOptions::default();
+/// use mmat::search::{SearchOptions, Task};
+///
+/// let mut opts = SearchOptions::for_task(Task::Blastn);
 /// opts.evalue = 1e-10;
 /// opts.threads = 8;
 /// ```
@@ -75,13 +197,15 @@ pub enum Task {
 pub struct SearchOptions {
     /// The task.
     pub task: Task,
-    /// Report hits with e-values up to this (blastn `-evalue`, default 10).
+    /// Report hits with e-values up to this (blastn `-evalue`, default 10;
+    /// 1000 for blastn-short).
     pub evalue: f64,
     /// Report hits in at most this many genome sequences per query, the
     /// best first (blastn `-max_target_seqs`, default 500).
     pub max_target_seqs: usize,
     /// Mask low-complexity stretches of the queries for seeding (blastn
-    /// `-dust yes`, the default: level 20, window 64, linker 1).
+    /// `-dust yes`, the default but for blastn-short: level 20, window 64,
+    /// linker 1).
     pub dust: bool,
     /// Threads; 0 means [`default_threads`](crate::default_threads).
     pub threads: usize,
@@ -90,9 +214,18 @@ pub struct SearchOptions {
     pub candidates: usize,
 }
 
+impl SearchOptions {
+    /// blastn's defaults for `task`: its e-value cut-off and DUST setting.
+    pub fn for_task(task: Task) -> SearchOptions {
+        let spec = task.spec();
+        SearchOptions { task, evalue: spec.evalue, max_target_seqs: 500, dust: spec.dust, threads: 0, candidates: 64 }
+    }
+}
+
 impl Default for SearchOptions {
+    /// [`SearchOptions::for_task`] for dc-megablast.
     fn default() -> Self {
-        SearchOptions { task: Task::DcMegablast, evalue: 10.0, max_target_seqs: 500, dust: true, threads: 0, candidates: 64 }
+        SearchOptions::for_task(Task::DcMegablast)
     }
 }
 
@@ -109,8 +242,15 @@ pub(crate) struct Ctx {
     /// extension (the gap trigger), and its X-drop
     pub ungapped_cutoff: i32,
     pub ungapped_x: i32,
+    /// the approximate ungapped score below which a seed is dropped without
+    /// an exact extension (`reduced_nucl_cutoff_score`, 0.8 of the cut-off)
+    pub reduced_cutoff: i32,
     /// effective search space, for e-values
     pub searchsp: i64,
+    /// gapped λ and K, for e-values and bit scores (the same for every
+    /// strand but with blastn-short, whose gap costs BLAST has no table
+    /// for, so it uses each strand's ungapped values)
+    pub kbp: Karlin,
 }
 
 /// Everything the threads share: the query strands, their words, and the
@@ -121,11 +261,22 @@ pub(crate) struct Prep {
     /// `seq` backwards, for extensions to the left
     pub rev: Vec<u8>,
     pub ctx: Vec<Ctx>,
+    /// the queries' words, by the first `lookup.word.len` letters of each
+    /// (all of a discontiguous word)
     pub lookup: Lookup,
+    /// letters a seed spans: those after the lookup's must match exactly
+    pub word_len: usize,
     pub scoring: Scoring,
-    pub kbp_gap: Karlin,
-    /// two-hit window
+    /// two-hit window; 0: one hit is enough
     pub window: u32,
+    /// ungapped extensions scored four letters at a time first, with the
+    /// scores of each four (`nucl_score_table`)
+    pub approx: Option<Box<[i32; 256]>>,
+    /// odd scores rounded down to even for e-values (reward 2)
+    pub round_down: bool,
+    /// the e-value an alignment must reach, after the preliminary stage
+    /// as after the traceback (`-evalue`)
+    pub max_evalue: f64,
     /// gapped X-drop of the preliminary and traceback stages
     pub gap_x: i32,
     pub gap_x_final: i32,
@@ -151,6 +302,14 @@ impl Prep {
         &self.rev[end - c.len..end]
     }
 
+    /// The e-value of a score of query strand `ci`. BLAST rounds odd
+    /// scores down to even for the e-value only (`round_down`, for match
+    /// score 2), not for the bit score.
+    pub fn evalue(&self, ci: usize, score: i32) -> f64 {
+        let c = &self.ctx[ci];
+        c.kbp.evalue(if self.round_down { score & !1 } else { score }, c.searchsp)
+    }
+
     /// The query strand holding position `q` of [`Prep::seq`].
     #[inline]
     pub fn ctx_of(&self, q: usize) -> usize {
@@ -158,13 +317,19 @@ impl Prep {
     }
 
     fn new(queries: &Genome, genome: &Genome, opts: &SearchOptions) -> Result<Prep> {
-        let Task::DcMegablast = opts.task;
-        let (reward, penalty, open, extend) = (2, -3, 5, 2);
-        let scoring = Scoring::blastn(reward, penalty, open, extend);
-        let (kbp_gap, alpha, beta) =
-            stats::gapped(reward, penalty, open, extend).ok_or_else(|| Error::invalid("no statistics for these scores"))?;
+        let spec = opts.task.spec();
+        let scoring = Scoring::blastn(spec.reward, spec.penalty, spec.gap_open, spec.gap_extend);
+        let values = stats::NuclValues::of(spec.reward, spec.penalty)
+            .ok_or_else(|| Error::invalid(format!("no statistics for match {} and mismatch {}", spec.reward, spec.penalty)))?;
+        let gapped = values
+            .gapped(spec.gap_open, spec.gap_extend)
+            .ok_or_else(|| Error::invalid(format!("no statistics for gap costs {} and {}", spec.gap_open, spec.gap_extend)))?;
         let (db_len, db_seqs) = (genome.total_len() as i64, genome.len() as i64);
-        let word = Word::template(TEMPLATE_11_18_CODING);
+        let (word, word_len) = match spec.template {
+            Some(t) => (Word::template(t), t.len()),
+            // longer words are looked up by their first 11 letters
+            None => (Word::contiguous(spec.word.min(11)), spec.word),
+        };
         let mut seq = vec![SENTINEL];
         let mut masked = vec![true];
         let mut ctx = Vec::with_capacity(2 * queries.len());
@@ -198,17 +363,37 @@ impl Prep {
             for &c in &codes {
                 counts[c as usize] += 1;
             }
-            let searchsp = stats::search_space(&kbp_gap, alpha, beta, len as i64, db_len, db_seqs);
-            let cutoff = kbp_gap.cutoff(opts.evalue, searchsp);
-            let (ungapped_x, ungapped_cutoff, cutoff) = match stats::ungapped(&counts, &scoring.m) {
-                Some(k) if len > 0 => {
-                    let x = (20.0 * LN_2 / k.lambda).ceil() as i32;
-                    let trigger = ((27.0 * LN_2 + k.log_k) / k.lambda) as i32;
-                    (x, trigger.min(cutoff), cutoff)
-                }
-                _ => (0, i32::MAX, i32::MAX),
-            };
             for minus in [false, true] {
+                // BLAST computes each strand's ungapped values from its own
+                // letters: the same in theory, not always to the last bit
+                let counts = if minus {
+                    let mut rc = [0u64; 16];
+                    for (c, &n) in counts.iter().enumerate() {
+                        rc[score::COMPLEMENT[c] as usize] += n;
+                    }
+                    rc
+                } else {
+                    counts
+                };
+                let ungapped = if len > 0 { stats::ungapped(&counts, &scoring.m) } else { None };
+                // the gapped values: BLAST's table's, or (gap costs beyond
+                // the table) the strand's ungapped ones
+                let (kbp, alpha, beta) = match (gapped, ungapped) {
+                    (stats::Gapped::Table(k, a, b), _) => (k, a, b),
+                    (stats::Gapped::Ungapped(b), Some(k)) => (k, k.lambda / k.h, b),
+                    (stats::Gapped::Ungapped(_), None) => (Karlin { lambda: 1.0, k: 1.0, log_k: 0.0, h: 1.0 }, 1.0, 0.0),
+                };
+                let searchsp = stats::search_space(&kbp, alpha, beta, len as i64, db_len, db_seqs);
+                let cutoff = kbp.cutoff(opts.evalue, searchsp);
+                let (ungapped_x, ungapped_cutoff, cutoff) = match ungapped {
+                    Some(k) => {
+                        let x = (spec.x_ungapped * LN_2 / k.lambda).ceil() as i32;
+                        let trigger = ((spec.gap_trigger * LN_2 + k.log_k) / k.lambda) as i32;
+                        (x, trigger.min(cutoff), cutoff)
+                    }
+                    None => (0, i32::MAX, i32::MAX),
+                };
+                let reduced_cutoff = (0.8 * ungapped_cutoff as f64) as i32;
                 let start = seq.len();
                 if minus {
                     score::push_revcomp(&codes, &mut seq);
@@ -219,7 +404,7 @@ impl Prep {
                 }
                 seq.push(SENTINEL);
                 masked.push(true);
-                ctx.push(Ctx { start, len, query: i, minus, cutoff, ungapped_cutoff, ungapped_x, searchsp });
+                ctx.push(Ctx { start, len, query: i, minus, cutoff, ungapped_cutoff, ungapped_x, reduced_cutoff, searchsp, kbp });
             }
         }
         if seq.len() >= u32::MAX as usize / 2 {
@@ -228,30 +413,41 @@ impl Prep {
                 seq.len()
             )));
         }
+        // a word is looked up if none of its letters is masked, a sentinel
+        // or an ambiguity code
         let mut before = Vec::with_capacity(masked.len() + 1);
         before.push(0u32);
-        for &m in &masked {
-            before.push(before.last().unwrap() + m as u32);
+        for (&m, &c) in masked.iter().zip(&seq) {
+            before.push(before.last().unwrap() + (m || c > 3) as u32);
         }
-        let wl = word.len;
-        let lookup = Lookup::build(word, &seq, |p| before[p + wl] == before[p]);
-        let min_lambda = kbp_gap.lambda;
-        let gap_x = (30.0 * LN_2 / min_lambda) as i32;
-        let gap_x_final = (100.0 * LN_2 / min_lambda).max(gap_x as f64) as i32;
+        let lookup = Lookup::build(word, &seq, |p| p + word_len <= seq.len() && before[p + word_len] == before[p]);
+        // the smallest gapped λ of the strands with statistics
+        let min_lambda = ctx
+            .iter()
+            .filter(|c| c.cutoff < i32::MAX)
+            .map(|c| c.kbp.lambda)
+            .fold(f64::INFINITY, f64::min);
+        let min_lambda = if min_lambda.is_finite() { min_lambda } else { 1.0 };
+        let gap_x = (spec.x_gapped * LN_2 / min_lambda) as i32;
+        let gap_x_final = (spec.x_final * LN_2 / min_lambda).max(gap_x as f64) as i32;
         let diag_size = (seq.len() + max_len + 128).next_power_of_two();
         let rev = seq.iter().rev().copied().collect();
+        let approx = spec.approx_ungapped && word_len >= 11;
         Ok(Prep {
             seq,
             rev,
             ctx,
             lookup,
+            word_len,
             scoring,
-            kbp_gap,
-            window: 40,
+            window: spec.window,
+            approx: approx.then(|| Box::new(align::approx_table(spec.reward, spec.penalty))),
+            round_down: values.round_down,
+            max_evalue: opts.evalue,
             gap_x,
             gap_x_final,
-            min_diag_sep: 6,
-            margin: 2 * max_len as u64 + 3100 + wl as u64,
+            min_diag_sep: spec.min_diag_sep,
+            margin: 2 * max_len as u64 + 3100 + word_len as u64,
             // inside the margin, with a whole query's ungapped extension to
             // the left still in it
             warmup: max_len as u64 + 3100,
@@ -443,7 +639,7 @@ fn place_one(p: &Prep, genome: &Genome, w: &mut Worker, qi: usize, mut cands: Ve
     let mut hits: Vec<Hit> = Vec::new();
     for (seq, ci, h) in picked {
         let Some(f) = w.trace(p, genome, seq, ci, h) else { continue };
-        let evalue = p.kbp_gap.evalue(f.score & !1, p.ctx[ci as usize].searchsp);
+        let evalue = p.evalue(ci as usize, f.score);
         if evalue > opts.evalue {
             continue;
         }
@@ -528,7 +724,7 @@ fn to_hit(p: &Prep, qi: usize, seq: usize, f: Found, evalue: f64) -> Result<Hit>
     let len = ctx.len as u64;
     let (q0, q1) = if ctx.minus { (len - f.q1 as u64, len - f.q0 as u64) } else { (f.q0 as u64, f.q1 as u64) };
     let aln = Alignment::new(Span::new(qi, q0, q1), Span::new(seq, f.s0 as u64, f.s1 as u64), ctx.minus, f.cigar)?;
-    Ok(Hit { aln, score: f.score, bits: p.kbp_gap.bits(f.score), evalue })
+    Ok(Hit { aln, score: f.score, bits: ctx.kbp.bits(f.score), evalue })
 }
 
 /// `s_EvalueComp`: e-values below 1e-180 are all equal.
@@ -544,9 +740,7 @@ fn finish(p: &Prep, qi: usize, list: Vec<(usize, Found)>, opts: &SearchOptions) 
     while let Some((seq, first)) = it.next() {
         let mut kept: Vec<(f64, Found)> = Vec::new();
         for f in std::iter::once(first).chain(std::iter::from_fn(|| it.next_if(|(s, _)| *s == seq).map(|(_, f)| f))) {
-            // BLAST rounds odd scores down to even for the e-value only
-            // (round_down, for match scores 2 and 3)
-            let evalue = p.kbp_gap.evalue(f.score & !1, p.ctx[f.ctx as usize].searchsp);
+            let evalue = p.evalue(f.ctx as usize, f.score);
             if evalue <= opts.evalue {
                 kept.push((evalue, f));
             }
@@ -903,5 +1097,257 @@ mod tests {
             runs.push(all);
         }
         assert_eq!(runs[0], runs[1]);
+    }
+
+    /// A real case for the one-hit tasks: 360 letters of P. rapae
+    /// (LR990591.1:2198441-2198800, letters 441-800 of the benchmark's
+    /// piece LR990591.1_2198001-2199000) and 2,500 of P. napi around its
+    /// copy (FR997694.1:620801-623300 of ilPieNapi1.2), in the case the
+    /// assemblies give them.
+    const TASK_QUERY: &str = concat!(
+        "aattaaaagccgcccgcgcggccaataataatagcagtaGCAATAGAcagattagggtaaaaaaccgccttcaccggggaaggcgaggacctttacttcg",
+        "cacttcgctcactccagtgagcttccgtcctgcccttcaggcgattgacccccccgcgacggcccaagccgaggttcgagtctcacaggagacgcccttg",
+        "cgcgagtcgcgggaaaccccccctttccggctgagctaagctcgccaaacagcccgtgctgagctgtaaaggcccttaaggccaacagcgagattccatt",
+        "caaaaaaaaaaaaaaaaaaaaaaaagcttcGAACACGTGCACATCGATATCGTTGGTCCG",
+    );
+    const TASK_GENOME: &str = concat!(
+        "TCGGGATAGATGCGAGTGAACACAGCTGGTGGTATCTCAGTTGTTCCTTAGTTCACTCCGCTCAGCCCATCAATGAACCCTTGAAAACGGAAGACATCAG",
+        "ATAATTGAGGAGATGGCAGTTTTGTCCTTACTACTCTACTATAAGAATGTGAAAAATGAAGTTAGACAagacaaaattgttttaatttttcttttaaatt",
+        "tgtaaaattttaatcatattaatgcaataattcttaatttatgattgttgttaaattaagtatgtttatttatttattgaagcttaccacatcatacata",
+        "ctATATTACGGTATATGTTAAAACCTCTTTTAtctaaaacaatacaataaaaatatatcaaataaaataaaaataccagccATATTTGTTAAGCAGAAAA",
+        "AAATGAATTagaatgtatttataaattgataacattacattaaatGGGTTTAAATCAATTATGAAACAGTTAATAAAACATCGAGTAATACAAACATGAT",
+        "TTATTCAACATTTTTCAAAAGCCGTCCGCGCAAATAAGTCTACCTCAGATTAGGGTAAAAAACCGCCTTCAGCGGGGAAGGCGTGGACCTTTACTTCGTA",
+        "CTTCGCTGACTCCAGTGAGCTtccgtcctgcccttcaggcgattgaccaccccgcgacggcccaagccgaggtccgagtctcgcaggagacgcccttgcg",
+        "ctagtcgcAGGAAAACGCCCATTCCGGCCGAtctacgctcgccaaaacagcccgagctgagctgtaaaggcccttaaggccGAGCGAGATTCCATTCAAG",
+        "CCAGTTAACTGTTCAATTATCAAGAAGCTATATTGTCATTGACGCAATAATGTAAgtgtacattttaaattataattaagttattaatgAAATGGTGCAC",
+        "GCAGTGCTAACGGGAAATTGTCGTAACTTATAAGTGAAAGTATGTGCGTTTACTGCCTTCATTgagtaaagatttattttcgttttattAACATTGACTC",
+        "GTAGTAAAAATCTTATATGATTATAACTCTATTCTTTTATAAGTCAGAAAATCACATGTATCGGtcggtaaaaaaataatttgtagaaACAATCAAATAG",
+        "AAATTGAATTAGTCAAAtactttgaatttaaattaaatttaacttccGACACTTATCGGAATGAAGTTCTAGTTCAACTTGCGTAATTCCTAATTAATGT",
+        "GTTTTGAATGTAAAGTAGGTACTCATTATTGTCACTAACgttcatttattttctaaacgTCGTAAGTCAAACTATATTTTAGAAAGATACGaattctaaa",
+        "ttaataattattatttcacgtTTCCAAAAATGTAGTGAAATTCTAAAGACAatggaattttttaaaaactaatggatttttttaaagattattgATTTTG",
+        "ATTCCGTTATAGTGAAATAACATaacgattatttatatttagatcaagaatatctttaattaaagtGTCGAAGccctatttgtttaaattttattaaaag",
+        "gaaaACTCTTCGCAAATCCAATTCTAGTGAAAGTTGTTATGAGAACTTGTAACACATTTCAAGTTGATGTGAATACCGTAAGTTGAATTATATTTGCGTA",
+        "TAGTTATAGGCTGTGAAAGGCCGATAGGGTTTATATGATAGCCATTTCGAGACGAAAGCGTTTTTAGAATCTGTGTAACGGAGTCTGTCTTCAAGGCTAT",
+        "GAAAATGCAGTCAATTAGTTCAGGAAGGAGGAGATGGTCTCCGAACCCAACATCATGCTAGACTGAGAGGGAATGGGAGAAGCCTGTCCAGAAGGCATAT",
+        "ATCGGAATACGGGCGAGATATCGCTGGAAAGACGCCGTAGACTTGCGCGAGTTCTTTGTCACCAATTGGCAAACAGCAGTGGAAGATCGAAGGGCGTTCT",
+        "CTTCTCTCGTAGCTCAAAACTCACGTCACGGTAGGACAGAGGACTAACCAAGTCTAGTAATGCTCGGCTTACTCAAAaattttaagatataaaatgaaaa",
+        "caaaatataaatgtacctACTCATAGATTCAGAGTTAAACCAATTTaactataactttaaaaaaaaactataagcAGACTTTAGAGGTTTTGTTATATGC",
+        "TCTATCATCTATAGTTTATAGAAGTAGAGTATTTTAGATATTACGTCTTAAACGCTTTCGTTACAAACATGTCCATGTTTTACAACtgttaatttctttt",
+        "atgCCTAGAAAGATATAATGCCTACTTTATAAATGCCTAGAAAGTATGAAAgtatacattaaaaacatatgTGTTCTTTTTATGGTATTTTTAATCAACG",
+        "AGGGATGGTGAAAATTGGTATTGTTTGAAAACTTTAGAAAAGGTTTTCGTGGAACACGGAATATTAGTTTTACACAagcttgtttaattttaattttttt",
+        "tttttttatttggaccacaaaattaggacaaacacatgatataaactaatttaataaattaaattaataaattaaattaatcttattaaattaatttaat",
+    );
+    /// Four short pieces of [`TASK_QUERY`] (letters 41-72, 131-175,
+    /// 201-224 and 301-360) for blastn-short.
+    const TASK_SHORT: [&str; 4] = [
+        "CAATAGAcagattagggtaaaaaaccgccttc",
+        "tgcccttcaggcgattgacccccccgcgacggcccaagccgaggt",
+        "cgcgagtcgcgggaaaccccccct",
+        "caaaaaaaaaaaaaaaaaaaaaaaagcttcGAACACGTGCACATCGATATCGTTGGTCCG",
+    ];
+    /// `blastn -task blastn -outfmt 6` (BLAST+ 2.16.0) on these.
+    const TASK_BLASTN: &str = concat!(
+        "q\tchr\t91.829\t257\t17\t3\t48\t303\t546\t799\t3.29e-103\t360\n",
+        "q\tchr\t100.000\t11\t0\t0\t197\t207\t1842\t1852\t0.38\t21.1\n",
+    );
+    /// `blastn -task blastn-short -evalue 0.6 -outfmt 6` on the short pieces.
+    const TASK_BLASTN_SHORT: &str = concat!(
+        "s0\tchr\t100.000\t25\t0\t0\t8\t32\t546\t570\t5.12e-11\t50.1\n",
+        "s0\tchr\t100.000\t9\t0\t0\t16\t24\t1067\t1075\t0.18\t18.3\n",
+        "s1\tchr\t97.778\t45\t1\t0\t1\t45\t629\t673\t2.24e-20\t81.8\n",
+        "s2\tchr\t100.000\t8\t0\t0\t6\t13\t658\t651\t0.51\t16.4\n",
+        "s3\tchr\t94.737\t19\t1\t0\t1\t19\t2412\t2394\t1.03e-04\t30.2\n",
+        "s3\tchr\t100.000\t14\t0\t0\t12\t25\t2407\t2394\t4.07e-04\t28.2\n",
+        "s3\tchr\t100.000\t14\t0\t0\t11\t24\t2407\t2394\t4.07e-04\t28.2\n",
+        "s3\tchr\t100.000\t14\t0\t0\t10\t23\t2407\t2394\t4.07e-04\t28.2\n",
+        "s3\tchr\t100.000\t14\t0\t0\t9\t22\t2407\t2394\t4.07e-04\t28.2\n",
+        "s3\tchr\t100.000\t14\t0\t0\t8\t21\t2407\t2394\t4.07e-04\t28.2\n",
+        "s3\tchr\t100.000\t14\t0\t0\t7\t20\t2407\t2394\t4.07e-04\t28.2\n",
+        "s3\tchr\t100.000\t9\t0\t0\t2\t10\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t3\t11\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t4\t12\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t5\t13\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t6\t14\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t7\t15\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t8\t16\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t9\t17\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t10\t18\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t11\t19\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t12\t20\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t13\t21\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t14\t22\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t15\t23\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t16\t24\t2059\t2067\t0.39\t18.3\n",
+        "s3\tchr\t100.000\t9\t0\t0\t17\t25\t2059\t2067\t0.39\t18.3\n",
+    );
+
+    /// A case for BLAST's containment tree, from the fuzz cases
+    /// (search_fuzz.py short, seed 126: its q0, and 300 letters of the
+    /// genome around q0's copy): blastn-short, with ACT repeated along 30
+    /// letters of the query, 3 letters off its 30-letter copy. The
+    /// traceback of the hit at 52-61 runs on, over a gap of 6, to the
+    /// copy's end, which the copy (better) holds already: BLAST keeps it in
+    /// the list but out of its tree, so the hit at 55-64, inside it, is
+    /// still found; the purge then cuts it back to 52-61.
+    const TREE_QUERY: &str = "TTGGGTGCAACGAGAATTTTTCCCAATGTGTCTTATACTACTACTACTACTACTACTACTACTACTAAGTTTGCGAACACCGATGAA";
+    const TREE_GENOME: &str = "\
+ACCATTTGAGGGCTTCAAAGCCACAACCCGAAAAGCAGCTCAACACAAAGAGGAGGTAGCGCTTGATCTAAGGTGCAATGTATATGTTTGCACGTGTTCA\
+AAATCCTCGATCCGAAAAATAAGTCTGCAGCTGCCCCCACACACTGCGCTTGATCTAAGGTGCAAAGTAACTACTACTAAGTTTGCGAACACCGATGAAA\
+ACATTCAGTTTTTACATGTGTGACGTTCACATACTTCTCGATTTCGCTACGGAGTGCCAAGTATCAGCCAATTGTAACCCGGGACTTCTTAACCTTGACT";
+    const TREE_BLASTN_SHORT: &str = "\
+q0	chr	100.000	30	0	0	58	87	170	199	2.09e-14	60.0
+q0	chr	100.000	10	0	0	37	46	170	179	0.018	20.3
+q0	chr	100.000	10	0	0	40	49	170	179	0.018	20.3
+q0	chr	100.000	10	0	0	43	52	170	179	0.018	20.3
+q0	chr	100.000	10	0	0	46	55	170	179	0.018	20.3
+q0	chr	100.000	10	0	0	49	58	170	179	0.018	20.3
+q0	chr	100.000	10	0	0	52	61	170	179	0.018	20.3
+q0	chr	100.000	10	0	0	55	64	170	179	0.018	20.3
+q0	chr	100.000	8	0	0	36	43	172	179	0.28	16.4
+q0	chr	100.000	7	0	0	4	10	72	78	1.1	14.4
+q0	chr	100.000	7	0	0	4	10	159	165	1.1	14.4
+q0	chr	100.000	7	0	0	16	22	120	114	1.1	14.4
+";
+
+    /// A case for the preliminary e-value test, from the fuzz cases
+    /// (search_fuzz.py repeat, seed 61: its q13, and 400 letters of the
+    /// genome around its copy on the minus strand), at `-e 0.004`: with
+    /// blastn's scores of 2 and -3, the cutoff (29) is odd and the e-value
+    /// rounds 29 down to 28, which misses 0.004, so BLAST drops the
+    /// preliminary alignment scoring 29 before the traceback, which would
+    /// have made it 955-1111 scoring 30, e-value 0.001.
+    const REAP_QUERY: &str = "\
+TCTCTCTTGGTGGTCAGGGCAGAATGCTGTAGTCCACGCAAGCCTGTACCTTGCGCGCCCGTTATTGCTATTGGAGGGCAGAAGCTCGTACAGGCTATCT\
+CATTTAGCTGGCATTGGTGCGAAATCCATTATACTAATTAGCATTGGGCATTAGGCCCCTCTTTCCATCACCGAGCTACCCGTCTGTAATTATAAGCATG\
+CTCTACGAATATGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAAT\
+GGGAATGGGAAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGATGGGAATGGGA\
+ATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGGGAATGG\
+GAATGGCCCTGATCTAACCTAACGTAACCTACCCCAACCTCCATAACCTAACCTAACCCAACCTGATTTACCCTAACGTAACCTTACGTAACCTAACCTA\
+ACAGAACCTTACCTGACTTAAGCTAGCCTAACTTAACCTGACCGAACCTAACCTAACCGAAACTGACCTATCCTAACATAACGGAACCTAGTAGCCCCTA\
+ACCTATCCTATTGCGTTTGGTAAATATCACCTACTTTCACCCCGGCCGTTTCTTCTGATATTAGGGAGCCTCACATGCTCGTCCCTGAGCGTGCCGTCGG\
+CTCCTCACACGTCTATCGCTCGTCAGGAGGCAATGCGCTTGTCGCGCCTTCATATTCACTTAACTAGCTTCTAGGCTCAATCAAGACCATCGTGCAGTAT\
+AGTCGTACGCGTTGATATCACTCTTTGTTTTAAAACCGCGTCCTTTTGGTGGGATTGGATTGGCGTGGTTTAGATTGGATTGGACTGGATGGATTGGATT\
+GGATTGGATTGGATCGGATTGGATTCAATAGGATTGGATAGGATATGATTGAACTGGATAGGAGTGGTTTGGCTAGGAGTGGATTGGATTAGCTGATTGG\
+ATTGGAGTGGATTCGCTTGGAATGGACTGTGTTGGTGTGAATTGGGATGGATTGCAGTGGATTAGCCTTGGATTTGATTGGATTGGATTGGAGTGCACCG\
+CGATAGGACGAAGTGGATTGAGATTGTATTGGACTGGATTGGTTGGAGTAGATTGGATTGGACTGGAGTGGATT";
+    const REAP_GENOME: &str = "\
+AAACTGACTCCCGCCCTATGTCTAGGCTGAGTTAGTCATGGAAGAGCAGAACTGGTAAGTTAATTTCCGTTACGGGTCTAATAGTTGTGAGCAGTACTTG\
+TACCTCGATGGAAAGAATGCCCGGTATGTATAATCCTCAGTCCACTCCAATCCCATCCATTCTACTCCAAACAATCCAGTCCAATACAATATCAATCCAC\
+TTCGTTCTAGCGCGGAGCCCTCCAATCCAATCCAATCAACTCCAAGGCTAATCCTCTGCACTCCATCCCAATTCACACCAACACAGTACATTCCCAGCGA\
+ATCCAGTCCAATCCAAACAAGGGGGCCTTATGCCTATGCCGAAGCGGAAGCCGAAGTCGAAGCAAAGCCGAAGCCTAGGCCGACGCCGCTACTCCCTACT";
+    const REAP_BLASTN: &str = "\
+q13	chr	91.061	179	16	0	1094	1272	319	141	6.96e-71	251
+q13	chr	66.102	177	44	6	1028	1190	312	138	2.78e-06	37.4
+";
+
+    /// A case for the order of alignments cut back by the purge of common
+    /// endpoints: one of the 2,000 pieces (LR990601.1_3221001-3222000) and
+    /// 3,000 letters of P. napi (FR997714.1:8850001-8853000). Two
+    /// tracebacks give the same alignment by two paths, both cut back to
+    /// where a better one ends; they tie, and BLAST keeps the one its array
+    /// holds first, the one it cut last (72.794% identity, not 73.529%).
+    const ORDER_QUERY: &str = "\
+atttctgaatctgtttcatgatcattttttaaatctaataggcatatttgcctattagatttaaaaaatctagatagtgatcagcctccagtgcctgaca\
+cacatcgtcgacttttcgggtctaagacatgtcggtttcctcacgatgttttccttcatcattcgagcaaatgttaaatgcgcacatagaaagaaagtcc\
+attgcacagccgggggattgaacctacgacctcaggtatgagactCGCACGCTGAAcgctaggccaacactgcctGCCTAAAACACGCGTCGAATAAGAc\
+gccttatttattaatgataatgttCACTACATTAATATTGTGAACACTACTAAGGTTCATTATAACCAAGTCAGTGCATAGAGGCAGCGATGATTGAAGG\
+GTagcagtaaaaaaaatctacaattatttttatagatcttGAGtccttattattaaacaaggGCTAACATTATTGCGCGAAAGAGGAAAATTATCACAAT\
+ACCTTTTTATAATGAACATTAAAACACTTTACGAATAAAAATCCGGCGATAAACATAAAGCCCGCAAATTATTCGATTCAAAGGAATTCCACTAAAAGGA\
+ACGGAAAGTAACACAAAGCTTTTATATCTCTCTGTCTTGTCTTATTGTCTTCAAGCTTCGccgatatatgtattaaacctTTCTCTTGGGCAGGGGCGGA\
+TTTACTTAAGGGCTTTTTCGACTGCAGCCGTGGAAACATAACTGCCCACAGAAAACAATACGtgatcttttaaataaaaaaatccaatcaCAATTTTGGC\
+ATCCCTGTGATCAATCAAACCGTGTGCGATGCGCGTCAATAGCACGAAAAGGGGAATTCCCCGTCGTTTGTTTTCGGTCAGTCTATTTTTTCGCGTGTGC\
+GTCTATTACTTACCCGTTATAGCCCCAGACATTTACGATCCGTCCATGCTGTTGGGTAATCTATACATGCATTTAATTTCAACCAGCATGAAGCAACGTG";
+    const ORDER_GENOME: &str = "\
+GTCCTGAGGGGACAATGAAGCGGCGAATCGCTTTTGTGTCACAATTCTCGATGTATCAGTCGGAGGACCATGACGATGATGACGACGACGAGGAAGAGGG\
+GAAGACGGGCGAGGTGGGGTCGCTGGAGGAAGCGGTGGCGCTAGCTCGCTCGCGGCTCGCTGCCGGCGCGTCGCAGCCGCATTCGCACGACAACGTCGAC\
+GCCGAAGAGAAGGGATACGCGGAGGCGAACATGCCGGCCTACGGAGACCTCATCGAGCCGGAGAACAAGGCTGGGAGCGACGGACCGGTGAGTTGTTGCG\
+CTCGATTCGCGCGTCAGTGGGTGATGGCGTATCGTACGATGCGCGCGCGCCATGACCTTCGAGGAGACAGCTGACGAGTGCTACCTAACAGTGTGCGAGT\
+GCTGCGGTTTCAGCGCCGAGACGTCGCTATTGTACCCCGTACGTTTCATTTCACGGTAGTTTACAGCGGGGGACATCACAATGCCCTTCGTGAGTACGCA\
+AGCCTCTATGCCCGTGTGCTAAcagcttaaaaataatataatttgtttgagTCTGTGCCATtcacttatatttttatttaatcaagtGTCTCTTAACTGA\
+CTTACGTTCCATTAATAGTTTCTTTAGTGTTTTAATTCGCgctaatacataatttatttcgtaatcctacagctaacataaattatatataataacaaac\
+atttacactgaaaatatagccagagatggaatacataattcATTTAACTACAAAAAGTAATATCGCATTCCAacgtttaattaaacataatgaTAACCAA\
+CAGGTgataaatactaaatttttatgcacatttattatatcttataaaacatcaaatttaagtaatttttcgTACTTTATTTAGTTGACTTTGCCCACCA\
+ATTAAGGCGCAACaggtttataaaaattggCTGTCCTCTATTTGGAAACAAGTTGAATTTTTTCCTACCTGCGTTTTATTTACGTATCTTTAAACATAAA\
+GATAAAATGTCTAAAGATAAAACGCTTATacattaaatcttatttaatctaattaaaataaaataatattctgcATTTCCAACGAGAACGACGCACTTCT\
+ATAAATTAGCGCTCGCTATTTGCCGTGGATGGCTAATCACGATGAATCTAAATGAACAATTCATAAGCGTTTATTAACCTTACCTTTCCTTACCTCACCT\
+TACCTTAATTTAAACAAGCAAGGCTTTTAAGTAGAACGACTTCGGGGTATGTGGCTATATAACAaccaaatattttctttatattttgtttgattgGCCA\
+TTTTCTAACATCAATCAAATCTAGCTTCAACAGCTGTCATGCTTGTGGCGTGTGTGTTTACTGTATAAAGTTTGACATTTTTGACAATACTTAAGGCAAG\
+ACTGTGACTTAAGATAATTGGAATTCCTGTCGTAGTTTCTAGAAAACGAGCGATGGCCACAAGAGTTAGAGTCGAGGCTTAGCATTTTATATCAAATCTA\
+GtacgttttttattaactcaagtcatacttagcgctaagtgtCGACTCTGAATCtcatatagattttttaaatcacttataacaattaacaatatcacgg\
+agcagtgttggcctagtggcttcagcgtgcgactgtcgtacctgaggtcgtaggttcgatccccggctgtgcaccaatggactttctttctaccggcatg\
+tcttagacccaaagagTCGACAGCGTTTgacaggcactggaggctgatcacctacttgcctattagatttaaaaatgatcatgaaacagattcagaaatc\
+tgatttattattttttataacatcacTACTACGCTAACATTCCACGTATTAATACACTTTGTTGAAATgggtttacattttttttggatgttttgtatat\
+attcATACACTTCATAAATGTTTCTTCGAGTGTCGAATTTTCGTTCTAttcagtttttgtttttattgaatattacaCTATCGCCCAttatgatatataa\
+ataaatctactaTAATTGTTGCACTATCTGCGCTCGCGACAAACCATAGATAGGTATAAAATTCCACTTTATTAGGTGCATATGCTTCAGTTACAGTTAT\
+GAACGCAATAACGTTATATATACAGTATGTATGTTATAAGACGAAcatctattaaatatttagtacataaacaacccaaaataatataaagaattcaaat\
+cataaaaaaataatttatgtaacgtTTGCAATTAAGATACTTAACAATCAGGTTGATTGCCCCAACCTTTTAATACGATTTACCCTCGTGTACCCTCTAG\
+ATACCCCAGGAATCCCATCATTTCATTTAACCCTCCATTCCGgagaacgcgttttggccaaatttcaaaatttattttaaatatcttttctatgttatgt\
+ttgcctttaagtgcttctcatataaaaattggctttttatttttcttatacaaATGTATTAGTGTACCGAGCGtgggcaagcttttataaataaataatt\
+caatcatTATCGAACGTCTACATTACAGTATAAacgtatattatgtaaaaccaTTTAAAAACCTTCTATTTTTCTATATCAATGACAGGCCTTAAGCAGT\
+CGTGCGTGCAGGTAACTCTATCCTGAAGCTCAAATTACACTCTAACCACATTGGTTTTGCAATTACATTAAGATTATTAGAAGCCTTCAAACATGATACC\
+GCGTCTTTCCCTTCGTAGCTAAGCGCGTAGCGTGACGTAGGGTACAAATGAACgttgacaataataatttttcaagcgGCTTATACCATTTGAAACTCGG\
+TGTTGTTCATTTGCAAGGATATTTGGAAAGGGTGAGTTTTGTGTGATATTGTGAATACTAAAATTTggttaatttaaatgatttagtACTGTCAATTCTA\
+CTAGTCGATTGAACATCAGAATAATGAGTGATTATATCGTTATTAAATATGGTTTTTAAGTAATACGTTTTAGGGATTTCGATTTAGGATTTATATTGAG";
+    const ORDER_BLASTN: &str = "\
+q96	chr	88.043	92	5	3	187	273	1692	1602	3.23e-27	109
+q96	chr	72.794	136	9	3	1	136	1799	1692	8.66e-22	91.5
+q96	chr	95.652	23	1	0	45	67	1753	1775	1.67e-05	38.3
+q96	chr	94.444	18	1	0	58	75	1574	1557	0.009	29.2
+q96	chr	100.000	12	0	0	24	35	1563	1574	0.37	22.9
+q96	chr	100.000	11	0	0	518	528	636	626	1.3	21.1
+q96	chr	100.000	11	0	0	550	560	991	1001	1.3	21.1
+q96	chr	100.000	11	0	0	616	626	2479	2489	1.3	21.1
+";
+
+    /// blastn 2.16.0's output for its one-hit tasks, line for line: the
+    /// query's copy and an 11-letter hit for blastn; for blastn-short,
+    /// hits of 7 to 45 letters, a poly-A stretch among them, many with the
+    /// same score; and the cases of the containment tree, the preliminary
+    /// e-value test and the order of cut alignments.
+    #[test]
+    fn one_hit_tasks_give_blastns_output() {
+        let genome = Genome::from_seqs([("chr", TASK_GENOME)]);
+        let names: Vec<String> = (0..TASK_SHORT.len()).map(|i| format!("s{i}")).collect();
+        let cases = [
+            (Task::Blastn, Genome::from_seqs([("q", TASK_QUERY)]), &genome, None, TASK_BLASTN),
+            (Task::BlastnShort, Genome::from_seqs(names.iter().map(|n| n.as_str()).zip(TASK_SHORT)), &genome, Some(0.6), TASK_BLASTN_SHORT),
+            (Task::BlastnShort, Genome::from_seqs([("q0", TREE_QUERY)]), &Genome::from_seqs([("chr", TREE_GENOME)]), None, TREE_BLASTN_SHORT),
+            (Task::Blastn, Genome::from_seqs([("q13", REAP_QUERY)]), &Genome::from_seqs([("chr", REAP_GENOME)]), Some(0.004), REAP_BLASTN),
+            (Task::Blastn, Genome::from_seqs([("q96", ORDER_QUERY)]), &Genome::from_seqs([("chr", ORDER_GENOME)]), None, ORDER_BLASTN),
+        ];
+        for (task, queries, genome, evalue, want) in cases {
+            for threads in [1, 2] {
+                let mut opts = SearchOptions { threads, ..SearchOptions::for_task(task) };
+                if let Some(e) = evalue {
+                    opts.evalue = e;
+                }
+                let mut w = crate::blast::Writer::new(Vec::new());
+                search(&queries, genome, &opts, |_, hits| {
+                    for h in &hits {
+                        w.write(h, &queries, genome)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(String::from_utf8(w.into_inner()).unwrap(), want, "{task}, {threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn tasks_go_by_blastns_names() {
+        for t in Task::ALL {
+            assert_eq!(t.name().parse::<Task>().unwrap(), t);
+            assert_eq!(t.to_string(), t.name());
+        }
+        assert_eq!("BLASTN-Short".parse::<Task>().unwrap(), Task::BlastnShort);
+        assert!("megablast".parse::<Task>().unwrap_err().to_string().contains("not written yet"));
+        assert!("tblastx".parse::<Task>().unwrap_err().to_string().contains("blastn-short"));
+        // each task's own defaults, as blastn's
+        let short = SearchOptions::for_task(Task::BlastnShort);
+        assert_eq!((short.evalue, short.dust), (1000.0, false));
+        let blastn = SearchOptions::for_task(Task::Blastn);
+        assert_eq!((blastn.evalue, blastn.dust), (10.0, true));
+        assert_eq!(SearchOptions::default().task, Task::DcMegablast);
     }
 }

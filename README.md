@@ -2,13 +2,13 @@
 
 My minimal alignment toolkit: a Rust library and command for two jobs, aligning two genomes as
 [FastGA](https://github.com/thegenemyers/FASTGA) does (the same alignments, faster, with no index files),
-and placing pieces of sequence in a genome with e-values as blastn's dc-megablast does (without a
-database step).
+and placing pieces of sequence in a genome with e-values as blastn does (without a database step).
 
 Four commands:
 
 - `mmat search QUERIES GENOME`: blastn `-task dc-megablast -outfmt 6`, without `makeblastdb`, reading
-  the genome as it is (FASTA, gzip, BGZF, zstd). On 2,000 1-kb pieces against a 319 Mb butterfly
+  the genome as it is (FASTA, gzip, BGZF, zstd); `--task blastn` and `--task blastn-short` do what
+  those tasks of blastn do. On 2,000 1-kb pieces against a 319 Mb butterfly
   genome its output is byte-identical to blastn 2.16.0's (4.26 million lines), in about a third of
   the time. `--format sam` writes blastn's SAM (`-outfmt '17 SQ SR'`), byte-identical too apart
   from the `@PG` line, and `--format cram` the same records as CRAM, with the genome as reference.
@@ -27,8 +27,8 @@ Four commands:
   run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb` and `.gix` files) is
   refused in one line.
 
-Not written yet: FastGA's `.1aln` output, and blastn's other tasks. `mmat --help` maps FastGA and
-blastn command lines to mmat's, and `mmat COMMAND --help` describes each output column by
+Not written yet: FastGA's `.1aln` output, and blastn's megablast task. `mmat --help` maps FastGA
+and blastn command lines to mmat's, and `mmat COMMAND --help` describes each output column by
 column.
 
 The library (`mmat`, the same crate) gives the same results as values: `mmat::align::align_each`

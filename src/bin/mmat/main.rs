@@ -189,12 +189,14 @@ struct SearchArgs {
     queries: PathBuf,
     /// The genome to look in
     genome: PathBuf,
-    /// blastn's task: its seeds and scores (only dc-megablast so far)
-    #[arg(long, default_value = "dc-megablast")]
-    task: String,
-    /// Report hits with e-values up to this
-    #[arg(short, long, default_value_t = 10.0)]
-    evalue: f64,
+    /// blastn's task, for its seeds, scores and defaults: dc-megablast,
+    /// blastn or blastn-short (megablast is not written yet)
+    #[arg(long, default_value = "dc-megablast", value_parser = parse_task)]
+    task: Task,
+    /// Report hits with e-values up to this [default: 10; 1000 for
+    /// blastn-short]
+    #[arg(short, long)]
+    evalue: Option<f64>,
     /// Report hits in at most this many genome sequences per query
     #[arg(long, default_value_t = 500)]
     max_target_seqs: usize,
@@ -214,6 +216,10 @@ struct PlaceArgs {
     queries: PathBuf,
     /// The genome to place them in
     genome: PathBuf,
+    /// blastn's task, for its seeds and scores: dc-megablast, blastn or
+    /// blastn-short (megablast is not written yet)
+    #[arg(long, default_value = "dc-megablast", value_parser = parse_task)]
+    task: Task,
     /// Count only hits with e-values up to this
     #[arg(short, long, default_value_t = 1e-10)]
     evalue: f64,
@@ -251,12 +257,9 @@ fn open_both(queries: &Path, genome: &Path) -> anyhow::Result<(Genome, Genome)> 
     })
 }
 
-fn task(name: &str) -> anyhow::Result<Task> {
-    match name {
-        "dc-megablast" => Ok(Task::DcMegablast),
-        "megablast" | "blastn" | "blastn-short" => bail!("--task {name} is not written yet: only dc-megablast"),
-        _ => bail!("--task {name}: blastn's tasks are dc-megablast (the default), megablast, blastn, blastn-short"),
-    }
+/// A task from blastn's name for it.
+fn parse_task(name: &str) -> Result<Task, mmat::Error> {
+    name.parse()
 }
 
 /// The `@PG` line of SAM and CRAM output: mmat, its version and the
@@ -283,11 +286,12 @@ fn cram_writer<'a, W: Write>(out: W, genome: &'a Genome, threads: usize) -> anyh
 }
 
 fn run_search(a: SearchArgs) -> anyhow::Result<()> {
-    let mut opts = SearchOptions::default();
-    opts.task = task(&a.task)?;
-    opts.evalue = a.evalue;
+    let mut opts = SearchOptions::for_task(a.task);
+    if let Some(e) = a.evalue {
+        opts.evalue = e;
+    }
     opts.max_target_seqs = a.max_target_seqs;
-    opts.dust = !a.no_dust;
+    opts.dust &= !a.no_dust;
     opts.threads = a.common.threads;
     if a.format == SearchFormat::Cram {
         check_cram(&a.common.out)?;
@@ -336,9 +340,9 @@ fn run_search(a: SearchArgs) -> anyhow::Result<()> {
 
 
 fn run_place(a: PlaceArgs) -> anyhow::Result<()> {
-    let mut opts = SearchOptions::default();
+    let mut opts = SearchOptions::for_task(a.task);
     opts.evalue = a.evalue;
-    opts.dust = !a.no_dust;
+    opts.dust &= !a.no_dust;
     opts.threads = a.common.threads;
     opts.candidates = a.candidates;
     if a.format == PlaceFormat::Cram {

@@ -262,9 +262,11 @@ pub(crate) fn contains<T: Boxed, U: Boxed>(t: &T, h: &U, sep: i64) -> bool {
 }
 
 /// Alignments by subject start, for asking whether any contains a given
-/// one (BLAST's interval tree) without looking at them all.
+/// one (BLAST's interval tree) without looking at them all. Each is kept,
+/// but only those in the tree are asked: [`BoxIndex::push`] puts every
+/// alignment in it, [`BoxIndex::add`] only as BLAST's tree takes it.
 pub(crate) struct BoxIndex<T> {
-    items: Vec<T>,
+    items: Vec<(T, bool)>,
     max_len: i64,
 }
 
@@ -273,44 +275,94 @@ impl<T: Boxed> BoxIndex<T> {
         BoxIndex { items: Vec::new(), max_len: 0 }
     }
 
-    /// Does any alignment here contain `h` ([`contains`])?
+    /// Does any alignment in the tree contain `h` ([`contains`])?
     pub fn contains_any<U: Boxed>(&self, h: &U, sep: i64) -> bool {
         let (_, _, s0, s1, _) = h.b();
-        let end = self.items.partition_point(|t| t.b().2 <= s0);
-        for t in self.items[..end].iter().rev() {
+        let end = self.items.partition_point(|t| t.0.b().2 <= s0);
+        for (t, live) in self.items[..end].iter().rev() {
             // ends before h does: so does every one before it
             if t.b().2 + self.max_len < s1 {
                 break;
             }
-            if contains(t, h, sep) {
+            if *live && contains(t, h, sep) {
                 return true;
             }
         }
         false
     }
 
+    /// Keeps `t`, in the tree.
     pub fn push(&mut self, t: T) {
+        self.insert(t, true);
+    }
+
+    /// Keeps `t`, and puts it in the tree as `BlastIntervalTreeAddHSP`
+    /// does (`eQueryAndSubject`): not if an alignment in the tree with the
+    /// same start (query and subject), or the same end, is better (by
+    /// score, then the shorter on the query, then on the subject; on a tie
+    /// the one in the tree); those it beats leave the tree, the one with
+    /// its start even if one with its end then keeps it out. So an
+    /// alignment cut back later to a better one's end does not hide what
+    /// lies inside it.
+    pub fn add(&mut self, t: T) {
+        let (q0, q1, s0, s1, _) = t.b();
+        let first = self.items.partition_point(|x| x.0.b().2 < s0);
+        let last = self.items.partition_point(|x| x.0.b().2 <= s0);
+        let starts = (first..last).find(|&i| self.items[i].1 && self.items[i].0.b().0 == q0);
+        let lo = self.items.partition_point(|x| x.0.b().2 < s1 - self.max_len);
+        let hi = self.items.partition_point(|x| x.0.b().2 <= s1);
+        let ends = (lo..hi).find(|&i| {
+            let (x, live) = (&self.items[i].0, self.items[i].1);
+            live && x.b().1 == q1 && x.b().3 == s1
+        });
+        let mut live = true;
+        for i in [starts, ends].into_iter().flatten() {
+            if !self.items[i].1 {
+                // the same alignment holds both ends, and left already
+                continue;
+            }
+            if better(&t, &self.items[i].0) {
+                self.items[i].1 = false;
+            } else {
+                live = false;
+                break;
+            }
+        }
+        self.insert(t, live);
+    }
+
+    fn insert(&mut self, t: T, live: bool) {
         let (_, _, s0, s1, _) = t.b();
         self.max_len = self.max_len.max(s1 - s0);
-        let i = self.items.partition_point(|x| x.b().2 <= s0);
-        self.items.insert(i, t);
+        let i = self.items.partition_point(|x| x.0.b().2 <= s0);
+        self.items.insert(i, (t, live));
     }
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
+    /// Every alignment kept, in the tree or not, by subject start.
     pub fn into_vec(self) -> Vec<T> {
-        self.items
+        self.items.into_iter().map(|x| x.0).collect()
     }
+}
+
+/// `s_HSPsHaveCommonEndpoint`: is `h` better than `t`, with which it
+/// shares an end? The higher score, then the shorter on the query, then
+/// on the subject; `t` on a tie.
+fn better<T: Boxed>(h: &T, t: &T) -> bool {
+    let ((q0, q1, s0, s1, score), (tq0, tq1, ts0, ts1, tscore)) = (h.b(), t.b());
+    (score, tq1 - tq0, ts1 - ts0) > (tscore, q1 - q0, s1 - s0)
 }
 
 /// `Blast_HSPListPurgeHSPsWithCommonEndpoints` for one query strand:
 /// of alignments sharing a start, or an end, only the best is kept. With
 /// `purge` false the others are cut back to where the best ends (or
-/// starts), if they reach beyond it, and returned apart.
+/// starts), if they reach beyond it, and returned apart, in the order
+/// BLAST's array leaves them.
 pub(crate) fn purge_common<T: Boxed>(mut hs: Vec<T>, purge: bool, mut cut: impl FnMut(&mut T, i64, i64, bool)) -> (Vec<T>, Vec<T>) {
-    let mut extras = Vec::new();
+    let (mut cut_starts, mut cut_ends) = (Vec::new(), Vec::new());
     hs.sort_by(start_cmp);
     let mut kept: Vec<T> = Vec::with_capacity(hs.len());
     let mut it = hs.into_iter().peekable();
@@ -322,7 +374,7 @@ pub(crate) fn purge_common<T: Boxed>(mut hs: Vec<T>, purge: bool, mut cut: impl 
         }) {
             if !purge && h.b().1 > f.1 {
                 cut(&mut h, f.1, f.3, true);
-                extras.push(h);
+                cut_starts.push(h);
             }
         }
         kept.push(first);
@@ -338,11 +390,16 @@ pub(crate) fn purge_common<T: Boxed>(mut hs: Vec<T>, purge: bool, mut cut: impl 
         }) {
             if !purge && h.b().0 < f.0 {
                 cut(&mut h, f.0, f.2, false);
-                extras.push(h);
+                cut_ends.push(h);
             }
         }
         out.push(first);
     }
+    // BLAST moves each one it takes out to just past the alignments still
+    // in play, so they end up after them last first, those of the second
+    // pass before those of the first; the order counts where two of them
+    // tie in the purge after their rescoring
+    let extras = cut_ends.into_iter().rev().chain(cut_starts.into_iter().rev()).collect();
     (out, extras)
 }
 
@@ -553,6 +610,9 @@ pub(crate) struct Worker {
     sorted: Vec<u64>,
     /// the scan's words in one block
     keys: Vec<u64>,
+    /// the BLAST chunk of the piece being searched
+    lo: u64,
+    hi: u64,
 }
 
 /// Word hits gathered before the two-hit stage runs on them.
@@ -621,6 +681,8 @@ impl Worker {
             hits: Vec::new(),
             sorted: Vec::new(),
             keys: Vec::new(),
+            lo: 0,
+            hi: 0,
         }
     }
 
@@ -637,6 +699,7 @@ impl Worker {
         self.subj.clear();
         self.window = None;
         score::decode(genome, c.seq, rs, re, &mut self.subj);
+        (self.lo, self.hi) = (c.lo, c.hi);
         self.inits.clear();
         self.scan(p, &c, rs);
         for i in &mut self.inits {
@@ -717,14 +780,14 @@ impl Worker {
                     continue;
                 }
                 match item {
-                    Prelim::Gapped(h) => kept.push(h),
+                    Prelim::Gapped(h) => kept.add(h),
                     Prelim::Skipped(init) => {
                         // the extension as its piece would have made it
                         let (rs, re) = ((init.so as i64 - p.margin as i64).max(lo), (init.so as i64 + p.margin as i64).min(hi));
                         self.load_exactly(genome, seq, rs, re);
                         let h = self.prelim(p, ctx.len, q, &init, rs, re);
                         if h.score >= ctx.cutoff {
-                            kept.push(h);
+                            kept.add(h);
                         }
                     }
                 }
@@ -754,13 +817,18 @@ impl Worker {
 
     /// The traceback stage (`Blast_TracebackFromHSPList`) for query strand
     /// `ci` against genome sequence `seq`, on its preliminary alignments
-    /// from every piece of the sequence: each, best first, unless an
-    /// alignment already found contains it, is redone with traceback; of
+    /// from every piece of the sequence, less those whose e-value misses
+    /// `-evalue` (`s_Blast_HSPListReapByPrelimEvalue`: the cutoff score
+    /// does not round odd scores down, the e-value does, so with match
+    /// score 2 an alignment scoring an odd cutoff goes here): each, best
+    /// first, unless an alignment already found contains it, is redone
+    /// with traceback; of
     /// those with a common end, the worse are cut back to where the better
     /// ends and rescored (`Blast_HSPReevaluateWithAmbiguitiesGapped`);
     /// then those inside a better one are dropped.
     pub fn traceback(&mut self, p: &Prep, genome: &Genome, seq: usize, ci: u32, prelim: Vec<Hsp>, skipped: Vec<Init>) -> Vec<Found> {
         let mut prelim = self.join(p, genome, seq, ci, prelim, skipped);
+        prelim.retain(|h| p.evalue(ci as usize, h.score) <= p.max_evalue);
         let ctx = &p.ctx[ci as usize];
         let q = &p.seq[ctx.start..ctx.start + ctx.len];
         let qlen = ctx.len as i64;
@@ -774,7 +842,7 @@ impl Worker {
             }
             let (rs, re) = self.load(genome, seq, h.s0, h.s1, qlen + 3100);
             if self.trace_one(p, q, &mut h, rs, re, seq_len) {
-                done.push(h);
+                done.add(h);
             }
         }
         let (mut list, extras) = purge_common(done.into_vec(), false, cut_ops);
@@ -791,7 +859,7 @@ impl Worker {
         let mut done: BoxIndex<Hsp> = BoxIndex::new();
         for h in list {
             if !done.contains_any(&h, sep) {
-                done.push(h);
+                done.add(h);
             }
         }
         let mut out = Vec::new();
@@ -807,14 +875,16 @@ impl Worker {
     }
 
     /// Scans the words starting in the chunk (and ending in its BLAST
-    /// chunk) for pairs, after a warm-up over the words just before it in
-    /// its BLAST chunk: those set the two-hit table as the previous chunk
-    /// left it, but their extensions are that chunk's.
+    /// chunk) for hits, after a warm-up over the words just before it in
+    /// its BLAST chunk: those set the diagonals' state as the previous
+    /// chunk left it, but their extensions are that chunk's.
     fn scan(&mut self, p: &Prep, c: &Chunk, rs: u64) {
         let word = &p.lookup.word;
         let wl = word.len as u64;
         let wmask = word.window_mask();
-        let end = (c.end + wl - 1).min(c.hi);
+        // the last letter looked up; a word goes on past the lookup's
+        // letters to p.word_len, all in the BLAST chunk
+        let end = (c.end + wl - 1).min(c.hi.saturating_sub(p.word_len as u64 - wl));
         let ws = c.start.saturating_sub(p.warmup).max(rs);
         // a hit's diagonal is its subject position (from ws) less its query
         // position, plus the queries' length so it is never negative
@@ -880,9 +950,70 @@ impl Worker {
             let sr = h & 0xffff_ffff;
             let s = ws + sr;
             let q = (sr + qn - (h >> 32)) as usize;
-            self.two_hit(p, q, s, ws, s >= start, rs);
+            if p.window == 0 {
+                self.one_hit(p, q, s, ws, s >= start, rs);
+            } else {
+                self.two_hit(p, q, s, ws, s >= start, rs);
+            }
         }
         hits.clear();
+    }
+
+    /// `s_BlastnDiagHashExtendInitialHit` with one hit enough (window 0,
+    /// as blastn, blastn-short and megablast): a word hit not inside what
+    /// its diagonal has already explored, whose letters beyond the lookup's
+    /// match too, is extended without gaps; the diagonal is then explored
+    /// to the end of the extension if it passes the gap trigger, else to
+    /// the end of the word. With [`Prep::approx`] the extension is scored
+    /// four letters at a time first, and redone exactly only if that
+    /// reaches [`Ctx::reduced_cutoff`](super::Ctx).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn one_hit(&mut self, p: &Prep, q: usize, s: u64, base: u64, keep: bool, rs: u64) {
+        let s_pos = self.off + (s - base) as u32;
+        let d = (s_pos.wrapping_sub(q as u32) & self.mask) as usize;
+        if s_pos < self.diag[d] & !SAVED {
+            return;
+        }
+        let (wl, full) = (p.lookup.word.len, p.word_len);
+        let so = (s - rs) as usize;
+        if full > wl && p.seq[q + wl..q + full] != self.subj[so + wl..so + full] {
+            return;
+        }
+        let ci = p.ctx_of(q);
+        let ctx = &p.ctx[ci];
+        let fail = s_pos + full as u32;
+        if let Some(table) = &p.approx {
+            // BLAST's offsets: its queries lack mmat's first sentinel, its
+            // subject offsets count from the BLAST chunk
+            let qs = &p.seq[1..p.seq.len() - 1];
+            let (base_rel, s_rel, s_len) = ((rs - self.lo) as usize, (s - self.lo) as usize, (self.hi - self.lo) as usize);
+            if align::ungapped_approx(qs, q - 1, &self.subj, base_rel, s_rel, s_len, table, ctx.ungapped_x) < ctx.reduced_cutoff {
+                self.diag[d] = fail;
+                return;
+            }
+        }
+        let qo = q - ctx.start;
+        let qs = &p.seq[ctx.start..ctx.start + ctx.len];
+        let u = align::ungapped(qs, &self.subj, qo, so, &p.scoring.m, ctx.ungapped_x);
+        if u.score >= ctx.ungapped_cutoff {
+            if keep {
+                self.inits.push(Init {
+                    part: 0,
+                    ctx: ci as u32,
+                    qo: qo as u32,
+                    so: s,
+                    q0: u.q as u32,
+                    s0: rs + u.s as u64,
+                    len: u.len as u32,
+                    score: u.score,
+                });
+            }
+            let s_end = rs + (u.s + u.len) as u64;
+            self.diag[d] = (self.off + (s_end - base) as u32) | SAVED;
+        } else {
+            self.diag[d] = fail;
+        }
     }
 
     /// `s_BlastnDiagHashExtendInitialHit` for dc-megablast (window 40, no
@@ -961,7 +1092,7 @@ impl Worker {
                 }
                 let h = if from_ends { self.prelim_from_ends(p, ctx.len, q, init, rs, re) } else { self.prelim(p, ctx.len, q, init, rs, re) };
                 if h.score >= ctx.cutoff {
-                    prelim.push(h);
+                    prelim.add(h);
                 }
             }
             if !prelim.is_empty() {
@@ -1141,5 +1272,48 @@ mod tests {
         let mut empty = Vec::new();
         sort_by_diagonal(&mut empty, &mut Vec::new());
         assert!(empty.is_empty());
+    }
+
+    /// An alignment as query and subject start and end, and score.
+    struct B(i64, i64, i64, i64, i32);
+
+    impl Boxed for B {
+        fn b(&self) -> (i64, i64, i64, i64, i32) {
+            (self.0, self.1, self.2, self.3, self.4)
+        }
+    }
+
+    /// `add` keeps every alignment, but one sharing a start or an end with
+    /// a better one in the tree stays out of it, and so contains nothing;
+    /// a better one takes the place of a worse one.
+    #[test]
+    fn the_tree_keeps_out_the_worse_of_a_common_end() {
+        let inner = B(54, 64, 1069, 1079, 10);
+        let mut t = BoxIndex::new();
+        t.add(B(57, 87, 1069, 1099, 30));
+        // the same end, lower score: kept, not in the tree
+        t.add(B(51, 87, 1069, 1099, 13));
+        assert!(!t.contains_any(&inner, 50));
+        // as push puts it, it would hold the inner one
+        let mut p = BoxIndex::new();
+        p.push(B(57, 87, 1069, 1099, 30));
+        p.push(B(51, 87, 1069, 1099, 13));
+        assert!(p.contains_any(&inner, 50));
+        // a better one with the same start takes the first one's place:
+        // what lies in the first alone is no longer held
+        let tail = B(82, 86, 1094, 1098, 5);
+        assert!(t.contains_any(&tail, 50));
+        t.add(B(57, 80, 1069, 1092, 31));
+        assert!(!t.contains_any(&tail, 50));
+        assert!(t.contains_any(&B(60, 70, 1072, 1082, 10), 50));
+        // equal scores: the shorter on the query wins; on a full tie, the
+        // one in the tree
+        let mut e = BoxIndex::new();
+        e.add(B(0, 20, 100, 120, 15));
+        e.add(B(0, 18, 100, 118, 15));
+        assert!(!e.contains_any(&B(1, 19, 101, 119, 15), 0));
+        assert!(e.contains_any(&B(1, 17, 101, 117, 15), 0));
+        e.add(B(0, 18, 100, 118, 15));
+        assert_eq!(e.into_vec().len(), 3);
     }
 }

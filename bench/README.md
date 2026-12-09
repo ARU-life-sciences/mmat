@@ -6,7 +6,7 @@ scoping baselines made them: `query/queries.fa`, 2,000 random 1-kb pieces of _P.
 without Ns, and `query/blastn_dcmega.out`, BLAST+ 2.16.0 `blastn -task dc-megablast -outfmt 6
 -evalue 1e-10` against _P. napi_ ilPieNapi1.2).
 
-## search.sh: mmat search against blastn dc-megablast
+## search.sh: mmat search against blastn
 
 ```sh
 cd /lustre/scratch122/tol/teams/blaxter/users/mb39/mmat/bench
@@ -16,7 +16,9 @@ bq -n 8 -m 24G -t 2h -J mmat_search -- /software/team301/mmat/bench/search.sh $P
 
 On one node: `mmat search -e 1e-10` three times (reading the gzipped genome itself), then, with
 `blast`, `makeblastdb` and `blastn -task dc-megablast` on the decompressed genome in node-local
-/tmp, as the baseline ran. Results go to `search/JOBID/`: `times.tsv` (wall, CPU, peak memory),
+/tmp, as the baseline ran. `TASK=blastn` or `TASK=blastn-short` in the environment
+(`bq ... -- env TASK=blastn .../search.sh ...`) runs that task of both instead, against
+`query/blastn_TASK.out`. Results go to `search/JOBID/`: `times.tsv` (wall, CPU, peak memory),
 `env.txt` (node, CPU, versions), `compare.tsv`, and `differences.txt` with the first differing lines;
 mmat's output is kept (`mmat.out`) only if it differs from blastn's. To time a change, give the
 binary before it as `REF` (`bq ... -- env REF=$PWD/bin/mmat-OLD .../search.sh $PWD/bin/mmat-NEW 2`):
@@ -38,11 +40,14 @@ bq -a 1-8 -m 2G -t 4h -J fuzz_chunk -- /software/team301/mmat/bench/search_fuzz.
 
 `search_fuzz.py MODE SEED DIR` makes a random genome with mutated copies of the queries planted
 where mmat's or BLAST's handling of a long sequence changes: across mmat's 1 Mb pieces (`edge`), in
-tandem-repeat queries (`repeat`), or across BLAST's 5 Mb subject chunks (`chunk`); the same mode and
-seed give the same files. `search_fuzz.sh` runs blastn and each mmat build on every case and keeps
-the cases whose output differs (`OUT/results.tsv`); `search_screen.sh` compares two mmat builds
-without blastn and runs blastn only where they differ. Counts of every run are in
-`fuzz/summary.tsv`; the open tandem-repeat cases are in `fuzz/repeat_open.tar.gz`.
+tandem-repeat queries (`repeat`), or across BLAST's 5 Mb subject chunks (`chunk`); `short` makes
+queries of 18 to 90 letters (a third of them tandem repeats of 2 to 6 letters) for blastn-short.
+The same mode and seed give the same files. `search_fuzz.sh` runs blastn and each mmat build on
+every case and keeps the cases whose output differs (`OUT/results.tsv`); `search_screen.sh`
+compares two mmat builds without blastn and runs blastn only where they differ. Both run the task
+named by `TASK` in the environment (default dc-megablast), with its default e-value. Counts of
+every run are in `fuzz/summary.tsv`; the tandem-repeat cases that stayed open until stage 4's tasks
+are in `fuzz/repeat_open.tar.gz`.
 
 ## place.sh: mmat place against blastn's best hit
 

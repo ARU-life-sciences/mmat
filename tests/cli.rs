@@ -100,6 +100,24 @@ fn search_writes_blast_tabular() {
     assert_eq!(std::fs::read_to_string(&o).unwrap(), out);
 }
 
+/// Each task finds the copies; blastn-short's e-value of 1000 lets more
+/// through by default than blastn's 10, and place takes the task too.
+#[test]
+fn tasks_search_and_place() {
+    let s = Scratch::new("tasks");
+    let (q, g) = inputs(&s);
+    let mut counts = Vec::new();
+    for task in ["blastn", "blastn-short", "dc-megablast"] {
+        let out = stdout(&run(&["search", "--task", task, "-t", "2", &q, &g]));
+        let first: Vec<&str> = out.lines().next().unwrap().split('\t').collect();
+        assert_eq!(&first[..10], ["q1", "chr1", "100.000", "500", "0", "0", "1", "500", "3001", "3500"], "{task}");
+        counts.push(out.lines().count());
+        let out = stdout(&run(&["place", "--task", task, &q, &g]));
+        assert!(out.lines().nth(1).unwrap().starts_with("q1\t500\t0\t500\t+\tchr1\t5500\t3000\t3500"), "{task}: {out}");
+    }
+    assert!(counts[1] > counts[0], "{counts:?}");
+}
+
 #[test]
 fn place_writes_one_line_per_query() {
     let s = Scratch::new("place");
@@ -126,9 +144,10 @@ fn errors_name_what_is_wrong() {
     assert!(e.starts_with("mmat: ") && e.contains("missing.fa"), "{e}");
     let o = run(&["search", "--task", "megablast", &q, &g]);
     assert!(!o.status.success());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("only dc-megablast"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not written yet"));
     let o = run(&["search", "--task", "tblastx", &q, &g]);
-    assert!(String::from_utf8_lossy(&o.stderr).contains("blastn's tasks are"));
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("blastn's tasks here are"));
 }
 
 /// `mmat search ... | head -1`: the closed pipe ends mmat quietly.

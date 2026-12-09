@@ -38,7 +38,7 @@ impl Karlin {
 type Row = (i32, i32, f64, f64, f64, f64, f64);
 
 /// `blastn_values_2_3`: substitution scores 2 and -3. The first row (gap
-/// costs 0, 0) holds the ungapped values.
+/// costs 0, 0) holds the values for linear gap costs.
 const VALUES_2_3: &[Row] = &[
     (0, 0, 0.55, 0.21, 0.46, 1.2, -5.0),
     (4, 4, 0.63, 0.42, 0.84, 0.75, -2.0),
@@ -51,16 +51,94 @@ const VALUES_2_3: &[Row] = &[
     (2, 2, 0.515, 0.14, 0.33, 1.55, -9.0),
 ];
 
+/// `blastn_values_1_3`: substitution scores 1 and -3.
+const VALUES_1_3: &[Row] = &[
+    (0, 0, 1.374, 0.711, 1.31, 1.05, 0.0),
+    (2, 2, 1.37, 0.70, 1.2, 1.1, 0.0),
+    (1, 2, 1.35, 0.64, 1.1, 1.2, -1.0),
+    (0, 2, 1.25, 0.42, 0.83, 1.5, -2.0),
+    (2, 1, 1.34, 0.60, 1.1, 1.2, -1.0),
+    (1, 1, 1.21, 0.34, 0.71, 1.7, -2.0),
+];
+
+/// `blastn_values_1_2`: substitution scores 1 and -2.
+const VALUES_1_2: &[Row] = &[
+    (0, 0, 1.28, 0.46, 0.85, 1.5, -2.0),
+    (2, 2, 1.33, 0.62, 1.1, 1.2, 0.0),
+    (1, 2, 1.30, 0.52, 0.93, 1.4, -2.0),
+    (0, 2, 1.19, 0.34, 0.66, 1.8, -3.0),
+    (3, 1, 1.32, 0.57, 1.0, 1.3, -1.0),
+    (2, 1, 1.29, 0.49, 0.92, 1.4, -1.0),
+    (1, 1, 1.14, 0.26, 0.52, 2.2, -5.0),
+];
+
+/// BLAST's values for one pair of substitution scores
+/// (`s_GetNuclValuesArray`): a table by gap costs, the largest gap costs it
+/// covers, and whether odd scores are rounded down for e-values.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NuclValues {
+    rows: &'static [Row],
+    open_max: i32,
+    extend_max: i32,
+    pub round_down: bool,
+    /// β for gap costs beyond the table (`s_GetUngappedBeta`)
+    ungapped_beta: f64,
+}
+
+/// The gapped values BLAST uses for a scoring system.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Gapped {
+    /// From BLAST's table: λ, K and H, and the α and β of the length
+    /// adjustment.
+    Table(Karlin, f64, f64),
+    /// Gap costs at or beyond the table's largest: each query strand's
+    /// ungapped λ, K and H, with α = λ/H and this β.
+    Ungapped(f64),
+}
+
+impl NuclValues {
+    /// The values for match score `reward` and mismatch score `penalty`
+    /// (negative), if BLAST has them.
+    pub fn of(reward: i32, penalty: i32) -> Option<NuclValues> {
+        let (rows, open_max, extend_max, round_down, ungapped_beta) = match (reward, penalty) {
+            (2, -3) => (VALUES_2_3, 6, 4, true, -2.0),
+            (1, -3) => (VALUES_1_3, 2, 2, false, 0.0),
+            (1, -2) => (VALUES_1_2, 2, 2, false, 0.0),
+            _ => return None,
+        };
+        Some(NuclValues { rows, open_max, extend_max, round_down, ungapped_beta })
+    }
+
+    /// The gapped values for these gap costs (`Blast_KarlinBlkNuclGappedCalc`,
+    /// `Blast_GetNuclAlphaBeta`): gap costs 0 and 0 (linear, as megablast
+    /// uses) take the table's first row; others their own row, or if
+    /// beyond the table, the ungapped values; `None` if neither.
+    pub fn gapped(&self, gap_open: i32, gap_extend: i32) -> Option<Gapped> {
+        let row = |r: &Row| Gapped::Table(Karlin { lambda: r.2, k: r.3, log_k: r.3.ln(), h: r.4 }, r.5, r.6);
+        let (linear, affine) = match self.rows.split_first() {
+            Some((first, rest)) if first.0 == 0 && first.1 == 0 => (Some(first), rest),
+            _ => (None, self.rows),
+        };
+        if gap_open == 0 && gap_extend == 0
+            && let Some(r) = linear
+        {
+            return Some(row(r));
+        }
+        if let Some(r) = affine.iter().find(|r| r.0 == gap_open && r.1 == gap_extend) {
+            return Some(row(r));
+        }
+        (gap_open >= self.open_max && gap_extend >= self.extend_max).then_some(Gapped::Ungapped(self.ungapped_beta))
+    }
+}
+
 /// Gapped λ, K, H and the α and β of the length adjustment, from BLAST's
-/// tables (`Blast_KarlinBlkNuclGappedCalc`, `Blast_GetNuclAlphaBeta`).
+/// tables, for gap costs the table has.
+#[cfg(test)]
 pub(crate) fn gapped(reward: i32, penalty: i32, gap_open: i32, gap_extend: i32) -> Option<(Karlin, f64, f64)> {
-    let table = match (reward, penalty) {
-        (2, -3) => VALUES_2_3,
-        _ => return None,
-    };
-    table.iter().find(|r| r.0 == gap_open && r.1 == gap_extend).map(|r| {
-        (Karlin { lambda: r.2, k: r.3, log_k: r.3.ln(), h: r.4 }, r.5, r.6)
-    })
+    match NuclValues::of(reward, penalty)?.gapped(gap_open, gap_extend)? {
+        Gapped::Table(k, a, b) => Some((k, a, b)),
+        Gapped::Ungapped(_) => None,
+    }
 }
 
 /// Ungapped λ, K and H for a query whose letters have scores `m[c][j]`
@@ -379,6 +457,27 @@ mod tests {
         assert!(kn.lambda > k.lambda);
         // all N: no positive score
         assert!(ungapped(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0], &m).is_none());
+    }
+
+    /// blastn's tables: (2, -3) rounds its scores down, (1, -3) does not;
+    /// linear costs (0, 0) take the first row; costs past the table's take
+    /// the ungapped values, with beta -2 for (2, -3) and 0 otherwise; costs
+    /// within the table's range but not in it have no values.
+    #[test]
+    fn gapped_values_from_blastns_tables() {
+        let v = NuclValues::of(2, -3).unwrap();
+        assert!(v.round_down);
+        let Some(Gapped::Table(k, alpha, beta)) = v.gapped(5, 2) else { panic!() };
+        assert_eq!((k.lambda, k.k, k.h, alpha, beta), (0.625, 0.41, 0.78, 0.8, -2.0));
+        assert!(matches!(v.gapped(100, 100), Some(Gapped::Ungapped(b)) if b == -2.0));
+        assert!(v.gapped(1, 1).is_none());
+        // blastn-short's 1, -3 with gaps of 5 + 2k: past the table
+        let v = NuclValues::of(1, -3).unwrap();
+        assert!(!v.round_down);
+        assert!(matches!(v.gapped(2, 2), Some(Gapped::Table(..))));
+        assert!(matches!(v.gapped(5, 2), Some(Gapped::Ungapped(b)) if b == 0.0));
+        let Some(Gapped::Table(k, ..)) = NuclValues::of(1, -2).unwrap().gapped(0, 0) else { panic!() };
+        assert_eq!(k.lambda, 1.28);
     }
 
     /// A dc-megablast hit from the benchmark: query 1,000 bp against P.

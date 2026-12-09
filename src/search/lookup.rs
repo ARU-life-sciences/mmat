@@ -43,8 +43,8 @@ impl Word {
         Word { len, terms, key_bits: out_bit }
     }
 
-    /// A contiguous word of `len` bases (megablast's words).
-    #[allow(dead_code)] // for --task megablast
+    /// A contiguous word of `len` bases (blastn's and blastn-short's
+    /// lookup words, and megablast's).
     pub fn contiguous(len: usize) -> Word {
         Word::template(&"1".repeat(len))
     }

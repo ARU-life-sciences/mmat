@@ -12,6 +12,8 @@ MODE repeat: one 1.1 Mb sequence; queries rich in short tandem repeats (periods 
 MODE chunk: one 10.2 Mb sequence; copies across BLAST's subject chunks (5,000,000 letters
             overlapping by 100, so chunks start at multiples of 4,999,900), where BLAST starts
             its two-hit table afresh, bounds extensions and merges alignments in the overlap.
+MODE short: one 1.1 Mb sequence; queries of 18-90 letters (blastn-short's), some with tandem
+            repeats, with copies across the one piece edge.
 
 Writes OUTDIR/g.fa, OUTDIR/q.fa and OUTDIR/plan.tsv (where each copy went). The queries hold
 repeats of their own pieces and the copies are mutated, cut and sometimes reversed, so that
@@ -68,6 +70,17 @@ def tandem_query(rng):
     return ''.join(parts)
 
 
+def short_query(rng):
+    """A query of 18-90 letters, a third of them with a tandem repeat in it."""
+    n = rng.randint(18, 90)
+    if rng.random() < 1 / 3:
+        unit = rand_seq(rng, rng.randint(2, 6))
+        rep = (unit * (n // len(unit) + 1))[:rng.randint(8, n)]
+        at = rng.randrange(0, n - len(rep) + 1)
+        return rand_seq(rng, at) + rep + rand_seq(rng, n - at - len(rep))
+    return rand_seq(rng, n)
+
+
 def main():
     mode, seed, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     rng = random.Random(f'{mode}:{seed}')
@@ -77,16 +90,18 @@ def main():
         size, edges = 1_100_000, [1 << 20]
     elif mode == 'chunk':
         size, edges = 10_200_000, [4_999_900, 5_000_000, 9_999_800, 9_999_900]
+    elif mode == 'short':
+        size, edges = 1_100_000, [1 << 20]
     else:
-        sys.exit('MODE: edge, repeat or chunk')
+        sys.exit('MODE: edge, repeat, chunk or short')
     g = list(rand_seq(rng, size))
     qs = []
     plan = []
     for i in range(rng.randint(6, 16)):
-        q = tandem_query(rng) if mode == 'repeat' else query(rng)
+        q = tandem_query(rng) if mode == 'repeat' else short_query(rng) if mode == 'short' else query(rng)
         qs.append(q)
         for _ in range(rng.randint(1, 5)):
-            a = rng.randrange(0, len(q) - 20)
+            a = rng.randrange(0, len(q) - (8 if mode == 'short' else 20))
             b = rng.choice([len(q), min(len(q), a + rng.randint(40, 1500))])
             if rng.random() < 0.3:
                 a = 0

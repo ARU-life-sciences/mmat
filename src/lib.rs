@@ -6,8 +6,9 @@
 //!   [FastGA](https://github.com/thegenemyers/FASTGA) does: the same
 //!   alignments, in less time, with no index kept on disk;
 //! - **placing pieces of sequence in a genome** (genes, contigs, repeat
-//!   monomers, organellar fragments), with e-values, as blastn's
-//!   dc-megablast does, without a database step.
+//!   monomers, organellar fragments, primers), with e-values, as blastn
+//!   does (its dc-megablast, blastn and blastn-short tasks), without a
+//!   database step.
 //!
 //! The two share one [`Genome`] type, one [`Alignment`] type, and writers
 //! for PAF ([`paf`]), BLAST tables ([`blast`]), and SAM and CRAM
@@ -22,14 +23,15 @@
 //!   and [`align::align_psl`] its PSL (`-psl`), the same lines as FastGA's
 //!   once sorted; [`align::align_each`] gives the same alignments as values,
 //!   and [`align::counts`] the counts FastGA's `-v` prints.
-//! - [`search::search`] finds what blastn `-task dc-megablast` finds, with
-//!   its scores and e-values, and [`search::place`] each query's best
-//!   place and how sure it is. [`sam::Writer`] writes the hits as blastn's
+//! - [`search::search`] finds what blastn finds with `-task dc-megablast`,
+//!   `blastn` or `blastn-short` ([`search::Task`]), with its scores and
+//!   e-values, and [`search::place`] each query's best place and how sure
+//!   it is. [`sam::Writer`] writes the hits as blastn's
 //!   SAM (`-outfmt '17 SQ SR'`), byte for byte, and places as SAM with one
 //!   record per query; `sam::CramWriter` the same records as CRAM.
 //!
-//! Not written yet: FastGA's `.1aln` output, and blastn's other tasks. The
-//! repository's `PLAN.md` has the stages and their results.
+//! Not written yet: FastGA's `.1aln` output, and blastn's megablast task.
+//! The repository's `PLAN.md` has the stages and their results.
 //!
 //! Options structs ([`align::AlignOptions`], [`search::SearchOptions`]),
 //! the structs of counts, placements and genome alignments, [`sam::Program`],
