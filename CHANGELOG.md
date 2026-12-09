@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+- `mmat align -F pafx|pafm|psl` writes FastGA 1.2's `-pafx`, `-pafm` and `-psl`: on four genome
+  pairs the same lines as FastGA's once sorted, 2.3 to 4.5 times faster than FastGA and its
+  converter at 16 threads. Library: `AlignOptions::cigar`, `GenomeAlignment::cigar`,
+  `align::align_psl`.
+- `mmat compat FastGA ARGS...` runs FastGA's own command line unchanged; FastGA's `.1aln`,
+  `.1gdb` and `.gix` files, `-k`, `-S`, `-l` and `-i` are refused in one line.
+- `mmat align` peaks at FastGA's memory or below: 1.00 GB on two 319 Mb butterflies (was 1.57),
+  3.40 GB on two bats (was 4.55; FastGA 4.79), at the same speed.
+- `mmat search --task blastn` and `--task blastn-short` (and `mmat place --task`) give blastn
+  2.16.0's output for those tasks, with each task's defaults. Library: `search::Task::{Blastn,
+  BlastnShort}`, `Task::ALL`, `Task::name`, `SearchOptions::for_task`.
+- Fixed: with queries rich in tandem repeats `mmat search` could differ from blastn by a line or
+  two; it now keeps an alignment that shares an end with a better one out of the containment test,
+  as BLAST's interval tree does. Also as blastn: preliminary alignments whose e-value misses `-e`
+  are dropped before the traceback, and of two alignments that tie after being cut back, the one
+  blastn keeps is kept.
+- `mmat search --format sam` writes what `blastn -outfmt '17 SQ SR'` writes, byte for byte apart
+  from the `@PG` line; `--format cram` the same records as CRAM 3.1, with the genome as the
+  reference. `mmat place --format sam|cram`: one record per query. Library: `mmat::sam::Writer`,
+  and `sam::CramWriter` through mmst (the `cram` feature, on by default, pure Rust).
+- `mmat index GENOME` saves the genome with the places of its dc-megablast seed words
+  (`GENOME.mmat`). `search` and `place` use it when it is there (or with `--index`, or a `.mmat`
+  given as the genome), with the same output, and refuse an index whose genome file has changed.
+  One query against a 319 Mb genome: 0.52 s rather than 0.96 s from the command line, 0.09 s
+  rather than 2.4 s through the library. Library: `mmat::Index`, `mmat::IndexOptions`.
+- `libc` is now a dependency on all Unix systems; the crate leaves out `tests/`.
+
 ## 0.1.0 (Whiteochloa)
 
 First release: three commands, and a library that gives their results as values.

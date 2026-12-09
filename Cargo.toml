@@ -11,7 +11,7 @@ keywords = ["alignment", "genomics", "bioinformatics", "fastga", "blast"]
 categories = ["science", "command-line-utilities"]
 # the design notes, plan, FastGA review, benchmark data and job logs stay out
 # of the package
-exclude = [".github/", "docs/", "bench/", "logs/", "notes/", "target/", "HANDOFF.md", "PLAN.md"]
+exclude = [".github/", "docs/", "bench/", "logs/", "notes/", "target/", "tests/", "HANDOFF.md", "PLAN.md"]
 
 [dependencies]
 mmft = { version = "0.6", default-features = false, features = ["zstd"] }
