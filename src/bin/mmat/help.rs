@@ -6,7 +6,8 @@ pub const LONG_ABOUT: &str = "\
 My minimal alignment toolkit: align genomes as FastGA does, place sequences in a genome as blastn does.
 
 'mmat align' gives FastGA's PAF (with or without CIGARs) and PSL, and 'mmat compat FastGA' runs
-FastGA's own command lines; 'mmat search' and 'mmat place' do what blastn -task dc-megablast does.";
+FastGA's own command lines; 'mmat search' and 'mmat place' do what blastn -task dc-megablast does,
+and write BLAST tables, SAM or CRAM.";
 
 pub const AFTER_LONG: &str = "\
 What mmat replaces:
@@ -18,6 +19,7 @@ What mmat replaces:
   FastGA ARGS...                         mmat compat FastGA ARGS... (FastGA's command line as it is)
   makeblastdb                            not needed
   blastn -task dc-megablast -outfmt 6    mmat search
+  blastn ... -outfmt '17 SQ SR'          mmat search --format sam (or cram)
   blastn ... -max_target_seqs 1          mmat place (the best place, and how sure it is)
 
 Not written yet: FastGA's .1aln output, and blastn's other tasks.
@@ -56,22 +58,44 @@ Examples:
   mmat align --counts=tsv A.fa.gz B.fa.gz > counts.tsv            # the counts alone, as a table";
 
 pub const SEARCH_AFTER: &str = "\
-Output: blastn -outfmt 6 (qseqid sseqid pident length mismatch gapopen qstart qend sstart send
-evalue bitscore), hits as blastn -task dc-megablast finds them, numbers as BLAST+ prints them.
-E-values count the whole genome as the database, as makeblastdb would.
+Hits are those blastn -task dc-megablast finds; e-values count the whole genome as the database, as
+makeblastdb would.
+
+Output (--format):
+  blast  blastn -outfmt 6, the default: qseqid sseqid pident length mismatch gapopen qstart qend
+         sstart send evalue bitscore, numbers as BLAST+ prints them.
+  sam    blastn -outfmt '17 SQ SR' (with -parse_deflines, and a database made with -parse_seqids),
+         byte for byte but for the @PG line. A record per hit: flag 0 or 16, mapping quality 255,
+         the aligned query bases in upper case between hard clips, and blastn's tags AS:i (raw
+         score), EV:f (e-value), NM:i (gap columns only, as blastn counts it), PI:f (identities per
+         column without a gap) and BS:f (bits). The header, as blastn's, lists only the sequences
+         hit, in the order first hit, so records are held until the end (past 64 MiB in a temp
+         file in $TMPDIR); with no hits nothing is written.
+  cram   the same records as CRAM 3.1 (to -o FILE, or redirected), with every genome sequence in
+         the header and the genome as the reference. Read it with the genome: samtools view -T
+         GENOME (plain or bgzipped) or mmst view -T GENOME. Reals in tags are single-precision, as
+         in BAM, so e-values below about 1e-38 read back as 0.
 
 Examples:
   mmat search genes.fa genome.fa.gz > hits.tsv                    # dc-megablast, -outfmt 6
-  mmat search -e 1e-10 -t 16 genes.fa genome.fa.gz";
+  mmat search -e 1e-10 -t 16 genes.fa genome.fa.gz
+  mmat search --format sam genes.fa genome.fa.gz > hits.sam       # -outfmt '17 SQ SR'";
 
 pub const PLACE_AFTER: &str = "\
-Output: one line per query, after a header: query, qlen, qstart, qend, strand, target, tlen, tstart,
-tend (0-based, end exclusive, as PAF), pident, length (alignment columns), evalue, bits, hits (how
-many hits pass -e) and next_bits (the bit score of the best hit elsewhere, '*' if none). A query
-with no hit has '*' for its place and 0 hits.
+Output (--format):
+  tsv    one line per query, after a header: query, qlen, qstart, qend, strand, target, tlen,
+         tstart, tend (0-based, end exclusive, as PAF), pident, length (alignment columns), evalue,
+         bits, hits (how many hits pass -e) and next_bits (the bit score of the best hit elsewhere,
+         '*' if none). A query with no hit has '*' for its place and 0 hits.
+  sam    one record per query, in order, after a header with every genome sequence: the best hit
+         with soft clips, so the whole query is there (samtools fasta gives the queries back), and
+         search's tags, but NM:i as SAM counts it (mismatches and gap columns), with XN:i (hits)
+         and XB:f (next_bits, left out if none). A query with no hit is unmapped (flag 4).
+  cram   the same records as CRAM 3.1, as search --format cram writes them.
 
 Examples:
-  mmat place pieces.fa genome.fa.gz > placed.tsv";
+  mmat place pieces.fa genome.fa.gz > placed.tsv
+  mmat place --format cram -o placed.cram pieces.fa genome.fa";
 
 pub const COMPAT_AFTER: &str = "\
 FastGA 1.2's command line, unchanged:

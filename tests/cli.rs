@@ -147,3 +147,39 @@ fn closed_pipe_is_not_an_error() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(o.stderr.is_empty(), "{}", String::from_utf8_lossy(&o.stderr));
 }
+
+/// `--format sam`: blastn's SAM for search (the sequences hit in the
+/// header, the aligned bases between hard clips), a record per query for
+/// place (the unplaced one unmapped); `--format cram` a CRAM file.
+#[test]
+fn search_and_place_write_sam_and_cram() {
+    let s = Scratch::new("sam");
+    let (q, g) = inputs(&s);
+    let out = stdout(&run(&["search", "--format", "sam", "-t", "2", &q, &g]));
+    let head: Vec<&str> = out.lines().take_while(|l| l.starts_with('@')).collect();
+    assert_eq!(head[..3], ["@HD\tVN:1.2\tGO:query", "@SQ\tSN:chr1\tLN:5500", "@SQ\tSN:chr2\tLN:5700"]);
+    assert!(head[3].starts_with("@PG\tID:0\tVN:") && head[3].contains("\tCL:") && head[3].ends_with("\tPN:mmat"), "{}", head[3]);
+    let recs: Vec<Vec<&str>> = out.lines().skip(4).map(|l| l.split('\t').collect()).collect();
+    assert_eq!(recs[0][..9], ["q1", "0", "chr1", "3001", "255", "500M", "*", "0", "0"]);
+    assert_eq!((recs[0][9].len(), recs[0][10]), (500, "*"));
+    assert_eq!(recs[0][11..], ["AS:i:1000", "EV:f:0", "NM:i:0", "PI:f:100.00", "BS:f:902.971"]);
+    let q2 = recs.iter().find(|r| r[0] == "q2").unwrap();
+    assert_eq!(q2[1..6], ["16", "chr2", "1001", "255", "700M"]);
+    assert_eq!(q2[13..15], ["NM:i:0", "PI:f:99.86"]);
+    assert!(recs.iter().all(|r| r[0] != "q3"));
+
+    let out = stdout(&run(&["place", "--format", "sam", &q, &g]));
+    let recs: Vec<Vec<&str>> = out.lines().filter(|l| !l.starts_with('@')).map(|l| l.split('\t').collect()).collect();
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs[1][..6], ["q2", "16", "chr2", "1001", "255", "700M"]);
+    assert_eq!(recs[1][13], "NM:i:1");
+    assert_eq!(recs[2][..9], ["q3", "4", "*", "0", "0", "*", "*", "0", "0"]);
+    assert_eq!((recs[2][9].len(), recs[2].len()), (400, 11));
+
+    for cmd in ["search", "place"] {
+        let o = s.path(&format!("{cmd}.cram"));
+        stdout(&run(&[cmd, "--format", "cram", "-o", o.to_str().unwrap(), &q, &g]));
+        let bytes = std::fs::read(&o).unwrap();
+        assert_eq!(&bytes[..6], b"CRAM\x03\x01", "{cmd}");
+    }
+}

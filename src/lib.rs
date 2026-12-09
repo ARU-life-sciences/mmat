@@ -10,7 +10,8 @@
 //!   dc-megablast does, without a database step.
 //!
 //! The two share one [`Genome`] type, one [`Alignment`] type, and writers
-//! for PAF ([`paf`]) and BLAST tables ([`blast`]).
+//! for PAF ([`paf`]), BLAST tables ([`blast`]), and SAM and CRAM
+//! ([`sam`]).
 //!
 //! ## Where it stands
 //!
@@ -23,14 +24,17 @@
 //!   and [`align::counts`] the counts FastGA's `-v` prints.
 //! - [`search::search`] finds what blastn `-task dc-megablast` finds, with
 //!   its scores and e-values, and [`search::place`] each query's best
-//!   place and how sure it is.
+//!   place and how sure it is. [`sam::Writer`] writes the hits as blastn's
+//!   SAM (`-outfmt '17 SQ SR'`), byte for byte, and places as SAM with one
+//!   record per query; `sam::CramWriter` the same records as CRAM.
 //!
 //! Not written yet: FastGA's `.1aln` output, and blastn's other tasks. The
 //! repository's `PLAN.md` has the stages and their results.
 //!
 //! Options structs ([`align::AlignOptions`], [`search::SearchOptions`]),
-//! the structs of counts, placements and genome alignments, and the
-//! [`Error`], [`search::Task`] and [`paf::CigarTag`] enums are
+//! the structs of counts, placements and genome alignments, [`sam::Program`],
+//! and the [`Error`], [`search::Task`], [`paf::CigarTag`] and
+//! [`sam::Header`] enums are
 //! `#[non_exhaustive]`, so that settings, figures and kinds can be added
 //! without breaking callers: start options from `Default::default()` and
 //! set fields, and give a `match` a `_` arm.
@@ -86,7 +90,7 @@
 //! - **Coordinates.** 0-based and half-open on the forward strand of both
 //!   sequences, with `reverse` for the strand. The writers convert: PAF as
 //!   is, BLAST tables 1-based with the subject's start after its end on the
-//!   reverse strand.
+//!   reverse strand, SAM 1-based with the query reverse-complemented.
 //! - **Threads.** Options structs have a `threads` field, where 0 means
 //!   [`default_threads`]: `$LSB_DJOB_NUMPROC` under LSF, otherwise every
 //!   core.
@@ -98,9 +102,11 @@
 //!   library prints nothing, unless `MMAT_TIMES` is set in the
 //!   environment: then [`align`] writes each phase's time, CPU and memory
 //!   to stderr.
-//! - **Features.** `cli` (default) builds the `mmat` command with clap. The
-//!   library alone, with `default-features = false`, depends on mmft,
-//!   thiserror and anyhow.
+//! - **Features.** `cli` (default) builds the `mmat` command with clap;
+//!   `cram` (default) adds `sam::CramWriter` and the commands' `--format
+//!   cram`, through [mmst](https://docs.rs/mmst) (pure Rust, no C
+//!   libraries). The library alone, with `default-features = false`,
+//!   depends on mmft, thiserror and anyhow.
 
 #![warn(missing_docs)]
 
@@ -112,6 +118,7 @@ pub mod genome;
 mod mem;
 pub mod paf;
 mod par;
+pub mod sam;
 pub mod search;
 
 pub use alignment::{Alignment, Cigar, Counts, Hit, Op, Span};

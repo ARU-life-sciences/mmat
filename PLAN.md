@@ -136,6 +136,29 @@ lookup reads in the scan and putting the lookup on 2 MB pages (the scan fell fro
 time), sorting word hits by diagonal before the two-hit stage, and a DP loop with one array of
 columns and no branches on the X-drop test (6.7 to 4.1 ns a cell; tested against the first port).
 
+**SAM and CRAM** (9 Dec 2026). `mmat search --format sam` writes what blastn writes with `-outfmt
+'17 SQ SR'` (the subject as the reference, with sequences; `-parse_deflines` and a database made
+with `-parse_seqids`, without which BLAST names the sequences `Query_1` and `BL_ORD_ID:0`), and
+BLAST's formatter (`CSAM_Formatter` in the C++ toolkit, `s_BuildScoreList` in blast_seqalign.cpp)
+fixes every field: flag 0 or 16, mapping quality 255, the aligned query bases in upper case between
+hard clips, and AS, EV (`%g`, and 0 below 1e-180), NM, PI (two decimals, at most 99.99 unless all
+identities) and BS (`%g`). BLAST's NM counts only gap columns, and mmat writes the same. Its header
+lists only the sequences hit, in the order first hit, so blastn holds the whole output in memory
+(11.4 GB for the 2,000 pieces); mmat holds 64 MiB and puts the rest in an unlinked temp file. On
+the 2,000 pieces the 4,260,830 records are byte-identical to blastn's apart from the `@PG` line,
+in about the table's time and memory (job 559633: 2:56 against 2:46, 1.27 GB); in the SAM fuzz
+(`bench/sam_fuzz.sh`, jobs 559634-7) 200 cases of several named sequences with lower case, N runs
+and IUPAC letters (16 with no hits at all, where both write nothing), and 300 of the search fuzz's,
+are identical apart from the three repeat cases where the table differs too. `mmat place --format sam` is mmat's own: one record per query, the best hit with
+soft clips so that the whole query is there, NM as the SAM specification counts it, XN (places) and
+XB (the next place's bits), and unplaced queries unmapped. `--format cram` writes the same records
+as CRAM 3.1 through mmst, with every genome sequence in the header and the genome as the
+reference (130 MB against the SAM's 1.25 GB, in 3:10; samtools and mmst read back the records of
+the SAM after a trip through BAM, whose floats are single-precision as CRAM's are). One fault is
+mmst's: a read with an IUPAC letter other than N and no qualities is stored without them, and
+decoders then give its QUAL as `?`s (htslib always stores qualities in CRAM 3). mmst is pure Rust, so
+the `cram` feature is on by default (2.29 to 2.62 MB stripped).
+
 ## Stage 2: genome seeds and chains
 
 `mmat align --counts A B` (or `A` alone, a genome with itself) prints the counts FastGA 1.2's `-v`

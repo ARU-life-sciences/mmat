@@ -4,7 +4,7 @@ mod compat;
 mod help;
 
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -13,7 +13,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use mmat::align::{AlignOptions, Counts, IndexCounts};
 use mmat::paf::CigarTag;
 use mmat::search::{SearchOptions, Task, place, search};
-use mmat::{Genome, blast};
+use mmat::{Genome, blast, sam};
 
 #[derive(Parser)]
 #[command(
@@ -36,7 +36,7 @@ enum Cmd {
     /// Align two genomes, or one with itself, as FastGA does (PAF or PSL)
     #[command(after_help = help::ALIGN_AFTER)]
     Align(AlignArgs),
-    /// Search a genome for sequences, as blastn does (BLAST tabular)
+    /// Search a genome for sequences, as blastn does (BLAST tabular or SAM)
     #[command(after_help = help::SEARCH_AFTER)]
     Search(SearchArgs),
     /// Place each sequence in a genome: its best hit, and how sure it is
@@ -82,6 +82,26 @@ enum CountsFormat {
     Fastga,
     /// A header and one row, tab-separated
     Tsv,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SearchFormat {
+    /// BLAST tabular, as blastn -outfmt 6
+    Blast,
+    /// SAM, as blastn -outfmt '17 SQ SR'
+    Sam,
+    /// CRAM 3.1, with the genome as the reference
+    Cram,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PlaceFormat {
+    /// A table, one line per query
+    Tsv,
+    /// SAM, one record per query
+    Sam,
+    /// CRAM 3.1, with the genome as the reference
+    Cram,
 }
 
 #[derive(Args)]
@@ -181,6 +201,9 @@ struct SearchArgs {
     /// Seed in low-complexity stretches of the queries too (blastn -dust no)
     #[arg(long)]
     no_dust: bool,
+    /// Output format (see Output below)
+    #[arg(long, value_enum, default_value = "blast", value_name = "FORMAT")]
+    format: SearchFormat,
     #[command(flatten)]
     common: Common,
 }
@@ -202,6 +225,9 @@ struct PlaceArgs {
     /// closer to search's best hit
     #[arg(short = 'k', long, default_value_t = 64, value_name = "N")]
     candidates: usize,
+    /// Output format (see Output below)
+    #[arg(long, value_enum, default_value = "tsv", value_name = "FORMAT")]
+    format: PlaceFormat,
     #[command(flatten)]
     common: Common,
 }
@@ -233,6 +259,29 @@ fn task(name: &str) -> anyhow::Result<Task> {
     }
 }
 
+/// The `@PG` line of SAM and CRAM output: mmat, its version and the
+/// command line.
+fn program() -> sam::Program {
+    let cl: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    sam::Program::new("mmat", env!("CARGO_PKG_VERSION"), cl.join(" "))
+}
+
+/// Refuses CRAM to a terminal, and CRAM from a build without it.
+fn check_cram(out: &Option<PathBuf>) -> anyhow::Result<()> {
+    if !cfg!(feature = "cram") {
+        bail!("--format cram: this mmat was built without CRAM (cargo's cram feature)");
+    }
+    if out.is_none() && io::stdout().is_terminal() {
+        bail!("--format cram writes a binary file: give -o FILE, or redirect the output");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cram")]
+fn cram_writer<'a, W: Write>(out: W, genome: &'a Genome, threads: usize) -> anyhow::Result<sam::CramWriter<'a, W>> {
+    Ok(sam::CramWriter::new(out, genome)?.program(program()).threads(threads))
+}
+
 fn run_search(a: SearchArgs) -> anyhow::Result<()> {
     let mut opts = SearchOptions::default();
     opts.task = task(&a.task)?;
@@ -240,15 +289,48 @@ fn run_search(a: SearchArgs) -> anyhow::Result<()> {
     opts.max_target_seqs = a.max_target_seqs;
     opts.dust = !a.no_dust;
     opts.threads = a.common.threads;
+    if a.format == SearchFormat::Cram {
+        check_cram(&a.common.out)?;
+    }
     let (queries, genome) = open_both(&a.queries, &a.genome)?;
-    let mut w = blast::Writer::new(output(&a.common.out)?);
-    search(&queries, &genome, &opts, |_, hits| {
-        for h in &hits {
-            w.write(h, &queries, &genome)?;
+    let out = output(&a.common.out)?;
+    match a.format {
+        SearchFormat::Blast => {
+            let mut w = blast::Writer::new(out);
+            search(&queries, &genome, &opts, |_, hits| {
+                for h in &hits {
+                    w.write(h, &queries, &genome)?;
+                }
+                Ok(())
+            })?;
+            w.flush()?;
         }
-        Ok(())
-    })?;
-    w.flush()?;
+        SearchFormat::Sam => {
+            // blastn's header lists the sequences hit, so the records are
+            // held (past 64 MiB in a temp file in $TMPDIR) until the end
+            let mut w = sam::Writer::new(out, &genome).header(sam::Header::Blastn).program(program());
+            search(&queries, &genome, &opts, |_, hits| {
+                for h in &hits {
+                    w.write_hit(h, &queries)?;
+                }
+                Ok(())
+            })?;
+            w.finish()?;
+        }
+        #[cfg(feature = "cram")]
+        SearchFormat::Cram => {
+            let mut w = cram_writer(out, &genome, a.common.threads)?;
+            search(&queries, &genome, &opts, |_, hits| {
+                for h in &hits {
+                    w.write_hit(h, &queries)?;
+                }
+                Ok(())
+            })?;
+            w.finish()?;
+        }
+        #[cfg(not(feature = "cram"))]
+        SearchFormat::Cram => unreachable!("refused by check_cram"),
+    }
     Ok(())
 }
 
@@ -259,13 +341,38 @@ fn run_place(a: PlaceArgs) -> anyhow::Result<()> {
     opts.dust = !a.no_dust;
     opts.threads = a.common.threads;
     opts.candidates = a.candidates;
+    if a.format == PlaceFormat::Cram {
+        check_cram(&a.common.out)?;
+    }
     let (queries, genome) = open_both(&a.queries, &a.genome)?;
-    let mut w = output(&a.common.out)?;
+    let out = output(&a.common.out)?;
+    match a.format {
+        PlaceFormat::Tsv => place_tsv(&queries, &genome, &opts, out),
+        PlaceFormat::Sam => {
+            let mut w = sam::Writer::new(out, &genome).program(program());
+            place(&queries, &genome, &opts, |qi, pl| w.write_placement(qi, &pl, &queries))?;
+            w.finish()?;
+            Ok(())
+        }
+        #[cfg(feature = "cram")]
+        PlaceFormat::Cram => {
+            let mut w = cram_writer(out, &genome, a.common.threads)?;
+            place(&queries, &genome, &opts, |qi, pl| w.write_placement(qi, &pl, &queries))?;
+            w.finish()?;
+            Ok(())
+        }
+        #[cfg(not(feature = "cram"))]
+        PlaceFormat::Cram => unreachable!("refused by check_cram"),
+    }
+}
+
+/// place's table: a header, then a line per query.
+fn place_tsv(queries: &Genome, genome: &Genome, opts: &SearchOptions, mut w: impl Write) -> anyhow::Result<()> {
     writeln!(
         w,
         "#query\tqlen\tqstart\tqend\tstrand\ttarget\ttlen\ttstart\ttend\tpident\tlength\tevalue\tbits\thits\tnext_bits"
     )?;
-    place(&queries, &genome, &opts, |qi, pl| {
+    place(queries, genome, opts, |qi, pl| {
         let name = queries.name(qi);
         let qlen = queries.seq_len(qi);
         let Some(best) = &pl.best else {
@@ -273,7 +380,7 @@ fn run_place(a: PlaceArgs) -> anyhow::Result<()> {
             return Ok(());
         };
         let a = &best.aln;
-        let n = a.counts(&queries, &genome);
+        let n = a.counts(queries, genome);
         let pident = n.matches as f64 / n.columns() as f64 * 100.0;
         let next = pl.next.as_ref().map_or("*".to_string(), |h| blast::bits(h.bits).trim().to_string());
         writeln!(

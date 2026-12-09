@@ -10,9 +10,11 @@ Four commands:
 - `mmat search QUERIES GENOME`: blastn `-task dc-megablast -outfmt 6`, without `makeblastdb`, reading
   the genome as it is (FASTA, gzip, BGZF, zstd). On 2,000 1-kb pieces against a 319 Mb butterfly
   genome its output is byte-identical to blastn 2.16.0's (4.26 million lines), in about a third of
-  the time.
+  the time. `--format sam` writes blastn's SAM (`-outfmt '17 SQ SR'`), byte-identical too apart
+  from the `@PG` line, and `--format cram` the same records as CRAM, with the genome as reference.
 - `mmat place QUERIES GENOME`: each query's best place (blastn's best for 99.55% of those
-  pieces), the best elsewhere and how many places it has, 18 times faster than blastn.
+  pieces), the best elsewhere and how many places it has, 18 times faster than blastn. As a table,
+  or as SAM or CRAM with one record per query (unplaced queries unmapped).
 - `mmat align GENOME_A [GENOME_B]`: FastGA 1.2's PAF between two genomes, or a genome and
   itself, without its index files: once sorted, the same lines as FastGA's on every pair tried, up
   to two bat genomes (1.23 million lines), in FastGA's one-thread order at any thread count. At 8
@@ -31,7 +33,9 @@ column.
 
 The library (`mmat`, the same crate) gives the same results as values: `mmat::align::align_each`
 each genome alignment, `mmat::search::search` each query's hits and `mmat::search::place` its
-place, with the alignment's CIGAR if asked for (`AlignOptions::cigar`). Its documentation is on
+place, with the alignment's CIGAR if asked for (`AlignOptions::cigar`), and writers for PAF,
+BLAST tables, SAM and CRAM (`mmat::sam`; CRAM through [mmst](https://crates.io/crates/mmst), the
+default `cram` feature). Its documentation is on
 [docs.rs](https://docs.rs/mmat).
 
 ## Install
