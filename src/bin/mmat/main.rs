@@ -1,5 +1,6 @@
 //! `mmat`: the command-line tool.
 
+mod compat;
 mod help;
 
 use std::fs::File;
@@ -10,6 +11,7 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mmat::align::{AlignOptions, Counts, IndexCounts};
+use mmat::paf::CigarTag;
 use mmat::search::{SearchOptions, Task, place, search};
 use mmat::{Genome, blast};
 
@@ -31,7 +33,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Align two genomes, or one with itself, as FastGA does (PAF)
+    /// Align two genomes, or one with itself, as FastGA does (PAF or PSL)
     #[command(after_help = help::ALIGN_AFTER)]
     Align(AlignArgs),
     /// Search a genome for sequences, as blastn does (BLAST tabular)
@@ -40,6 +42,38 @@ enum Cmd {
     /// Place each sequence in a genome: its best hit, and how sure it is
     #[command(after_help = help::PLACE_AFTER)]
     Place(PlaceArgs),
+    /// Run a FastGA command line as it is: mmat compat FastGA ARGS...
+    #[command(subcommand)]
+    Compat(CompatCmd),
+}
+
+#[derive(Subcommand)]
+enum CompatCmd {
+    /// FastGA 1.2: align two genomes, or one with itself
+    #[command(name = "FastGA", disable_help_flag = true, after_help = help::COMPAT_AFTER)]
+    Fastga(CompatArgs),
+}
+
+#[derive(Args)]
+struct CompatArgs {
+    /// FastGA's arguments, as FastGA takes them
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
+    args: Vec<String>,
+    /// Print help
+    #[arg(long, action = clap::ArgAction::Help)]
+    help: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum AlignFormat {
+    /// PAF without CIGARs (FastGA -paf)
+    Paf,
+    /// PAF with a cg:Z: CIGAR of =, X, I and D (FastGA -pafx)
+    Pafx,
+    /// PAF with a cg:Z: CIGAR of M, I and D (FastGA -pafm)
+    Pafm,
+    /// PSL (FastGA -psl)
+    Psl,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -85,6 +119,10 @@ struct AlignArgs {
     /// Directory for the temp files [default: $TMPDIR] (FastGA -P)
     #[arg(short = 'P', long, value_name = "DIR")]
     temp_dir: Option<PathBuf>,
+    /// Output format: paf, pafx, pafm or psl (FastGA -paf, -pafx, -pafm,
+    /// -psl)
+    #[arg(short = 'F', long, value_enum, default_value_t = AlignFormat::Paf, value_name = "FORMAT", hide_possible_values = true)]
+    format: AlignFormat,
     /// Print the counts of seeds, chains and alignments, and no alignments:
     /// FastGA's -v lines, or with --counts=tsv a table
     #[arg(
@@ -297,6 +335,11 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
     opts.threads = a.common.threads;
     opts.memory = a.memory.unwrap_or(0);
     opts.temp_dir = a.temp_dir.clone();
+    opts.cigar = match a.format {
+        AlignFormat::Pafx => CigarTag::Eqx,
+        AlignFormat::Pafm => CigarTag::M,
+        _ => CigarTag::None,
+    };
     let mut w = output(&a.common.out)?;
     let run = |q: &Genome, t: Option<&Genome>, w: &mut dyn Write| -> anyhow::Result<()> {
         match a.counts {
@@ -309,7 +352,10 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
                 w.write_all(text.as_bytes())?;
             }
             None => {
-                let n = mmat::align::align(q, t, &opts, w)?;
+                let n = match a.format {
+                    AlignFormat::Psl => mmat::align::align_psl(q, t, &opts, w)?,
+                    _ => mmat::align::align(q, t, &opts, w)?,
+                };
                 if a.verbose {
                     eprint!("{}", n.fastga_report(&opts));
                 }
@@ -333,6 +379,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Align(a) => run_align(a),
         Cmd::Search(a) => run_search(a),
         Cmd::Place(a) => run_place(a),
+        Cmd::Compat(CompatCmd::Fastga(a)) => compat::fastga(&a.args),
     }
 }
 

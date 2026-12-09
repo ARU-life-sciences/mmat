@@ -5,7 +5,7 @@ My minimal alignment toolkit: a Rust library and command for two jobs, aligning 
 and placing pieces of sequence in a genome with e-values as blastn's dc-megablast does (without a
 database step).
 
-Version 0.1. Three commands:
+Four commands:
 
 - `mmat search QUERIES GENOME`: blastn `-task dc-megablast -outfmt 6`, without `makeblastdb`, reading
   the genome as it is (FASTA, gzip, BGZF, zstd). On 2,000 1-kb pieces against a 319 Mb butterfly
@@ -17,15 +17,22 @@ Version 0.1. Three commands:
   itself, without its index files: once sorted, the same lines as FastGA's on every pair tried, up
   to two bat genomes (1.23 million lines), in FastGA's one-thread order at any thread count. At 8
   threads it is 2.5 to 4.3 times faster than FastGA, a genome against itself included.
-  `--counts` gives the counts FastGA's `-v` prints, `--counts=tsv` the same as a table.
+  `-F pafx` and `-F pafm` add FastGA's CIGARs (`-pafx`, `-pafm`) and `-F psl` writes its PSL
+  (`-psl`): on the same four pairs the same lines once sorted, at 16 threads 2.3 to 4.5 times
+  faster than FastGA and its converter together, and 1 to 19 seconds slower than without. `--counts` gives the counts FastGA's `-v` prints,
+  `--counts=tsv` the same as a table.
+- `mmat compat FastGA ARGS...`: FastGA's own command line, unchanged (`-pafx -T16 A.fa B.fa`),
+  run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb` and `.gix` files) is
+  refused in one line.
 
-Not written yet: CIGARs in `mmat align`'s PAF (FastGA's `-pafx` and `-pafm`), PSL, and blastn's
-other tasks. `mmat --help` maps FastGA and blastn command lines to mmat's, and `mmat COMMAND
---help` describes each output column by column.
+Not written yet: FastGA's `.1aln` output, and blastn's other tasks. `mmat --help` maps FastGA and
+blastn command lines to mmat's, and `mmat COMMAND --help` describes each output column by
+column.
 
 The library (`mmat`, the same crate) gives the same results as values: `mmat::align::align_each`
 each genome alignment, `mmat::search::search` each query's hits and `mmat::search::place` its
-place. Its documentation is on [docs.rs](https://docs.rs/mmat).
+place, with the alignment's CIGAR if asked for (`AlignOptions::cigar`). Its documentation is on
+[docs.rs](https://docs.rs/mmat).
 
 ## Install
 

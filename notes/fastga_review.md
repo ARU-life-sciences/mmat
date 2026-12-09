@@ -199,3 +199,38 @@ FG-05 to FG-20, from a critical reading of FastGA's path from a hit to a PAF lin
   tube diagonals -30..30 on anti-diagonal 400, and B's buffer holds after its 4 0s, random
   bases, or bases matching A along diagonal -10 for 20 or 40 then random); test
   `align::wave::tests::fg24_reads_past_b_end`.
+
+### FG-25 -pafx, -pafm and -psl count the differences from before Gap_Improver moves the gaps
+- Where: ALNtoPAF.c:193-195 (Compute_Trace_PTS sets `path->diffs`, the differences of the
+  stretches between trace points added up; Gap_Improver, align.c:5631, then moves gaps across trace
+  points, which can remove differences, and leaves `path->diffs` as it was); ALNtoPAF.c:380-388
+  (columns 10 and 11, dv:f: and df:i: from `path->diffs`); ALNtoPSL alike (its mismatches are
+  `diffs` less the gap bases, its matches the rest).
+- Category: quirk. Severity: low. *Confirmed* (FastGA's own lines, `tests/data/align/fastga_cigar.txt.gz`).
+- What happens: in 112 of the fixtures' 1,885 alignments, df:i: is 1 to 4 more than the CIGAR's X,
+  I and D (93 by 1, 15 by 2, 2 by 3, 2 by 4; 137 in all), so column 10 and PSL's matches are that
+  many fewer than the CIGAR's `=`, and PSL's mismatches that many more than its X.
+- mmat now: writes FastGA's numbers, and `GenomeAlignment::diffs` and `matches()` are FastGA's
+  (documented); the CIGAR is the path's. `tests/align.rs` (`paths_match_fastga`) checks the 137.
+- Recommendation: count the differences of the improved path (the CIGAR's X + I + D).
+
+### FG-26 ALNtoPAF's path search can read bytes beyond what it loaded
+- Where: align.c's Gap_Improver (align.c:5631) and Compute_Trace_PTS, on the sequences ALNtoPAF
+  loads (ALNtoPAF.c:172-190): the A contig, and only the stretch of the B contig the alignment
+  covers (`Get_Contig_Piece(gdb2,bcontig,bmin,bmax,...)`), each into a per-thread buffer that is
+  reused and never cleared.
+- Category: bug (reads outside the data). Severity: low. *Code*, and counted by mmat's port.
+- What happens: a box of Gap_Improver spans several diagonals. Near an end of the alignment, on
+  the diagonals other than the alignment's own, A's positions are still inside A's contig (all of
+  it is loaded) but B's lie beyond the stretch loaded and its 4, so the snakes there (align.c:5557,
+  which stop at a 4 or a mismatch) start past the 4 and compare whatever the thread's buffer held
+  before: bytes of earlier alignments, which depend on FastGA's thread count and order. mmat
+  models the bytes FastGA's buffers hold near the piece (malloc's size field before A, the 4s, the
+  padding of the last 2-bit word) and counts the alignments that read beyond them: 1 of the
+  fixtures' 1,885; on the genome pairs (job ids in PLAN.md) napi 35 of 578,204, pieris 17 of
+  270,888, napiself 120 of 1,827,888 and bats 384 of 1,228,430. In every one the line is still
+  FastGA's.
+- mmat now: reads such bytes as matching nothing, counts them (`MMAT_TIMES=1` prints the count)
+  and writes the line it finds. A line could differ from FastGA's where FastGA's stale bytes
+  happen to match; none has.
+- Recommendation: stop the boxes' waves at the 4s, as the forward and reverse waves stop.

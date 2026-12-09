@@ -54,7 +54,8 @@ pub(crate) fn ave_corr() -> f64 {
 }
 
 /// An alignment left once duplicates are removed, as the PAF needs it: its
-/// contigs, strand, end points in them and differences.
+/// contigs, strand, end points in them and differences, and where its
+/// trace is kept, if it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Aln {
     pub actg: u32,
@@ -66,6 +67,51 @@ pub(crate) struct Aln {
     pub bbpos: i32,
     pub bepos: i32,
     pub diffs: i32,
+    /// its trace: which list of traces ([`Searcher::traces`] once handed
+    /// on), and where in it ([`trace`])
+    pub list: u32,
+    pub at: u32,
+}
+
+/// What a search keeps of the alignments left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// nothing: they are only counted
+    Count,
+    /// their ends and differences
+    Ends,
+    /// and their traces, for their paths through the bases
+    Traces,
+}
+
+/// Appends a trace to a list of them: its length (LEB128), then its
+/// bytes; returns where it starts.
+pub(crate) fn put_trace(list: &mut Vec<u8>, trace: &[u8]) -> u32 {
+    let at = u32::try_from(list.len()).expect("over 4 GB of traces in one bucket");
+    let mut n = trace.len();
+    while n >= 0x80 {
+        list.push((n & 0x7f) as u8 | 0x80);
+        n >>= 7;
+    }
+    list.push(n as u8);
+    list.extend_from_slice(trace);
+    at
+}
+
+/// The trace put in `list` at `at` ([`put_trace`]).
+pub(crate) fn trace(list: &[u8], at: u32) -> &[u8] {
+    let mut i = at as usize;
+    let (mut n, mut shift) = (0usize, 0);
+    loop {
+        let x = list[i];
+        i += 1;
+        n |= ((x & 0x7f) as usize) << shift;
+        if x < 0x80 {
+            break;
+        }
+        shift += 7;
+    }
+    &list[i..i + n]
 }
 
 /// The two genomes as FastGA aligns them: contigs, and the frame of its
@@ -97,11 +143,13 @@ pub(crate) struct Searcher<'g> {
     spare: Vec<Vec<u8>>,
     abuf: Buffer,
     bbuf: Buffer,
-    keep: bool,
+    keep: Keep,
     /// the alignments of the pair being searched
     found: Vec<Rec>,
-    /// the alignments left, if `keep`
+    /// the alignments left, unless only counted
     pub alns: Vec<Aln>,
+    /// their traces, if kept ([`trace`])
+    pub traces: Vec<u8>,
     /// alignments kept along the hits (FastGA's "aln's")
     pub kept: u64,
     /// alignments left once duplicates are removed ("non-redundant"), and
@@ -148,7 +196,7 @@ pub(crate) struct PairOut {
 impl<'g> Searcher<'g> {
     /// A search; `speculative`: each pair as if nothing came before it,
     /// stopping where that would matter (see the module's notes).
-    pub(crate) fn new(g: &'g Genomes<'g>, spec: &'g Spec, keep: bool, log: bool, speculative: bool) -> Searcher<'g> {
+    pub(crate) fn new(g: &'g Genomes<'g>, spec: &'g Spec, keep: Keep, log: bool, speculative: bool) -> Searcher<'g> {
         Searcher {
             g,
             spec,
@@ -162,6 +210,7 @@ impl<'g> Searcher<'g> {
             keep,
             found: Vec::new(),
             alns: Vec::new(),
+            traces: Vec::new(),
             kept: 0,
             live: 0,
             cover: 0,
@@ -244,17 +293,22 @@ impl<'g> Searcher<'g> {
         if let Some(log) = &mut self.log {
             log_left(log, (actg, bctg, comp), nlas, &left, &ev);
         }
-        if self.keep {
-            self.alns.extend(left.iter().map(|r| Aln {
-                actg,
-                bctg,
-                comp,
-                abpos: r.abpos,
-                aepos: r.aepos,
-                bbpos: r.bbpos,
-                bepos: r.bepos,
-                diffs: r.diffs,
-            }));
+        if self.keep != Keep::Count {
+            for r in &left {
+                let at = if self.keep == Keep::Traces { put_trace(&mut self.traces, &r.trace) } else { 0 };
+                self.alns.push(Aln {
+                    actg,
+                    bctg,
+                    comp,
+                    abpos: r.abpos,
+                    aepos: r.aepos,
+                    bbpos: r.bbpos,
+                    bepos: r.bepos,
+                    diffs: r.diffs,
+                    list: 0,
+                    at,
+                });
+            }
         }
     }
 
@@ -456,7 +510,7 @@ fn b_seq(g: &Genomes, bctg: u32, tail: &[u8], mem: Vec<u8>) -> Seq {
 pub(crate) fn settle<'g>(
     g: &'g Genomes<'g>,
     spec: &'g Spec,
-    keep: bool,
+    keep: Keep,
     log: bool,
     stream: Vec<PairOut>,
     p: &ChainParams,

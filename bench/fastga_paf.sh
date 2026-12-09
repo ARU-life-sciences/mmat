@@ -10,6 +10,11 @@
 #       itself, then a with b and with itself at -f4 -c60 -s400; one thread), which
 #       src/align/paf.rs's and tests/align.rs's tests read; FastGA works in a folder made in
 #       WORK (default $TMPDIR), whose path FastGA's -P needs under 75 characters (FG-21)
+#   bash fastga_paf.sh cigars [WORK]
+#       writes tests/data/align/fastga_cigar.txt.gz, the same cases with each record's trace and
+#       the lines ALNtoPAF -x, ALNtoPAF -m and ALNtoPSL write for it (see cigars() below), which
+#       src/align/realign.rs's and tests/align.rs's tests read (-pafx, -pafm and -psl); the
+#       genome pairs' -pafx, -pafm and -psl are compared by bench/cigar_pairs.sh
 #   bq -n 8 -m 16G -t 2h -J paf -- bash fastga_paf.sh run TESTBIN OUT CASE...
 #       for each case (napi pieris napiself bats, as counts.sh), the same at the job's thread count
 #       in node-local temp space, then TESTBIN (a frozen copy of mmat's release lib test binary,
@@ -36,6 +41,31 @@ lines() {
   paste "$w/$name.rec" "$w/$name.paf" > "$w/$name.tsv"
 }
 
+# cigars W NAME T FILES...: FastGA's alignments of FILES with their traces and the lines ALNtoPAF -x,
+# ALNtoPAF -m and ALNtoPSL write for them, to W/NAME.tsv: per record its 9 fields (those of `lines`
+# then the trace, FastGA's (differences, B bases) per 100-base interval of A as d,b,d,b,...), then
+# the -pafx line (15 fields), the -pafm line (15) and the PSL line (21)
+cigars() {
+  local w=$1 name=$2 t=$3; shift 3
+  (cd "$w" && TMPDIR=$w "$FG/FastGA" -T"$t" -P"$w" ${FGOPTS:-} -1:"$name.1aln" "$@" 2> "$name.err" \
+     && TMPDIR=$w "$FG/ALNtoPAF" -x -T"$t" "$name.1aln" > "$name.pafx" \
+     && TMPDIR=$w "$FG/ALNtoPAF" -m -T"$t" "$name.1aln" > "$name.pafm" \
+     && TMPDIR=$w "$FG/ALNtoPSL" -T"$t" "$name.1aln" > "$name.psl" \
+     && "$FG/ONEview" "$name.1aln" | awk -v OFS='\t' '
+          $1 == "A" { if (n) print r, c, p, d, tr; r = $2 OFS $5; p = $3 OFS $4 OFS $6 OFS $7; c = 0; d = ""; tr = "-"; n = 1 }
+          $1 == "R" { c = 1 }
+          $1 == "D" { d = $2 }
+          $1 == "T" { for (i = 1; i <= $2; i++) T[i] = $(i + 2) }
+          $1 == "X" { tr = ""; for (i = 1; i <= $2; i++) tr = tr (i > 1 ? "," : "") $(i + 2) "," T[i] }
+          END { if (n) print r, c, p, d, tr }' > "$name.rec")
+  local nr f
+  nr=$(wc -l < "$w/$name.rec")
+  for f in pafx pafm psl; do
+    [ "$nr" = "$(wc -l < "$w/$name.$f")" ] || { echo "$name: $nr records but $(wc -l < "$w/$name.$f") $f lines" >&2; exit 1; }
+  done
+  paste "$w/$name.rec" "$w/$name.pafx" "$w/$name.pafm" "$w/$name.psl" > "$w/$name.tsv"
+}
+
 mode=${1:-}; shift || true
 case $mode in
 fixtures)
@@ -55,6 +85,24 @@ fixtures)
   done
   gzip -9c "$W/all" > "$F/fastga_paf.txt.gz"
   echo "wrote $F/fastga_paf.txt.gz ($(grep -vc '^>' "$W/all") alignments)"
+  ;;
+cigars)
+  W=$(mktemp -d "${1:-${TMPDIR:-/tmp}}/fgc.XXXXXX"); trap 'rm -rf "$W"' EXIT
+  if [ ${#W} -gt 74 ]; then
+    echo "FastGA's -P must be under 75 characters (FG-21): $W; give a shorter WORK" >&2; exit 2
+  fi
+  F=$REPO/tests/data/align
+  cp "$F/a.fa.gz" "$F/b.fa.gz" "$W/"
+  for c in "pair a.fa.gz b.fa.gz" "swap b.fa.gz a.fa.gz" "selfa a.fa.gz" "selfb b.fa.gz" \
+           "pairopts a.fa.gz b.fa.gz" "selfopts a.fa.gz"; do
+    set -- $c
+    n=$1; shift
+    case $n in *opts) FGOPTS='-f4 -c60 -s400' ;; *) FGOPTS= ;; esac
+    cigars "$W" "$n" 1 "$@"
+    echo ">$n" >> "$W/all"; cat "$W/$n.tsv" >> "$W/all"
+  done
+  gzip -9c "$W/all" > "$F/fastga_cigar.txt.gz"
+  echo "wrote $F/fastga_cigar.txt.gz ($(grep -vc '^>' "$W/all") alignments)"
   ;;
 run)
   TB=$(realpath "$1") OUT=$(realpath -m "$2"); shift 2

@@ -14,19 +14,19 @@
 //!
 //! ## Where it stands
 //!
-//! This is version 0.1. Both jobs work:
+//! Both jobs work:
 //!
-//! - [`align::align`] writes FastGA 1.2's PAF (its default output, without
-//!   CIGARs), the same lines as FastGA's once sorted; [`align::align_each`]
-//!   gives the same alignments as values, and [`align::counts`] the counts
-//!   FastGA's `-v` prints.
+//! - [`align::align`] writes FastGA 1.2's PAF, with or without CIGARs
+//!   (`-pafx`, `-pafm` or `-paf`, as [`align::AlignOptions::cigar`] says),
+//!   and [`align::align_psl`] its PSL (`-psl`), the same lines as FastGA's
+//!   once sorted; [`align::align_each`] gives the same alignments as values,
+//!   and [`align::counts`] the counts FastGA's `-v` prints.
 //! - [`search::search`] finds what blastn `-task dc-megablast` finds, with
 //!   its scores and e-values, and [`search::place`] each query's best
 //!   place and how sure it is.
 //!
-//! Not written yet: CIGARs for genome alignments (FastGA's `-pafx` and
-//! `-pafm`), and blastn's other tasks. The repository's `PLAN.md` has the
-//! stages and their results.
+//! Not written yet: FastGA's `.1aln` output, and blastn's other tasks. The
+//! repository's `PLAN.md` has the stages and their results.
 //!
 //! Options structs ([`align::AlignOptions`], [`search::SearchOptions`]),
 //! the structs of counts, placements and genome alignments, and the

@@ -1,5 +1,6 @@
-//! FastGA's PAF lines, as ALNtoPAF writes them from FastGA's alignments by
-//! default (`-paf`, ALNtoPAF.c:143-172 and 401-415).
+//! FastGA's PAF and PSL lines, as ALNtoPAF and ALNtoPSL write them from
+//! FastGA's alignments (ALNtoPAF.c:143-172 and 401-415 for the default
+//! `-paf`, 166-399 for `-pafx` and `-pafm`; ALNtoPSL.c:155-327).
 //!
 //! Positions are the contigs' moved to their sequences; on the reverse
 //! strand B's are on its reverse complement, so they are taken from B's
@@ -9,10 +10,18 @@
 //! length less the matches, over A's length, to four places) and `df:i:`
 //! (the differences). Names are cut at the first white space (C's
 //! `isspace`).
+//!
+//! With the path through the bases ([`realign`](super::realign)), the
+//! differences are the path's, the block is A's length and the bases of B
+//! facing gaps, the matches the block less the differences, and the path
+//! follows as `cg:Z:`, read along B's forward strand (reversed on the
+//! reverse strand). The PSL line comes from the same path, less any gaps it
+//! ends with.
 
 use super::contig::Contig;
 use super::hits::Aln;
-use crate::Genome;
+use crate::paf::CigarTag;
+use crate::{Cigar, Genome};
 use std::io::Write;
 
 /// A genome as FastGA's PAF names it: its sequences' names and lengths,
@@ -67,6 +76,169 @@ pub(crate) fn line(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln) {
     );
 }
 
+/// Columns 1 to 9 of a PAF line: names, lengths, ends and strand.
+fn ends(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln) {
+    let (ca, cb) = (a.contigs[r.actg as usize], b.contigs[r.bctg as usize]);
+    let (sa, sb) = (ca.seq as usize, cb.seq as usize);
+    let (b1, b2) = b_ends(cb, r.comp, r.bbpos, r.bepos);
+    let a0 = ca.start as i64;
+    let _ = write!(
+        out,
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{b1}\t{b2}",
+        a.names[sa],
+        a.g.seq_len(sa),
+        a0 + r.abpos as i64,
+        a0 + r.aepos as i64,
+        if r.comp { '-' } else { '+' },
+        b.names[sb],
+        b.g.seq_len(sb),
+    );
+}
+
+/// B's ends `bbpos..bepos` in its sequence (on the reverse strand they are
+/// on the contig's reverse complement).
+fn b_ends(cb: Contig, comp: bool, bb: i32, be: i32) -> (i64, i64) {
+    if comp {
+        let end = (cb.start + cb.len) as i64;
+        (end - be as i64, end - bb as i64)
+    } else {
+        (cb.start as i64 + bb as i64, cb.start as i64 + be as i64)
+    }
+}
+
+/// Appends the PAF line of an alignment with its path (`-pafx` with
+/// [`CigarTag::Eqx`], `-pafm` with [`CigarTag::M`]): `diffs` its
+/// differences and `cigar` the path read along B's forward strand.
+pub(crate) fn line_path(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, diffs: i32, cigar: &Cigar, tag: CigarTag) {
+    ends(out, a, b, r);
+    let la = r.aepos - r.abpos;
+    // ALNtoPAF's del: the bases of B facing gaps
+    let block = la + cigar.counts().deletions as i32;
+    let matches = block - diffs;
+    let _ = write!(out, "\t{matches}\t{block}\t255\tdv:f:{:.4}\tdf:i:{diffs}\tcg:Z:", (la - matches) as f64 / la as f64);
+    match tag {
+        CigarTag::M => out.extend_from_slice(cigar.to_m_string().as_bytes()),
+        _ => {
+            let _ = write!(out, "{cigar}");
+        }
+    }
+    out.push(b'\n');
+}
+
+/// Appends the PSL line of an alignment with its path (`path` as
+/// [`realign`](super::realign) gives it, `diffs` its differences).
+pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i32], diffs: i32) {
+    let (abpos, bbpos) = (r.abpos, r.bbpos);
+    let (mut aepos, mut bepos, mut diffs) = (r.aepos, r.bepos, diffs);
+    // gaps at the end go (ALNtoPSL.c:170-195); with none left ALNtoPSL
+    // reads the int before its path, the top of malloc's size field: 0
+    let mut t = path;
+    let last = |t: &[i32]| t.last().copied().unwrap_or(0);
+    let mut trim = 0;
+    while last(t) == -aepos - 1 {
+        trim += 1;
+        t = &t[..t.len() - 1];
+    }
+    if trim > 0 {
+        bepos -= trim;
+        diffs -= trim;
+    }
+    trim = 0;
+    while last(t) == bepos + 1 {
+        trim += 1;
+        t = &t[..t.len() - 1];
+    }
+    if trim > 0 {
+        aepos -= trim;
+        diffs -= trim;
+    }
+    // gap bases and runs: B's alone (I, IB), A's alone (D, DB)
+    let (mut i_, mut d_, mut ib, mut db) = (0, 0, 0, 0);
+    let mut p = 0;
+    for &x in t {
+        let q = p;
+        p = x;
+        if p < 0 {
+            i_ += 1;
+            ib += (p != q) as i32;
+        } else {
+            d_ += 1;
+            db += (p != q) as i32;
+        }
+    }
+    let m = aepos - abpos;
+    let s = diffs - (i_ + d_);
+    let x = m - d_ - s;
+    // the blocks without gaps: lengths and starts in A and B, from 0
+    let mut blocks: Vec<(i32, i32, i32)> = Vec::new();
+    let (mut i, mut j) = (abpos + 1, bbpos + 1);
+    for &p in t {
+        let n;
+        let (ai, bj) = (i - 1, j - 1);
+        if p < 0 {
+            n = -(p + i);
+            i += n;
+            j += n + 1;
+        } else {
+            n = p - j;
+            i += n + 1;
+            j += n;
+        }
+        if n > 0 {
+            blocks.push((n, ai, bj));
+        }
+    }
+    let n = aepos - i + 1;
+    if n > 0 {
+        blocks.push((n, i - 1, j - 1));
+    }
+
+    let (ca, cb) = (a.contigs[r.actg as usize], b.contigs[r.bctg as usize]);
+    let (sa, sb) = (ca.seq as usize, cb.seq as usize);
+    let (b1, b2) = b_ends(cb, r.comp, bbpos, bepos);
+    let a0 = ca.start as i64;
+    let _ = write!(
+        out,
+        "{x}\t{s}\t0\t0\t{db}\t{d_}\t{ib}\t{i_}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{b1}\t{b2}\t{}\t",
+        if r.comp { '-' } else { '+' },
+        a.names[sa],
+        a.g.seq_len(sa),
+        a0 + abpos as i64,
+        a0 + aepos as i64,
+        b.names[sb],
+        b.g.seq_len(sb),
+        blocks.len()
+    );
+    if r.comp {
+        let alen = a.g.seq_len(sa) as i64;
+        let bend = (cb.start + cb.len) as i64;
+        for &(n, _, _) in blocks.iter().rev() {
+            let _ = write!(out, "{n},");
+        }
+        out.push(b'\t');
+        for &(n, ai, _) in blocks.iter().rev() {
+            let _ = write!(out, "{},", alen - (a0 + ai as i64 + n as i64));
+        }
+        out.push(b'\t');
+        for &(n, _, bj) in blocks.iter().rev() {
+            let _ = write!(out, "{},", bend - (bj as i64 + n as i64));
+        }
+    } else {
+        for &(n, _, _) in &blocks {
+            let _ = write!(out, "{n},");
+        }
+        out.push(b'\t');
+        for &(_, ai, _) in &blocks {
+            let _ = write!(out, "{},", a0 + ai as i64);
+        }
+        out.push(b'\t');
+        for &(_, _, bj) in &blocks {
+            let _ = write!(out, "{},", cb.start as i64 + bj as i64);
+        }
+    }
+    out.push(b'\n');
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::contig::contigs;
@@ -94,6 +266,8 @@ mod tests {
             bbpos: n(5),
             bepos: n(6),
             diffs: n(7),
+            list: 0,
+            at: 0,
         };
         let mut out = Vec::new();
         line(&mut out, a, b, &r);

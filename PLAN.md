@@ -31,7 +31,7 @@ One pure-Rust library and one command, `mmat`, for two jobs:
 | 1 | Core: `Genome`, `Alignment`/`Cigar`/`Hit`, PAF and BLAST writers, ordered parallel driver, command skeleton | round trips; same output at any `-t` | **done** (5 Dec 2026) |
 | 4 | Search: query seed tables, two-hit, X-drop, e-values; `search`, `place` | ≥ 1,964 of 2,000 pieces; same best place ≥ 99%; e-values within 2x; poa's ≥ 132 of 143; ≥ 10x faster than dc-megablast | **gate met** (5 Dec 2026); search identical to blastn, all lines (6 Dec) |
 | 2 | Genome seeds: syncmer tables in memory in parts, adaptive merge, chains | seed and chain counts = `FastGA -v` | **gate met** (6 Dec 2026): all counts equal on four genome pairs and the test fixtures; speed and memory still short of stage 3's targets |
-| 3 | FastGA's aligner, tracepoints, PAF and PSL; `align`, `compat` | sorted PAF = FastGA's on all pairs; fuzzing clean; ≥ 2x faster | **gate met** (8 Dec 2026, steps 1-10): sorted PAF and `-v` counts = FastGA's on all four pairs; wave fuzzing clean; 2.5 to 4.3x faster at 8 threads. `compat` and PSL not written |
+| 3 | FastGA's aligner, tracepoints, PAF and PSL; `align`, `compat` | sorted PAF = FastGA's on all pairs; fuzzing clean; ≥ 2x faster | **gate met** (8 Dec 2026, steps 1-10): sorted PAF and `-v` counts = FastGA's on all four pairs; wave fuzzing clean; 2.5 to 4.3x faster at 8 threads. **CIGARs, PSL and `compat`** (9 Dec, step 13): sorted `-pafx`, `-pafm` and `-psl` = FastGA's on all four pairs |
 | 5 | `index`, SAM/CRAM through mmst, docs, release | relcheck | |
 
 ## Stage 1: what was built, and choices made
@@ -551,6 +551,48 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    sorting 7.2 to 7.6 against 8.3 to 8.4; job 558660). So the bats' tables and chains are where step
    11 left them, about 55 and 68 s on these nodes; what is left there is the waves (29% of the bats'
    profile, job 451381), the two sorts (17%) and the merge (13%).
+13. CIGARs, PSL and `compat` (9 Dec 2026). FastGA writes `-pafx`, `-pafm` and `-psl` by keeping
+   each alignment's trace (the differences and B's bases in each 100 bases of A) in its .1aln and
+   running a converter on it (ALNtoPAF -x or -m, ALNtoPSL), which loads the A contig and the
+   stretch of B the alignment covers, finds the path again between the trace points with an O(np)
+   alignment (`Compute_Trace_PTS`, in its GREEDIEST mode) and moves gaps where that leaves fewer
+   mismatches (`Gap_Improver`). mmat now keeps the traces when a path is wanted: each alignment
+   (`hits::Aln`, still 40 bytes) gains the number of a list and an offset in it, and each search's
+   traces go into that list as a length and two bytes an interval, so duplicate removal moves 40
+   bytes an alignment as before and the traces stay where they were written. After duplicate
+   removal `src/align/realign.rs`, a port of the two functions and of the converters' walk along
+   the path, finds the paths in pieces on all threads (an A contig is loaded once while any thread
+   holds it) and the writers add the CIGAR (`cg:Z:` with =, X, I and D, or M, I and D) or write the
+   PSL line. The port reads the bases as FastGA's buffers hold them, sentinels, padding and the
+   top bytes of malloc's size field included; where Gap_Improver reads further, into what earlier
+   alignments left in FastGA's per-thread buffers (FG-26), mmat reads a byte that matches nothing
+   and counts it. Two FastGA quirks are kept: Gap_Improver leaves the differences as the trace
+   search counted them, so FastGA's df:i:, column 10 and PSL's matches and mismatches are off by 1
+   to 4 in 112 of the fixtures' 1,885 alignments (FG-25); and its `-i.7` is not its default, as
+   1 - .7 is not .3 in floating point. The library gains `AlignOptions::cigar` (a `paf::CigarTag`:
+   None, the default, Eqx or M), `GenomeAlignment::cigar` (an `Option<Cigar>`, with `matches()` and
+   `block_len()` then FastGA's from the path) and `align::align_psl`; the command gains `-F
+   paf|pafx|pafm|psl` (`-F`, as FastGA's `-f` is already `-f`) and `mmat compat FastGA ARGS...`,
+   which takes FastGA 1.2's command line unchanged (its defaults: 8 threads, temp files in -P,
+   $TMPDIR or '.'; genomes found by FastGA's names and extensions) and refuses in one line what
+   mmat does not do (`-1:`, FastGA's .gix and .1gdb files, or a FASTA with one beside it, which
+   FastGA would align instead, `-k`, `-S`, `-l` other than 100, `-i`). Checks:
+   `bench/fastga_paf.sh cigars` keeps FastGA's records, traces and -pafx, -pafm and PSL lines for
+   the six fixture cases (`tests/data/align/fastga_cigar.txt.gz`, 435 kB), and the unit test
+   `paths_are_alntopafs` makes all 1,885 lines from the records alone, byte for byte, as the
+   integration tests do through `align`, `align_psl`, `align_each` (whose CIGARs are checked
+   against the bases), `mmat align -F` and `mmat compat FastGA` with a set of FastGA command lines
+   and refusals. On the four genome pairs (`bench/cigar_pairs.sh`, one job each on EPYC 7713 nodes at
+   16 threads: napi 455613, pieris 455614, napiself 455616, bats 455617) the sorted -pafx, -pafm and
+   PSL are FastGA's, all lines (578,204, 270,888, 1,827,888 and 1,228,430), and the default PAF and
+   `-v` counts are 0.1.0's byte for byte. Paths read past what is known in 35, 17, 120 and 384
+   alignments, with FastGA's lines all the same. In the same jobs mmat took 18.9, 19.5, 43.7 and 122
+   s for -pafx (-pafm and PSL within 3 s of it) against 17.8, 17.2, 42.8 and 104 s for the PAF
+   alone (0.1.0: 18.3, 18.0, 43.6 and 99 s), the paths themselves 1.5, 1.5, 4.3 and 9.9 s; FastGA
+   took 70, 77, 99 and 454 s for the search and 7.3, 6.6, 9.9 and 39 s for ALNtoPAF -x, so mmat is
+   2.3 to 4.5 times faster with paths in every format. Peak memory with paths was 2.02, 1.88, 2.02
+   and 5.41 GB against 1.96, 1.86, 1.95 and 5.27 GB without (FastGA's search 1.56, 1.57, 2.76 and
+   4.01 GB, its converter about 0.2 GB).
 
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;

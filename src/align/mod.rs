@@ -1,10 +1,12 @@
 //! Genome alignment as [FastGA](https://github.com/thegenemyers/FASTGA)
 //! 1.2 makes it.
 //!
-//! [`align`] writes FastGA's PAF, the same lines once sorted (FastGA's
-//! order depends on its threads, FG-12; mmat's is FastGA's at one thread);
-//! [`align_each`] hands over the same alignments, in the same order, as
-//! [`GenomeAlignment`]s; [`counts`] gives the numbers FastGA's `-v` prints. FastGA builds
+//! [`align`] writes FastGA's PAF, with or without CIGARs (`-pafx`, `-pafm`,
+//! `-paf`), and [`align_psl`] its PSL (`-psl`): the same lines once sorted
+//! (FastGA's order depends on its threads, FG-12; mmat's is FastGA's at one
+//! thread). [`align_each`] hands over the same alignments, in the same
+//! order, as [`GenomeAlignment`]s; [`counts`] gives the numbers FastGA's
+//! `-v` prints. FastGA builds
 //! an index of each genome on disk (GIXmake); mmat builds the same index in
 //! 4,096 parts by first 6 bases, kept in memory up to a limit (`--memory`) and
 //! beyond it in temp files, and sorts and merges a part at a time:
@@ -31,6 +33,11 @@
 //!    with the same start or end as another, fused with another where both
 //!    pass the same point on a multiple of 100 bases of A, or boxed in by
 //!    another, are dropped.
+//! 7. **Paths**, for CIGARs and PSL. Each alignment keeps its trace (the
+//!    differences and B's bases in each 100 bases of A, two bytes each),
+//!    from which its path through the bases is found again between the
+//!    trace points and improved where gaps can move, as FastGA's ALNtoPAF
+//!    and ALNtoPSL find it.
 
 mod chain;
 mod contig;
@@ -38,6 +45,7 @@ mod dedup;
 mod hits;
 mod index;
 mod paf;
+mod realign;
 mod seeds;
 mod spec;
 mod store;
@@ -54,7 +62,8 @@ use std::time::{Duration, Instant};
 pub use index::IndexCounts;
 pub use seeds::SeedCounts;
 
-use crate::{Error, Genome, Result, Span, par};
+use crate::paf::CigarTag;
+use crate::{Cigar, Error, Genome, Result, Span, par};
 use chain::{ChainParams, Frame, Placed};
 use contig::{Contig, contigs};
 use index::{Packing, scan_index, table};
@@ -91,6 +100,13 @@ pub struct AlignOptions {
     pub memory: u64,
     /// Where the temp files go; `None` for `$TMPDIR` (`-P`).
     pub temp_dir: Option<PathBuf>,
+    /// Each alignment's path through the bases, found again from its trace
+    /// points as FastGA's `-pafx` and `-pafm` find it: [`align`] writes it
+    /// as the PAF's `cg:Z:` tag, with `=` and `X` ([`CigarTag::Eqx`], FastGA's
+    /// `-pafx`) or `M` ([`CigarTag::M`], `-pafm`), and [`align_each`] gives
+    /// it as [`GenomeAlignment::cigar`]. [`CigarTag::None`], the default,
+    /// leaves it out (`-paf`). [`align_psl`] finds it whatever this says.
+    pub cigar: CigarTag,
     /// For testing: a file for a line per hit and per local alignment, as
     /// the instrumented FastGA of `bench/fastga_calls.sh` writes them
     /// (`MMAT_CALLS` in the environment names one for the command).
@@ -99,7 +115,16 @@ pub struct AlignOptions {
 
 impl Default for AlignOptions {
     fn default() -> AlignOptions {
-        AlignOptions { freq: 10, chain_min: 85, chain_break: 1000, threads: 0, memory: 0, temp_dir: None, calls: None }
+        AlignOptions {
+            freq: 10,
+            chain_min: 85,
+            chain_break: 1000,
+            threads: 0,
+            memory: 0,
+            temp_dir: None,
+            cigar: CigarTag::None,
+            calls: None,
+        }
     }
 }
 
@@ -137,11 +162,14 @@ pub(crate) struct Diag {
     /// pairs of a genome with itself searched again, in FastGA's order,
     /// because their answers depended on the pairs before them
     pub searched_again: u64,
+    /// alignments whose path read bases where mmat does not know what
+    /// FastGA's buffers hold
+    pub path_misses: u64,
 }
 
 /// One alignment of two genomes, as [`align_each`] gives it: what FastGA's
-/// PAF line says, without the path through the bases (FastGA's `-pafx`,
-/// not written yet).
+/// PAF line says, and with [`AlignOptions::cigar`] set, its path through
+/// the bases (FastGA's `-pafx`).
 ///
 /// Both spans are on the forward strand, `query` in the first genome and
 /// `target` in the second (or the first again, aligned with itself), with
@@ -157,8 +185,16 @@ pub struct GenomeAlignment {
     /// On the target's reverse strand.
     pub reverse: bool,
     /// Its differences: substitutions, and bases of either sequence facing
-    /// a gap (PAF's `df:i:`).
+    /// a gap (PAF's `df:i:`). With the path, the path's (FastGA's
+    /// `-pafx`), which can differ from those found without it; as FastGA's,
+    /// these are the differences of the stretches between trace points
+    /// added up, which can be a few more than the CIGAR's `X`, `I` and `D`
+    /// (in 6% of the alignments of the tests, by 1 to 4).
     pub diffs: u64,
+    /// Its path, read along the target's forward strand and the query on
+    /// the strand it aligns with, as FastGA's `-pafx` writes it; `None`
+    /// unless [`AlignOptions::cigar`] asks for it.
+    pub cigar: Option<Cigar>,
 }
 
 impl GenomeAlignment {
@@ -173,20 +209,31 @@ impl GenomeAlignment {
             target: Span::new(b.seq as usize, b1, b2),
             reverse: r.comp,
             diffs: r.diffs as u64,
+            cigar: None,
         }
     }
 
-    /// Matching bases, estimated from the lengths and differences as
-    /// FastGA's PAF has them (its column 10): `(query + target - diffs) /
-    /// 2`, rounded down.
+    /// Matching bases, as FastGA's PAF has them (its column 10): with the
+    /// path, its columns less [`diffs`](Self::diffs) (so at times a few
+    /// fewer than the CIGAR's `=`, as FastGA's); without, estimated from the
+    /// lengths and differences as `(query + target - diffs) / 2`, rounded
+    /// down.
     pub fn matches(&self) -> u64 {
-        (self.query.len() + self.target.len() - self.diffs) / 2
+        match &self.cigar {
+            Some(_) => self.block_len() - self.diffs,
+            None => (self.query.len() + self.target.len() - self.diffs) / 2,
+        }
     }
 
-    /// The alignment's length in columns, estimated as FastGA's PAF has it
-    /// (its column 11): the two spans' mean length, rounded down.
+    /// The alignment's length in columns, as FastGA's PAF has it (its
+    /// column 11): with the path, the query's length and the target's bases
+    /// facing gaps; without, estimated as the two spans' mean length,
+    /// rounded down.
     pub fn block_len(&self) -> u64 {
-        (self.query.len() + self.target.len()) / 2
+        match &self.cigar {
+            Some(c) => self.query.len() + c.counts().deletions,
+            None => (self.query.len() + self.target.len()) / 2,
+        }
     }
 
     /// The share of the query's bases not matched, as PAF's `dv:f:` has it
@@ -256,12 +303,43 @@ pub fn counts(a: &Genome, b: Option<&Genome>, opts: &AlignOptions) -> Result<Cou
 }
 
 /// Aligns genome `a` with `b`, or with itself if `b` is `None`, and writes
-/// FastGA's PAF to `out`: its default lines (no CIGAR), by `a`'s contig,
-/// then start, `b`'s contig and strand, and FastGA's order for the rest.
-/// With no alignments it writes nothing (FastGA fails then, FG-13).
-/// Returns FastGA's `-v` counts.
+/// FastGA's PAF to `out`: its default lines (`-paf`), or with
+/// [`AlignOptions::cigar`] set its lines with the path (`-pafx`, `-pafm`);
+/// by `a`'s contig, then start, `b`'s contig and strand, and FastGA's order
+/// for the rest. With no alignments it writes nothing (FastGA fails then,
+/// FG-13). Returns FastGA's `-v` counts.
 pub fn align(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: &mut dyn Write) -> Result<Counts> {
     run(a, b, opts, Out::Paf(out)).map(|x| x.0)
+}
+
+/// Aligns genome `a` with `b`, or with itself if `b` is `None`, and writes
+/// FastGA's PSL (`-psl`) to `out`, in [`align`]'s order. Returns FastGA's
+/// `-v` counts.
+///
+/// ```
+/// use mmat::Genome;
+/// use mmat::align::{AlignOptions, align_psl};
+///
+/// let mut x = 1u64;
+/// let s: Vec<u8> = (0..3000)
+///     .map(|_| {
+///         x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+///         b"ACGT"[(x >> 62) as usize]
+///     })
+///     .collect();
+/// let mut t = s[500..2500].to_vec();
+/// t[1000] = if t[1000] == b'A' { b'C' } else { b'A' };
+/// let (a, b) = (Genome::from_seqs([("a", s)]), Genome::from_seqs([("b", t)]));
+/// let mut out = Vec::new();
+/// align_psl(&a, Some(&b), &AlignOptions::default(), &mut out)?;
+/// let line = String::from_utf8(out)?;
+/// let f: Vec<&str> = line.trim_end().split('\t').collect();
+/// // matches, mismatches, then strand, names and ends
+/// assert_eq!((f[1], f[8], f[9], f[13]), ("1", "+", "a", "b"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn align_psl(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: &mut dyn Write) -> Result<Counts> {
+    run(a, b, opts, Out::Psl(out)).map(|x| x.0)
 }
 
 /// Aligns genome `a` with `b`, or with itself if `b` is `None`, as
@@ -308,8 +386,10 @@ where
 pub(crate) enum Out<'o> {
     /// nothing: the counts only
     Counts,
-    /// FastGA's PAF lines
+    /// FastGA's PAF lines, with the path as `AlignOptions::cigar` says
     Paf(&'o mut dyn Write),
+    /// FastGA's PSL lines
+    Psl(&'o mut dyn Write),
     /// each alignment, in the PAF's order
     Each(&'o mut dyn FnMut(GenomeAlignment) -> Result<()>),
 }
@@ -503,7 +583,14 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     let logging = calls.is_some();
     let mut events = dedup::Events::default();
     let mut found: Vec<hits::Aln> = Vec::new();
-    let keep = !matches!(out, Out::Counts);
+    let paths = matches!(out, Out::Psl(_)) || (opts.cigar != CigarTag::None && !matches!(out, Out::Counts));
+    let keep = match out {
+        Out::Counts => hits::Keep::Count,
+        _ if paths => hits::Keep::Traces,
+        _ => hits::Keep::Ends,
+    };
+    // the searches' lists of traces, which the alignments point into
+    let mut lists: Vec<Vec<u8>> = Vec::new();
     let sizes = (0..2 * nb).map(|bi| (bi, store.len(bi) as u64 * std::mem::size_of::<Placed>() as u64)).collect();
     let timing = clock.on;
     let mut buckets: Vec<BucketTime> = Vec::new();
@@ -576,9 +663,9 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             };
             Ok((w, bt, times))
         },
-        |(w, bt, times): (hits::Searcher, BucketTime, Vec<PairTime>)| {
-            outs.extend(w.pairs);
-            found.extend(w.alns);
+        |(mut w, bt, times): (hits::Searcher, BucketTime, Vec<PairTime>)| {
+            outs.append(&mut w.pairs);
+            take_alns(&mut found, &mut lists, &mut w);
             n.hits += w.hits;
             n.alignments += w.kept;
             n.non_redundant += w.live;
@@ -625,9 +712,9 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
                 let stream = std::mem::take(&mut *streams[i].lock().unwrap());
                 Ok(hits::settle(&g, &spec, keep, logging, stream, &p))
             },
-            |(w, k): (hits::Searcher, usize)| {
+            |(mut w, k): (hits::Searcher, usize)| {
                 again += k;
-                found.extend(w.alns);
+                take_alns(&mut found, &mut lists, &mut w);
                 n.hits += w.hits;
                 n.alignments += w.kept;
                 n.non_redundant += w.live;
@@ -662,8 +749,55 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     // a pair (no two share the first four) is the order its alignments are
     // left in; a stable sort keeps that
     found.sort_by_key(|x| (x.actg, x.abpos, x.bctg, x.comp));
+    let cbs = cb.as_deref().unwrap_or(&ca);
+    let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists);
     match out {
         Out::Counts => {}
+        Out::Paf(out) if paths => {
+            let sa = paf::Side::new(a, &ca);
+            let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
+            let sb = sb.as_ref().unwrap_or(&sa);
+            let tag = opts.cigar;
+            let misses = with_paths(&found, threads, |w, x, buf: &mut Vec<u8>| {
+                let diffs = found_paths.find(w, x).map_err(|e| no_path(x, e))?;
+                let mut c = found_paths.cigar(w, x).map_err(|e| no_path(x, e))?;
+                if x.comp {
+                    c.reverse();
+                }
+                paf::line_path(buf, &sa, sb, x, diffs, &c, tag);
+                Ok(())
+            }, |buf: Vec<u8>| Ok(out.write_all(&buf)?))?;
+            diag.path_misses = misses;
+            clock.lap(&format!("PAF with paths ({} lines, {misses} read past what is known)", found.len()));
+        }
+        Out::Psl(out) => {
+            let sa = paf::Side::new(a, &ca);
+            let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
+            let sb = sb.as_ref().unwrap_or(&sa);
+            let misses = with_paths(&found, threads, |w, x, buf: &mut Vec<u8>| {
+                let diffs = found_paths.find(w, x).map_err(|e| no_path(x, e))?;
+                paf::psl(buf, &sa, sb, x, &w.re.path, diffs);
+                Ok(())
+            }, |buf: Vec<u8>| Ok(out.write_all(&buf)?))?;
+            diag.path_misses = misses;
+            clock.lap(&format!("PSL ({} lines, {misses} read past what is known)", found.len()));
+        }
+        Out::Each(each) if paths => {
+            let misses = with_paths(&found, threads, |w, x, v: &mut Vec<GenomeAlignment>| {
+                let diffs = found_paths.find(w, x).map_err(|e| no_path(x, e))?;
+                let mut c = found_paths.cigar(w, x).map_err(|e| no_path(x, e))?;
+                if x.comp {
+                    c.reverse();
+                }
+                let mut y = GenomeAlignment::of(x, &ca, cbs);
+                y.diffs = diffs as u64;
+                y.cigar = Some(c);
+                v.push(y);
+                Ok(())
+            }, |v: Vec<GenomeAlignment>| v.into_iter().try_for_each(&mut *each))?;
+            diag.path_misses = misses;
+            clock.lap(&format!("alignments with paths handed over ({}, {misses} read past what is known)", found.len()));
+        }
         Out::Paf(out) => {
             let sa = paf::Side::new(a, &ca);
             let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
@@ -680,14 +814,72 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             clock.lap(&format!("PAF ({} lines)", found.len()));
         }
         Out::Each(each) => {
-            let cb = cb.as_deref().unwrap_or(&ca);
             for x in &found {
-                each(GenomeAlignment::of(x, &ca, cb))?;
+                each(GenomeAlignment::of(x, &ca, cbs))?;
             }
             clock.lap(&format!("alignments handed over ({})", found.len()));
         }
     }
     Ok((n, diag))
+}
+
+/// Moves a search's alignments to `found`, and its traces to `lists`.
+fn take_alns(found: &mut Vec<hits::Aln>, lists: &mut Vec<Vec<u8>>, w: &mut hits::Searcher) {
+    let list = lists.len() as u32;
+    if !w.traces.is_empty() {
+        lists.push(std::mem::take(&mut w.traces));
+    }
+    found.extend(w.alns.drain(..).map(|mut x| {
+        x.list = list;
+        x
+    }));
+}
+
+/// Runs `work` on each alignment of `found` with a thread's memory for
+/// finding paths, on `threads` threads, in pieces, each piece's output to
+/// `each` in order. Returns how many alignments' paths read bases where
+/// mmat does not know what FastGA's buffers hold ([`realign::Worker::misses`]).
+fn with_paths<T: Default + Send>(
+    found: &[hits::Aln],
+    threads: usize,
+    work: impl Fn(&mut realign::Worker, &hits::Aln, &mut T) -> Result<()> + Sync,
+    mut each: impl FnMut(T) -> Result<()>,
+) -> Result<u64> {
+    let mut misses = 0;
+    par::ordered(
+        threads,
+        realign::pieces(found).into_iter(),
+        realign::Worker::default,
+        |w, r| {
+            let mut out = T::default();
+            let before = w.misses;
+            for x in &found[r] {
+                work(w, x, &mut out)?;
+            }
+            Ok((out, w.misses - before))
+        },
+        |(out, m)| {
+            misses += m;
+            each(out)?;
+            Ok(true)
+        },
+    )?;
+    Ok(misses)
+}
+
+/// The error for an alignment whose path FastGA's way cannot find (where
+/// FastGA prints an error and writes whatever its buffers hold).
+fn no_path(x: &hits::Aln, e: realign::Fail) -> Error {
+    Error::Invalid(format!(
+        "no path for the alignment of contig {} at {}..{} with contig {} at {}..{}{}: {e}",
+        x.actg,
+        x.abpos,
+        x.aepos,
+        x.bctg,
+        x.bbpos,
+        x.bepos,
+        if x.comp { " (reverse strand)" } else { "" }
+    ))
 }
 
 /// One bucket of the chains phase, for `MMAT_TIMES`.
