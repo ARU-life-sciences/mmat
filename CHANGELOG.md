@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (Alexfloydia)
+
+Two fixes (no stalls from huge pages; a quicker alignment of a genome with itself) and mmft 0.7.
 
 - `search`, `place` and `index` no longer ask Linux for 2 MB pages (`madvise(MADV_HUGEPAGE)`).
   On farm nodes, where the kernel compacts fragmented memory to find them, runs stalled in the
