@@ -455,7 +455,9 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     let mut n = Counts { index_b: sb.as_ref().map(|_| IndexCounts::default()), ..Default::default() };
     let mut diag = Diag { entries_spilled: sa.parts.spilled() + sb.as_ref().map_or(0, |s| s.parts.spilled()), ..Default::default() };
     let entry_bytes = sa.parts.spilled_bytes() + sb.as_ref().map_or(0, |s| s.parts.spilled_bytes());
-    let mut raw = SelfRaw::new();
+    // with itself, each thread's counts (one per part cost 0.8 s on any
+    // genome: 4,096 parts of 1.5 MB to clear and add up)
+    let raws: Vec<Mutex<SelfRaw>> = if sb.is_none() { (0..threads).map(|_| Mutex::new(SelfRaw::new())).collect() } else { Vec::new() };
     // each part on one thread, as many at once as half the budget holds
     // (as index entries of 16 bytes)
     let sizes: Vec<(usize, u64)> = (0..index::PARTS)
@@ -512,9 +514,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             if let Some(tb) = &tb {
                 seeds::merge(&ta, tb, opts.freq, &mut out.counts, &mut put);
             } else {
-                let mut r = SelfRaw::new();
-                seeds::merge_self(&ta, opts.freq, &mut r, &mut put);
-                out.raw = Some(r);
+                seeds::merge_self(&ta, opts.freq, &mut raws[slot].lock().unwrap(), &mut put);
             }
             if let Some(e) = failed {
                 return Err(e);
@@ -531,9 +531,6 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
                 ib.add(&p.index_b);
             }
             n.seeds.add(&p.counts);
-            if let Some(r) = &p.raw {
-                raw.add(r);
-            }
             Ok(())
         },
     )?;
@@ -543,6 +540,10 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         }
     }
     store.flush()?;
+    let mut raw = SelfRaw::new();
+    for r in raws {
+        raw.add(&r.into_inner().unwrap());
+    }
     let selfish = sb.is_none();
     let a_max = sa.longest as i64;
     let b_max = other.longest as i64;
@@ -1061,7 +1062,6 @@ struct Part {
     index_a: IndexCounts,
     index_b: IndexCounts,
     counts: SeedCounts,
-    raw: Option<SelfRaw>,
     /// time reading the 40-mers, sorting and merging
     spent: [Duration; 3],
 }

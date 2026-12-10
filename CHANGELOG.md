@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `search`, `place` and `index` no longer ask Linux for 2 MB pages (`madvise(MADV_HUGEPAGE)`).
+  On farm nodes, where the kernel compacts fragmented memory to find them, runs stalled in the
+  kernel for minutes: 5 of 9 runs of one scan took 40 to 312 s of system time against 10 s of work,
+  and none of 9 without. Output is unchanged.
+- `align` of a genome with itself (`align_each(&g, None, …)`) lost a fixed cost of about 0.8 s:
+  its counts were kept per index part (4,096 of them) rather than per thread. A 19 kb sequence
+  with itself now takes 0.01 s rather than 0.9 s. Output, `-v` counts included, is unchanged.
 - mmft 0.7: programs that link mmat with other crates on mmft 0.7 carry one mmft, not two.
   Output is unchanged.
 
