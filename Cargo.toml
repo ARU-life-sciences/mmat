@@ -14,7 +14,7 @@ categories = ["science", "command-line-utilities"]
 exclude = [".github/", "docs/", "bench/", "logs/", "notes/", "target/", "tests/", "HANDOFF.md", "PLAN.md"]
 
 [dependencies]
-mmft = { version = "0.6", default-features = false, features = ["zstd"] }
+mmft = { version = "0.7", default-features = false, features = ["zstd"] }
 thiserror = "2"
 # mmft reports input errors as anyhow errors; mmat keeps them as sources
 anyhow = "1"

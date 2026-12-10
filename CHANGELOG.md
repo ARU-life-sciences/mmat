@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- mmft 0.7: programs that link mmat with other crates on mmft 0.7 carry one mmft, not two.
+  Output is unchanged.
+
 ## 0.2.0 (Kingella)
 
 FastGA's other outputs, blastn's other tasks, SAM and CRAM, and a saved genome index.

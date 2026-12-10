@@ -61,7 +61,7 @@ fn fasta_multi_line_crlf_and_descriptions() {
 #[test]
 fn bgzf_and_fastq() {
     let d = Scratch::new("bgzf");
-    let mut out = mmft::Out::open(Some(&d.path("a.fa.gz")), 2).unwrap();
+    let mut out = mmft::Out::open(d.path("a.fa.gz"), 2).unwrap();
     for (name, s) in seqs() {
         out.fasta(name.as_bytes(), s.as_bytes(), 60).unwrap();
     }
