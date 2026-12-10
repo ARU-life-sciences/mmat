@@ -36,7 +36,6 @@ use std::path::Path;
 use super::engine::GIVEN_Q_BITS;
 use super::lookup::{TEMPLATE_11_18_CODING, Word};
 use super::{Placement, Prep, SearchOptions, Task, place_in, score, search_in};
-use crate::mem::huge_pages;
 use crate::{Error, Genome, Hit, Result, par};
 
 /// How [`Index::build`] builds an index.
@@ -316,7 +315,6 @@ fn build_table(genome: &Genome, word: &Word, threads: usize) -> Table {
             .map(|&share| {
                 s.spawn(move || {
                     let mut c = vec![0u32; nkeys];
-                    huge_pages(&c);
                     each_word(genome, word, share, |_, k| c[k as usize] += 1);
                     c
                 })
@@ -362,8 +360,6 @@ unsafe impl<T: Send> Sync for Out<T> {}
 fn fill<T: Send>(genome: &Genome, word: &Word, shares: &[&[(usize, u64, u64)]], starts: Vec<Vec<u32>>, offsets: &[u64], conv: fn(u64) -> T) -> Vec<T> {
     let n = *offsets.last().expect("offsets") as usize;
     let mut out: Vec<T> = Vec::with_capacity(n);
-    // written at random
-    huge_pages(out.spare_capacity_mut());
     let ptr = Out(out.as_mut_ptr());
     std::thread::scope(|s| {
         for (&share, mut next) in shares.iter().zip(starts) {

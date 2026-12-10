@@ -1,27 +1,12 @@
-//! Hints about memory: 2 MB pages, and prefetches.
-
-/// Asks Linux to back `v`'s buffer with 2 MB pages (before it is filled):
-/// the scan reads the lookup at random, and with 4 kB pages most of those
-/// reads miss the TLB as well as the cache (8% of `place`'s time on the
-/// 2,000-piece set).
-pub(crate) fn huge_pages<T>(v: &[T]) {
-    #[cfg(target_os = "linux")]
-    {
-        const HUGE: usize = 1 << 21;
-        let start = v.as_ptr() as usize;
-        let end = start + std::mem::size_of_val(v);
-        let (a, e) = (start.next_multiple_of(HUGE), end / HUGE * HUGE);
-        if e > a {
-            // SAFETY: madvise only gives advice about pages inside `v`'s
-            // buffer, which stays allocated; it changes no contents
-            unsafe {
-                libc::madvise(a as *mut libc::c_void, e - a, libc::MADV_HUGEPAGE);
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = v;
-}
+//! Hints about memory: prefetches.
+//!
+//! Not 2 MB pages: asked for with `madvise(MADV_HUGEPAGE)` on the search's
+//! lookup (8% of `place`'s time on the 2,000-piece set), they stalled
+//! runs for minutes on farm nodes, where the kernel compacts fragmented
+//! memory to find them as the buffer fills (`defrag=madvise`): 5 of 9
+//! runs of mmom's scan spent 40 to 312 s in the kernel against 10 s of
+//! work, none of 9 without (2026-12-10). Align left them out for the same
+//! reason (PLAN.md, stage 3).
 
 /// A hint to bring `x` into the cache (nothing elsewhere than x86-64).
 #[inline(always)]

@@ -1,6 +1,6 @@
 //! Seed words and the lookup table of the queries' words.
 
-use crate::mem::{huge_pages, prefetch};
+use crate::mem::prefetch;
 
 /// A seed word: a template of `len` bases of which the positions marked
 /// `true` must match. Contiguous words mark them all.
@@ -87,7 +87,6 @@ impl Lookup {
     pub fn build(word: Word, codes: &[u8], usable: impl Fn(usize) -> bool) -> Lookup {
         let nkeys = 1usize << word.key_bits;
         let mut counts = vec![0u32; nkeys + 1];
-        huge_pages(&counts);
         let mut keys: Vec<(u32, u32)> = Vec::new();
         let wl = word.len;
         let wmask = word.window_mask();
@@ -117,7 +116,6 @@ impl Lookup {
             sum += n;
         }
         let mut positions = vec![0u32; keys.len()];
-        huge_pages(&positions);
         let mut fill = counts.clone();
         let mut presence = vec![0u64; nkeys.div_ceil(64)];
         for &(k, p) in &keys {
