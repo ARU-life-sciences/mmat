@@ -15,20 +15,23 @@ Five commands:
 - `mmat place QUERIES GENOME`: each query's best place (blastn's best for 99.55% of those
   pieces), the best elsewhere and how many places it has, 18 times faster than blastn. As a table,
   or as SAM or CRAM with one record per query (unplaced queries unmapped).
-- `mmat align GENOME_A [GENOME_B]`: FastGA 1.2's PAF between two genomes, or a genome and
-  itself, without its index files: once sorted, the same lines as FastGA's on every pair tried, up
-  to two bat genomes (1.23 million lines), in FastGA's one-thread order at any thread count. At 8
-  threads it is 2.5 to 4.3 times faster than FastGA, a genome against itself included.
-  `-F pafx` and `-F pafm` add FastGA's CIGARs (`-pafx`, `-pafm`) and `-F psl` writes its PSL
-  (`-psl`): on the same four pairs the same lines once sorted, at 16 threads 2.3 to 4.5 times
-  faster than FastGA and its converter together, and 1 to 19 seconds slower than without.
+- `mmat align GENOME_A [GENOME_B]`: FastGA 1.5.1's PAF between two genomes, or a genome and
+  itself, without its index files (`--fastga 1.2` for FastGA 1.2's): once sorted, the same lines
+  as FastGA's on every pair tried, in FastGA's one-thread order at any thread count. At 8 threads
+  it is 2.5 to 4.3 times faster than FastGA, a genome against itself included.
+  `-M` (`--soft-mask`) soft-masks adaptive seeds in lower-case stretches of the FASTAs, and
+  `--mask-query` / `--mask-target` soft-mask intervals from one or more standard `.bed` (or
+  `.bed.gz`) files (unioned together, without FastGA's `.1ano` step).
+  `-F pafx`, `-F pafm`, `-F pafs` and `-F pafS` (or combinations such as `-F pafxs`) add FastGA's
+  `cg:Z:` CIGARs and `cs:Z:` difference strings (`-paf[mxsS]*`), and `-F psl` writes its PSL
+  (`-psl`).
   `-F sam` and `-F cram` write the same alignments as SAM or CRAM records, with the second genome
   as the reference (PAF's target) and the -pafx paths as CIGARs (`--eqx` for = and X), primary,
   supplementary and secondary as minimap2 marks them (FastGA writes no SAM).
   `--counts` gives the counts FastGA's `-v` prints, `--counts=tsv` the same as a table.
-- `mmat compat FastGA ARGS...`: FastGA's own command line, unchanged (`-pafx -T16 A.fa B.fa`),
-  run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb` and `.gix` files) is
-  refused in one line.
+- `mmat compat FastGA ARGS...`: FastGA 1.5.1's own command line, unchanged (`-M -pafxs -T16 A.fa
+  #repeats.bed B.fa`), run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb`,
+  `.gix` and `.1ano` files) is refused in one line.
 - `mmat index GENOME`: saves the genome, packed, with the places of its seed words, as
   `GENOME.mmat` (1.4 GB for the 319 Mb genome, built in 13 s). `search` and `place` use it when it
   is there, with the same output: they read no FASTA, and look a few queries' words up rather than

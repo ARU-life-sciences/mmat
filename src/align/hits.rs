@@ -242,6 +242,23 @@ impl<'g> Searcher<'g> {
         spare
     }
 
+    pub(crate) fn put_spare(&mut self, a: Vec<u8>, b: Vec<u8>) {
+        self.spare.push(a);
+        self.spare.push(b);
+    }
+
+    pub(crate) fn reset_bucket(&mut self) {
+        let spare = self.take_spare();
+        self.spare = spare;
+        self.abuf = Buffer::new(self.g.a_max);
+        self.bbuf = Buffer::new(self.g.b_max);
+        self.last = Path::default();
+    }
+
+    pub(crate) fn work_mut(&mut self) -> &mut Work {
+        &mut self.work
+    }
+
     /// Searches the hits of one contig pair, from its sorted seeds, and
     /// removes the duplicates among the alignments found.
     pub(crate) fn pair(&mut self, actg: u32, bctg: u32, comp: bool, seeds: &[Placed], p: &ChainParams) {
@@ -280,6 +297,10 @@ impl<'g> Searcher<'g> {
             let exit = self.known.then(|| self.last.clone_ends());
             self.pairs.push(PairOut { actg, bctg, comp, loaded: self.loaded, exit, again: None });
         }
+        self.finish_found(actg, bctg, comp);
+    }
+
+    fn finish_found(&mut self, actg: u32, bctg: u32, comp: bool) {
         if self.found.is_empty() {
             return;
         }
@@ -319,125 +340,34 @@ impl<'g> Searcher<'g> {
         if self.stopped {
             return;
         }
-        self.hits += 1;
-        let base = (h.band as i64) << 6;
-        let (mut dgmin, mut dgmax) = (h.dgmin + base, h.dgmax + base);
-        let (mut alow, mut ahgh) = (h.alow, h.ahgh);
-        if comp {
-            // diagonal a' - b and anti-diagonal a' + b on A complemented
-            let doffset = alen - (self.g.a_max + self.g.b_max);
-            dgmin += doffset;
-            dgmax += doffset;
-            alow += alen - self.g.a_max;
-            ahgh += alen - self.g.a_max;
-        } else {
-            dgmin -= self.g.b_max;
-            dgmax -= self.g.b_max;
-        }
-        if let Some(log) = &mut self.log {
-            let _ = writeln!(
-                log,
-                "H\t{actg}\t{bctg}\t{}\t{}\t{}\t{dgmin}\t{dgmax}\t{alow}\t{ahgh}\t{alast}",
-                comp as u8, h.band, h.aux as u8
-            );
-        }
-        if ahgh <= *alast {
+        let Some((dgmin, dgmax, alow, ahgh)) =
+            prep_hit(self.g, actg, bctg, comp, alen, h, alast, &mut self.hits, &mut self.log)
+        else {
             return;
-        }
-        if alow < *alast {
-            alow = *alast;
-        }
-        ahgh -= STEP;
+        };
         self.load(actg, bctg, comp);
         let (a, b) = (&self.a.as_ref().unwrap().1, &self.b.as_ref().unwrap().1);
-        loop {
-            let mut amid = alow + STEP;
-            if amid > ahgh {
-                amid = ahgh;
-                if amid + dgmin < 0 {
-                    dgmin = -amid;
-                    if dgmin > dgmax {
-                        break;
-                    }
-                }
-            }
-            // a self tube on or across the main diagonal: no alignment,
-            // and the last one's path stays (FG-07, FG-08)
-            let straddle = selfish && dgmin <= 0 && dgmax >= 0;
-            let (lb, hb) = match (selfish, dgmin > 0, dgmax < 0) {
-                (true, true, _) => (dgmin as i32 - 1, -1),
-                (true, false, true) => (-1, -(dgmax as i32 + 1)),
-                _ => (-1, -1),
-            };
-            if straddle {
-                if !self.known && self.speculative {
-                    // the path before this pair is needed
-                    self.stopped = true;
-                    return;
-                }
-                self.last.abpos = 0;
-                self.last.aepos = 0;
-            } else {
-                self.steps += 1;
-                self.known = true;
-                self.last = local_alignment(
-                    &mut self.work,
-                    self.spec,
-                    a,
-                    b,
-                    comp,
-                    dgmin as i32,
-                    dgmax as i32,
-                    amid as i32,
-                    lb,
-                    hb,
-                );
-                if self.speculative && (a.read_past() || b.read_past()) {
-                    // what the buffers hold past a contig's end is needed
-                    self.stopped = true;
-                    return;
-                }
-            }
-            let p = &self.last;
-            let rlen = p.aepos - p.abpos;
-            let keep = rlen >= ALIGN_MIN - 50 && (ALIGN_RATE + 0.05) * rlen as f64 >= p.diffs as f64;
-            if let Some(log) = &mut self.log {
-                let head = format!("C\t{actg}\t{bctg}\t{}\t{dgmin}\t{dgmax}\t{amid}", comp as u8);
-                let _ = if straddle {
-                    writeln!(
-                        log,
-                        "{head}\tS\tS\t{}\t{}\t{}\t{}\t{}\t-\t-\t{}",
-                        p.abpos, p.aepos, p.bbpos, p.bepos, p.diffs, keep as u8
-                    )
-                } else {
-                    let mut x: u64 = 0xcbf29ce484222325;
-                    for &v in &p.trace {
-                        x = (x ^ v as u64).wrapping_mul(0x100000001b3);
-                    }
-                    writeln!(
-                        log,
-                        "{head}\t{lb}\t{hb}\t{}\t{}\t{}\t{}\t{}\t{}\t{x:016x}\t{}",
-                        p.abpos,
-                        p.aepos,
-                        p.bbpos,
-                        p.bepos,
-                        p.diffs,
-                        p.trace.len(),
-                        keep as u8
-                    )
-                };
-            }
-            if keep {
-                self.kept += 1;
-                self.found.push(Rec::new(p));
-            }
-            let eant = if comp { (alen + blen) - (p.abpos + p.bbpos) as i64 } else { (p.aepos + p.bepos) as i64 };
-            alow = if eant <= alow { amid } else { eant };
-            if alow >= ahgh {
-                break;
-            }
-        }
-        *alast = alow;
+        let mut ctx = StepCtx {
+            work: &mut self.work,
+            spec: self.spec,
+            a,
+            b,
+            actg,
+            bctg,
+            comp,
+            selfish,
+            speculative: self.speculative,
+            alen,
+            blen,
+            last: &mut self.last,
+            known: &mut self.known,
+            stopped: &mut self.stopped,
+            steps: &mut self.steps,
+            kept: &mut self.kept,
+            found: &mut self.found,
+            log: &mut self.log,
+        };
+        step_tube(&mut ctx, dgmin, dgmax, alow, ahgh, alast);
     }
 
     /// The contigs' sequences, A complemented for the reverse strand, kept
@@ -458,6 +388,439 @@ impl<'g> Searcher<'g> {
             self.b = Some((bctg, b_seq(g, bctg, &tail, mem)));
             self.unpacked += g.cb[bctg as usize].len;
         }
+    }
+}
+
+/// Converts hit `h` into alignment coordinates, logs its `H` line, and checks
+/// anti-diagonal blocking against `*alast`.
+#[allow(clippy::too_many_arguments)]
+fn prep_hit(
+    g: &Genomes,
+    actg: u32,
+    bctg: u32,
+    comp: bool,
+    alen: i64,
+    h: Hit,
+    alast: &i64,
+    hits: &mut u64,
+    log: &mut Option<Vec<u8>>,
+) -> Option<(i64, i64, i64, i64)> {
+    *hits += 1;
+    let base = (h.band as i64) << 6;
+    let (mut dgmin, mut dgmax) = (h.dgmin + base, h.dgmax + base);
+    let (mut alow, mut ahgh) = (h.alow, h.ahgh);
+    if comp {
+        // diagonal a' - b and anti-diagonal a' + b on A complemented
+        let doffset = alen - (g.a_max + g.b_max);
+        dgmin += doffset;
+        dgmax += doffset;
+        alow += alen - g.a_max;
+        ahgh += alen - g.a_max;
+    } else {
+        dgmin -= g.b_max;
+        dgmax -= g.b_max;
+    }
+    if let Some(log) = log {
+        let _ = writeln!(
+            log,
+            "H\t{actg}\t{bctg}\t{}\t{}\t{}\t{dgmin}\t{dgmax}\t{alow}\t{ahgh}\t{alast}",
+            comp as u8, h.band, h.aux as u8
+        );
+    }
+    if ahgh <= *alast {
+        return None;
+    }
+    if alow < *alast {
+        alow = *alast;
+    }
+    ahgh -= STEP;
+    Some((dgmin, dgmax, alow, ahgh))
+}
+
+struct StepCtx<'a> {
+    work: &'a mut Work,
+    spec: &'a Spec,
+    a: &'a Seq,
+    b: &'a Seq,
+    actg: u32,
+    bctg: u32,
+    comp: bool,
+    selfish: bool,
+    speculative: bool,
+    alen: i64,
+    blen: i64,
+    last: &'a mut Path,
+    known: &'a mut bool,
+    stopped: &'a mut bool,
+    steps: &'a mut u64,
+    kept: &'a mut u64,
+    found: &'a mut Vec<Rec>,
+    log: &'a mut Option<Vec<u8>>,
+}
+
+fn step_tube(c: &mut StepCtx, mut dgmin: i64, dgmax: i64, mut alow: i64, ahgh: i64, alast: &mut i64) {
+    loop {
+        let mut amid = alow + STEP;
+        if amid > ahgh {
+            amid = ahgh;
+            if amid + dgmin < 0 {
+                dgmin = -amid;
+                if dgmin > dgmax {
+                    break;
+                }
+            }
+        }
+        if c.speculative {
+            super::wave::clear_call_past();
+        }
+        // a self tube on or across the main diagonal: no alignment,
+        // and the last one's path stays (FG-07, FG-08)
+        let straddle = c.selfish && dgmin <= 0 && dgmax >= 0;
+        let (lb, hb) = match (c.selfish, dgmin > 0, dgmax < 0) {
+            (true, true, _) => (dgmin as i32 - 1, -1),
+            (true, false, true) => (-1, -(dgmax as i32 + 1)),
+            _ => (-1, -1),
+        };
+        if straddle {
+            if !*c.known && c.speculative {
+                *c.stopped = true;
+                return;
+            }
+            c.last.abpos = 0;
+            c.last.aepos = 0;
+        } else {
+            *c.steps += 1;
+            *c.known = true;
+            *c.last = local_alignment(
+                c.work,
+                c.spec,
+                c.a,
+                c.b,
+                c.comp,
+                dgmin as i32,
+                dgmax as i32,
+                amid as i32,
+                lb,
+                hb,
+            );
+            if c.speculative && super::wave::take_call_past() {
+                *c.stopped = true;
+                return;
+            }
+        }
+        let p = &*c.last;
+        let rlen = p.aepos - p.abpos;
+        let keep = rlen >= ALIGN_MIN - 50 && (ALIGN_RATE + 0.05) * rlen as f64 >= p.diffs as f64;
+        if let Some(log) = c.log.as_mut() {
+            let head = format!("C\t{}\t{}\t{}\t{dgmin}\t{dgmax}\t{amid}", c.actg, c.bctg, c.comp as u8);
+            let _ = if straddle {
+                writeln!(
+                    log,
+                    "{head}\tS\tS\t{}\t{}\t{}\t{}\t{}\t-\t-\t{}",
+                    p.abpos, p.aepos, p.bbpos, p.bepos, p.diffs, keep as u8
+                )
+            } else {
+                let mut x: u64 = 0xcbf29ce484222325;
+                for &v in &p.trace {
+                    x = (x ^ v as u64).wrapping_mul(0x100000001b3);
+                }
+                writeln!(
+                    log,
+                    "{head}\t{lb}\t{hb}\t{}\t{}\t{}\t{}\t{}\t{}\t{x:016x}\t{}",
+                    p.abpos,
+                    p.aepos,
+                    p.bbpos,
+                    p.bepos,
+                    p.diffs,
+                    p.trace.len(),
+                    keep as u8
+                )
+            };
+        }
+        if keep {
+            *c.kept += 1;
+            c.found.push(Rec::new(p));
+        }
+        let eant = if c.comp { (c.alen + c.blen) - (p.abpos + p.bbpos) as i64 } else { (p.aepos + p.bepos) as i64 };
+        alow = if eant <= alow { amid } else { eant };
+        if alow >= ahgh {
+            break;
+        }
+    }
+    *alast = alow;
+}
+
+enum SplitPiece {
+    Parallel(usize),
+    Straddle(std::ops::Range<usize>),
+}
+
+struct ChunkOut {
+    hits: u64,
+    steps: u64,
+    kept: u64,
+    loaded: bool,
+    stopped: bool,
+    last: Option<Path>,
+    found: Vec<Rec>,
+    log: Option<Vec<u8>>,
+}
+
+/// A heavy contig pair split along independent 64-diagonal `triple`
+/// boundaries so all worker threads can align its tubes concurrently on one
+/// shared pair of unpacked sequences while keeping exact sequential order.
+pub(crate) struct SplitPair<'s> {
+    pub actg: u32,
+    pub bctg: u32,
+    pub comp: bool,
+    seeds: &'s [Placed],
+    seq_a: Seq,
+    seq_b: Seq,
+    hits: Vec<Hit>,
+    triples: Vec<std::ops::Range<usize>>,
+    pieces: Vec<SplitPiece>,
+    tasks: Vec<(usize, std::ops::Range<usize>)>,
+    results: Vec<std::sync::Mutex<Option<ChunkOut>>>,
+}
+
+impl<'s> SplitPair<'s> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new<F>(
+        g: &Genomes,
+        actg: u32,
+        bctg: u32,
+        comp: bool,
+        seeds: &'s [Placed],
+        p: &ChainParams,
+        target_chunks: usize,
+        take_bufs: F,
+    ) -> Option<SplitPair<'s>>
+    where
+        F: FnOnce() -> (Vec<u8>, Vec<u8>),
+    {
+        let pair_selfish = g.selfish && actg == bctg && !comp;
+        let mut hits = Vec::new();
+        let mut triples: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+        let mut cur_t = 0u32;
+        pair_chains(seeds, p, |triple, h| {
+            let base = (h.band as i64) << 6;
+            let may_straddle =
+                pair_selfish && (h.dgmin + base - g.b_max) <= 0 && (h.dgmax + base - g.b_max) >= 0;
+            let idx = hits.len();
+            hits.push(h);
+            if triples.is_empty() || triple != cur_t {
+                cur_t = triple;
+                triples.push((idx..idx + 1, may_straddle));
+            } else {
+                let last = triples.last_mut().unwrap();
+                last.0.end = idx + 1;
+                last.1 |= may_straddle;
+            }
+        });
+        let par_triples = triples.iter().filter(|t| !t.1).count();
+        if par_triples < 2 || hits.len() < 8 {
+            return None;
+        }
+        let target = (hits.len() / target_chunks.max(2)).max(4);
+        let mut pieces = Vec::new();
+        let mut tasks = Vec::new();
+        let mut t_ranges = Vec::with_capacity(triples.len());
+        let mut i = 0;
+        while i < triples.len() {
+            if triples[i].1 {
+                let start = i;
+                while i < triples.len() && triples[i].1 {
+                    t_ranges.push(triples[i].0.clone());
+                    i += 1;
+                }
+                pieces.push(SplitPiece::Straddle(start..i));
+            } else {
+                let start = i;
+                let mut acc = 0usize;
+                while i < triples.len() && !triples[i].1 && (acc < target || i == start) {
+                    acc += triples[i].0.len();
+                    t_ranges.push(triples[i].0.clone());
+                    i += 1;
+                }
+                let slot = tasks.len();
+                tasks.push((slot, start..i));
+                pieces.push(SplitPiece::Parallel(slot));
+            }
+        }
+        if tasks.len() < 2 {
+            return None;
+        }
+        let (mem_a, mem_b) = take_bufs();
+        let seq_a = a_seq(g, actg, comp, &[], mem_a);
+        let seq_b = b_seq(g, bctg, &[], mem_b);
+        let results = (0..tasks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        Some(SplitPair { actg, bctg, comp, seeds, seq_a, seq_b, hits, triples: t_ranges, pieces, tasks, results })
+    }
+
+    pub(crate) fn tasks(&self) -> &[(usize, std::ops::Range<usize>)] {
+        &self.tasks
+    }
+
+    pub(crate) fn run_chunk(&self, work: &mut Work, g: &Genomes, spec: &Spec, slot: usize, t_rng: std::ops::Range<usize>, logging: bool) {
+        let alen = g.ca[self.actg as usize].len as i64;
+        let blen = g.cb[self.bctg as usize].len as i64;
+        let pair_selfish = g.selfish && self.actg == self.bctg && !self.comp;
+        let mut hits_n = 0u64;
+        let mut steps_n = 0u64;
+        let mut kept_n = 0u64;
+        let mut loaded = false;
+        let mut known = false;
+        let mut stopped = false;
+        let mut last = Path::default();
+        let mut found = Vec::new();
+        let mut log = logging.then(Vec::new);
+        'outer: for hr in &self.triples[t_rng] {
+            let mut alast = -1i64;
+            for &h in &self.hits[hr.clone()] {
+                if stopped {
+                    break 'outer;
+                }
+                let Some((dgmin, dgmax, alow, ahgh)) =
+                    prep_hit(g, self.actg, self.bctg, self.comp, alen, h, &alast, &mut hits_n, &mut log)
+                else {
+                    continue;
+                };
+                loaded = true;
+                let mut ctx = StepCtx {
+                    work,
+                    spec,
+                    a: &self.seq_a,
+                    b: &self.seq_b,
+                    actg: self.actg,
+                    bctg: self.bctg,
+                    comp: self.comp,
+                    selfish: pair_selfish,
+                    speculative: true,
+                    alen,
+                    blen,
+                    last: &mut last,
+                    known: &mut known,
+                    stopped: &mut stopped,
+                    steps: &mut steps_n,
+                    kept: &mut kept_n,
+                    found: &mut found,
+                    log: &mut log,
+                };
+                step_tube(&mut ctx, dgmin, dgmax, alow, ahgh, &mut alast);
+            }
+        }
+        *self.results[slot].lock().unwrap() = Some(ChunkOut {
+            hits: hits_n,
+            steps: steps_n,
+            kept: kept_n,
+            loaded,
+            stopped,
+            last: known.then_some(last),
+            found,
+            log,
+        });
+    }
+
+    pub(crate) fn finish(self, w: &mut Searcher, g: &Genomes, spec: &Spec, logging: bool) -> (Vec<u8>, Vec<u8>) {
+        let alen = g.ca[self.actg as usize].len as i64;
+        let blen = g.cb[self.bctg as usize].len as i64;
+        let pair_selfish = g.selfish && self.actg == self.bctg && !self.comp;
+        w.unpacked += g.ca[self.actg as usize].len + g.cb[self.bctg as usize].len;
+        let (mut hits_n, mut steps_n, mut kept_n) = (0u64, 0u64, 0u64);
+        let (mut loaded, mut known, mut stopped) = (false, false, false);
+        let mut last = Path::default();
+        let mut found = Vec::new();
+        let mut pair_log = logging.then(Vec::new);
+        'pieces: for piece in &self.pieces {
+            match piece {
+                SplitPiece::Parallel(slot) => {
+                    let c = self.results[*slot].lock().unwrap().take().expect("split chunk finished");
+                    loaded |= c.loaded;
+                    if c.stopped {
+                        stopped = true;
+                        break 'pieces;
+                    }
+                    hits_n += c.hits;
+                    steps_n += c.steps;
+                    kept_n += c.kept;
+                    if let Some(p) = c.last {
+                        last = p;
+                        known = true;
+                    }
+                    found.extend(c.found);
+                    if let (Some(dst), Some(src)) = (&mut pair_log, c.log) {
+                        dst.extend_from_slice(&src);
+                    }
+                }
+                SplitPiece::Straddle(t_rng) => {
+                    for hr in &self.triples[t_rng.clone()] {
+                        let mut alast = -1i64;
+                        for &h in &self.hits[hr.clone()] {
+                            if stopped {
+                                break 'pieces;
+                            }
+                            let Some((dgmin, dgmax, alow, ahgh)) = prep_hit(
+                                g,
+                                self.actg,
+                                self.bctg,
+                                self.comp,
+                                alen,
+                                h,
+                                &alast,
+                                &mut hits_n,
+                                &mut pair_log,
+                            ) else {
+                                continue;
+                            };
+                            loaded = true;
+                            let mut ctx = StepCtx {
+                                work: &mut w.work,
+                                spec,
+                                a: &self.seq_a,
+                                b: &self.seq_b,
+                                actg: self.actg,
+                                bctg: self.bctg,
+                                comp: self.comp,
+                                selfish: pair_selfish,
+                                speculative: true,
+                                alen,
+                                blen,
+                                last: &mut last,
+                                known: &mut known,
+                                stopped: &mut stopped,
+                                steps: &mut steps_n,
+                                kept: &mut kept_n,
+                                found: &mut found,
+                                log: &mut pair_log,
+                            };
+                            step_tube(&mut ctx, dgmin, dgmax, alow, ahgh, &mut alast);
+                        }
+                    }
+                }
+            }
+        }
+        if stopped {
+            w.pairs.push(PairOut {
+                actg: self.actg,
+                bctg: self.bctg,
+                comp: self.comp,
+                loaded,
+                exit: None,
+                again: Some(self.seeds.to_vec()),
+            });
+        } else {
+            w.hits += hits_n;
+            w.steps += steps_n;
+            w.kept += kept_n;
+            if let (Some(dst), Some(src)) = (&mut w.log, pair_log) {
+                dst.extend_from_slice(&src);
+            }
+            let exit = known.then(|| last.clone_ends());
+            w.pairs.push(PairOut { actg: self.actg, bctg: self.bctg, comp: self.comp, loaded, exit, again: None });
+            w.found = found;
+            w.finish_found(self.actg, self.bctg, self.comp);
+        }
+        (self.seq_a.into_buf(), self.seq_b.into_buf())
     }
 }
 

@@ -42,6 +42,9 @@ nothing if there are no alignments (FastGA fails; SAM and CRAM: the header alone
          fewer, so df:i: can be a few more than the CIGAR's X, I and D, and column 10 as many
          fewer than its =.
   pafm   FastGA -pafm: the same with M for = and X.
+  pafs   FastGA -pafs: each alignment's path as a short cs:Z: difference string (:N, *xy, +ins,
+         -del); may be combined with x or m (e.g. -F pafxs, -F pafms).
+  pafS   FastGA -pafS: the same with long cs:Z: (=ACGT... for matches; e.g. -F pafxS).
   psl    FastGA -psl: PSL lines (no header), the blocks of the same paths.
   sam    a record per alignment: the query genome's sequence as QNAME and the target's (the
          query's, with itself) as RNAME, as in PAF and minimap2's SAM (whose reference comes
@@ -128,23 +131,24 @@ Examples:
   mmat place --format cram -o placed.cram pieces.fa genome.fa";
 
 pub const COMPAT_AFTER: &str = "\
-FastGA 1.2's command line, unchanged:
-  mmat compat FastGA [-v] [-T<int(8)>] [-P<dir($TMPDIR)>] [-paf|-pafx|-pafm|-psl]
-                     [-f<int(10)>] [-c<int(85)>] [-s<int(1000)>] <source1> [<source2>]
+FastGA 1.5.1's command line, unchanged:
+  mmat compat FastGA [-vM] [-L:<log>] [-T<int(8)>] [-P<dir($TMPDIR)>] [-paf[mxsS]*|-psl]
+                     [-f<int(10)>] [-c<int(85)>] [-s<int(1000)>]
+                     <source1> (#[<mask>[.bed]])* [<source2> (#[<mask>[.bed]])*]
 
 As FastGA: 8 threads unless -T, temp files in -P, else $TMPDIR, else '.'; the PAF or PSL on stdout
-and -v's counts on stderr; a source is NAME, or NAME with the first of .fasta.gz, .fna.gz, .fa.gz,
-.gz, .fasta, .fna, .fa that is there. The lines are FastGA's once sorted (in FastGA's order at one
-thread, as 'mmat align'). Messages start 'mmat:', exit status 1.
+and -v's counts on stderr (and/or appended to -L:<log>); -M soft-masks using lower-case stretches
+in the FASTAs, '#' soft-masks the preceding genome's lower-case stretches, and '#FILE' soft-masks
+it with intervals from a standard BED (.bed or .bed.gz) file (multiple '#' / '#FILE' masks are
+unioned). The lines are FastGA 1.5.1's once sorted (or FastGA 1.2's with --fastga=1.2).
 
-Refused, with a one-line error: -1: (FastGA's .1aln), -k, -S, -l other than 100, -i (even -i.7
-differs from FastGA's default, as 1-.7 is not .3 in floating point), FastGA's .gix and .1gdb files,
-and 1-code sequence files. A FASTA with a .gix or .1gdb of its root beside it is refused too, as
-FastGA would align those instead.
+Refused, with a one-line error: -1: (FastGA's .1aln), .1ano mask files (give .bed instead), -k, -S,
+-l other than 100, -i, FastGA's .gix and .1gdb files, and 1-code sequence files.
 
 Examples:
   mmat compat FastGA -pafx -T16 A.fa.gz B.fa.gz > out.paf
-  mmat compat FastGA -psl -v genome.fa > self.psl";
+  mmat compat FastGA -M -pafxs A.fa.gz B.fa.gz > out.paf
+  mmat compat FastGA -paf A.fa.gz # #repeats.bed B.fa.gz #repeats_b.bed > out.paf";
 
 pub const INDEX_AFTER: &str = "\
 Writes GENOME.mmat (or -o FILE): the genome, packed, and where each of its seed words is, about 4

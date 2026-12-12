@@ -225,6 +225,98 @@ where
     })
 }
 
+/// Sorts `v` in place on up to `threads` threads with zero heap allocation,
+/// falling back to `sort_unstable` once slices are cache-sized or recursion
+/// reaches the introsort depth limit.
+pub(crate) fn sort_unstable<T: Ord + Send>(v: &mut [T], threads: usize) {
+    let depth = 2 * (usize::BITS - v.len().leading_zeros());
+    sort_rec(v, threads, depth);
+}
+
+fn sort_rec<T: Ord + Send>(mut v: &mut [T], threads: usize, mut depth: u32) {
+    while threads > 1 && v.len() >= 32_768 && depth > 0 {
+        depth -= 1;
+        let n = v.len();
+        let s = n / 9;
+        let med3 = |v: &[T], a: usize, b: usize, c: usize| {
+            if v[a] < v[b] {
+                if v[b] < v[c] { b } else if v[a] < v[c] { c } else { a }
+            } else if v[a] < v[c] {
+                a
+            } else if v[b] < v[c] {
+                c
+            } else {
+                b
+            }
+        };
+        let p0 = med3(v, 0, s, 2 * s);
+        let p1 = med3(v, 3 * s + 1, 4 * s, 5 * s);
+        let p2 = med3(v, 6 * s, 7 * s, n - 1);
+        let piv = med3(v, p0, p1, p2);
+        v.swap(0, piv);
+        // 3-way partition around v[0]: handles heavy duplicate runs in O(n)
+        let (mut lt, mut i, mut gt) = (1usize, 1usize, n);
+        while i < gt {
+            match v[i].cmp(&v[0]) {
+                std::cmp::Ordering::Less => {
+                    v.swap(lt, i);
+                    lt += 1;
+                    i += 1;
+                }
+                std::cmp::Ordering::Equal => i += 1,
+                std::cmp::Ordering::Greater => {
+                    gt -= 1;
+                    v.swap(i, gt);
+                }
+            }
+        }
+        v.swap(0, lt - 1);
+        let (left, rest) = v.split_at_mut(lt - 1);
+        let (_, right) = rest.split_at_mut(gt - (lt - 1));
+        match (left.is_empty(), right.is_empty()) {
+            (true, true) => return,
+            (false, true) => v = left,
+            (true, false) => v = right,
+            (false, false) => {
+                let tot = left.len() + right.len();
+                let tl = ((threads * left.len()) / tot).clamp(1, threads - 1);
+                let tr = threads - tl;
+                std::thread::scope(|sc| {
+                    sc.spawn(|| sort_rec(left, tl, depth));
+                    sort_rec(right, tr, depth);
+                });
+                return;
+            }
+        }
+    }
+    v.sort_unstable();
+}
+
+/// Stably sorts `v` by `key` in parallel when `threads > 1` and `v` is large.
+pub(crate) fn sort_by_key<T: Send, K: Ord + Send>(
+    v: &mut [T],
+    threads: usize,
+    key: impl Fn(&T) -> K + Sync,
+) {
+    if threads <= 1 || v.len() < 32_768 {
+        v.sort_by_key(key);
+        return;
+    }
+    let n = v.len();
+    let mut ord: Vec<(K, usize)> = (0..n).map(|i| (key(&v[i]), i)).collect();
+    sort_unstable(&mut ord, threads);
+    for i in 0..n {
+        let mut cur = i;
+        while ord[cur].1 != i {
+            let src = ord[cur].1;
+            v.swap(cur, src);
+            ord[cur].1 = cur;
+            cur = src;
+        }
+        ord[cur].1 = cur;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +425,33 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.to_string(), "item 200");
             assert_eq!(seen, (0..200).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn parallel_sort_matches_std() {
+        let mut x = 0xfeed_face_cafe_beefu64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for n in [0, 1, 17, 40_000, 150_000] {
+            let base: Vec<u64> = (0..n).map(|i| if i % 7 == 0 { 42 } else { next() % 50_000 }).collect();
+            let mut want = base.clone();
+            want.sort_unstable();
+            for t in [1, 2, 4, 20] {
+                let mut got = base.clone();
+                sort_unstable(&mut got, t);
+                assert_eq!(got, want, "n={n} t={t}");
+
+                let mut pairs: Vec<(u64, usize)> = base.iter().copied().enumerate().map(|(i, k)| (k / 8, i)).collect();
+                let mut want_p = pairs.clone();
+                want_p.sort_by_key(|p| p.0);
+                sort_by_key(&mut pairs, t, |p| p.0);
+                assert_eq!(pairs, want_p, "stable n={n} t={t}");
+            }
         }
     }
 }
