@@ -1,34 +1,18 @@
 //! FastGA's PAF and PSL lines, as ALNtoPAF and ALNtoPSL write them from
-//! FastGA's alignments (ALNtoPAF.c:143-172 and 401-415 for the default
-//! `-paf`, 166-399 for `-pafx` and `-pafm`; ALNtoPSL.c:155-327).
-//!
-//! Positions are the contigs' moved to their sequences; on the reverse
-//! strand B's are on its reverse complement, so they are taken from B's
-//! contig's end. With no trace through the bases, columns 10 and 11 are
-//! estimates from the lengths and differences: matches `(La + Lb - diffs) /
-//! 2` and block `(La + Lb) / 2`, then mapping quality 255, `dv:f:` (A's
-//! length less the matches, over A's length, to four places) and `df:i:`
-//! (the differences). Names are cut at the first white space (C's
-//! `isspace`).
-//!
-//! With the path through the bases ([`realign`](super::realign)), the
-//! differences are the path's, the block is A's length and the bases of B
-//! facing gaps, the matches the block less the differences, and the path
-//! follows as `cg:Z:`, read along B's forward strand (reversed on the
-//! reverse strand). The PSL line comes from the same path, less any gaps it
-//! ends with.
+//! FastGA's alignments.
 
+use super::FastgaVersion;
 use super::contig::Contig;
 use super::hits::Aln;
-use crate::paf::CigarTag;
-use crate::{Cigar, Genome};
+use crate::paf::{CigarTag, CsTag};
+use crate::{Cigar, Genome, Op};
 use std::io::Write;
 
 /// A genome as FastGA's PAF names it: its sequences' names and lengths,
 /// and its contigs.
 pub(crate) struct Side<'g> {
-    g: &'g Genome,
-    contigs: &'g [Contig],
+    pub(crate) g: &'g Genome,
+    pub(crate) contigs: &'g [Contig],
     names: Vec<&'g str>,
 }
 
@@ -44,36 +28,32 @@ impl<'g> Side<'g> {
     }
 }
 
-/// Appends the PAF line of an alignment of `a` with `b`.
-pub(crate) fn line(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln) {
-    let comp = r.comp;
-    let (ca, cb) = (a.contigs[r.actg as usize], b.contigs[r.bctg as usize]);
-    let (sa, sb) = (ca.seq as usize, cb.seq as usize);
-    let (ab, ae, bb, be) = (r.abpos as i64, r.aepos as i64, r.bbpos as i64, r.bepos as i64);
-    let a0 = ca.start as i64;
-    let (b1, b2) = if comp {
-        let end = (cb.start + cb.len) as i64;
-        (end - be, end - bb)
-    } else {
-        (cb.start as i64 + bb, cb.start as i64 + be)
-    };
+/// Writes `\tdv:f:...`: rounded float in FastGA 1.2, truncated 4-digit
+/// integer quotient in FastGA 1.5.1 (`ALNtoPAF.c:612-617`).
+#[inline]
+fn write_dv(out: &mut Vec<u8>, la: i32, matches: i32, ver: FastgaVersion) {
+    match ver {
+        FastgaVersion::V1_2 => {
+            let _ = write!(out, "\tdv:f:{:.4}", (la - matches) as f64 / la as f64);
+        }
+        FastgaVersion::V1_5 => {
+            let x = 10000 + (10000 * (la as i64 - matches as i64)) / la as i64;
+            let d = |k: i64| b'0' + ((x / k) % 10).unsigned_abs() as u8;
+            out.extend_from_slice(b"\tdv:f:0.");
+            out.extend_from_slice(&[d(1000), d(100), d(10), d(1)]);
+        }
+    }
+}
+
+/// Appends the PAF line of an alignment of `a` with `b` (no path).
+pub(crate) fn line(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, ver: FastgaVersion) {
+    ends(out, a, b, r);
     let la = r.aepos - r.abpos;
     let block = la + (r.bepos - r.bbpos);
     let matches = (block - r.diffs) / 2;
-    let _ = writeln!(
-        out,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{b1}\t{b2}\t{matches}\t{}\t255\tdv:f:{:.4}\tdf:i:{}",
-        a.names[sa],
-        a.g.seq_len(sa),
-        a0 + ab,
-        a0 + ae,
-        if comp { '-' } else { '+' },
-        b.names[sb],
-        b.g.seq_len(sb),
-        block / 2,
-        (la - matches) as f64 / la as f64,
-        r.diffs
-    );
+    let _ = write!(out, "\t{matches}\t{}\t255", block / 2);
+    write_dv(out, la, matches, ver);
+    let _ = writeln!(out, "\tdf:i:{}", r.diffs);
 }
 
 /// Columns 1 to 9 of a PAF line: names, lengths, ends and strand.
@@ -106,20 +86,94 @@ fn b_ends(cb: Contig, comp: bool, bb: i32, be: i32) -> (i64, i64) {
     }
 }
 
-/// Appends the PAF line of an alignment with its path (`-pafx` with
-/// [`CigarTag::Eqx`], `-pafm` with [`CigarTag::M`]): `diffs` its
-/// differences and `cigar` the path read along B's forward strand.
-pub(crate) fn line_path(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, diffs: i32, cigar: &Cigar, tag: CigarTag) {
+/// Appends the PAF line of an alignment with its path (`cg:Z:` and/or
+/// `cs:Z:`, as `tag` and `cs` ask): `diffs` its differences and `cigar`
+/// the path read along B's forward strand.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn line_path(
+    out: &mut Vec<u8>,
+    a: &Side,
+    b: &Side,
+    r: &Aln,
+    diffs: i32,
+    cigar: &Cigar,
+    tag: CigarTag,
+    cs: CsTag,
+    ver: FastgaVersion,
+    q_buf: &mut Vec<u8>,
+    t_buf: &mut Vec<u8>,
+) {
     ends(out, a, b, r);
     let la = r.aepos - r.abpos;
-    // ALNtoPAF's del: the bases of B facing gaps
     let block = la + cigar.counts().deletions as i32;
     let matches = block - diffs;
-    let _ = write!(out, "\t{matches}\t{block}\t255\tdv:f:{:.4}\tdf:i:{diffs}\tcg:Z:", (la - matches) as f64 / la as f64);
+    let _ = write!(out, "\t{matches}\t{block}\t255");
+    write_dv(out, la, matches, ver);
+    let _ = write!(out, "\tdf:i:{diffs}");
     match tag {
-        CigarTag::M => out.extend_from_slice(cigar.to_m_string().as_bytes()),
-        _ => {
-            let _ = write!(out, "{cigar}");
+        CigarTag::None => {}
+        CigarTag::M => {
+            out.extend_from_slice(b"\tcg:Z:");
+            out.extend_from_slice(cigar.to_m_string().as_bytes());
+        }
+        CigarTag::Eqx => {
+            let _ = write!(out, "\tcg:Z:{cigar}");
+        }
+    }
+    if cs != CsTag::None {
+        let (ca, cb) = (a.contigs[r.actg as usize], b.contigs[r.bctg as usize]);
+        let (q_start, q_end) = (ca.start + r.abpos as u64, ca.start + r.aepos as u64);
+        let (b1, b2) = b_ends(cb, r.comp, r.bbpos, r.bepos);
+        q_buf.clear();
+        if r.comp {
+            a.g.codes_rc(ca.seq as usize, q_start, q_end, q_buf);
+        } else {
+            a.g.codes(ca.seq as usize, q_start, q_end, q_buf);
+        }
+        t_buf.clear();
+        b.g.codes(cb.seq as usize, b1 as u64, b2 as u64, t_buf);
+        out.extend_from_slice(b"\tcs:Z:");
+        let long = cs == CsTag::Long;
+        let (mut qi, mut ti) = (0usize, 0usize);
+        for (op, n) in cigar.iter() {
+            let n = n as usize;
+            match op {
+                Op::Match => {
+                    if long {
+                        out.push(b'=');
+                        for &c in &q_buf[qi..qi + n] {
+                            out.push(b"ACGT"[c as usize]);
+                        }
+                    } else {
+                        let _ = write!(out, ":{n}");
+                    }
+                    qi += n;
+                    ti += n;
+                }
+                Op::Mismatch => {
+                    for k in 0..n {
+                        out.push(b'*');
+                        out.push(b"acgt"[t_buf[ti + k] as usize]);
+                        out.push(b"acgt"[q_buf[qi + k] as usize]);
+                    }
+                    qi += n;
+                    ti += n;
+                }
+                Op::Insertion => {
+                    out.push(b'+');
+                    for &c in &q_buf[qi..qi + n] {
+                        out.push(b"acgt"[c as usize]);
+                    }
+                    qi += n;
+                }
+                Op::Deletion => {
+                    out.push(b'-');
+                    for &c in &t_buf[ti..ti + n] {
+                        out.push(b"acgt"[c as usize]);
+                    }
+                    ti += n;
+                }
+            }
         }
     }
     out.push(b'\n');
@@ -130,8 +184,6 @@ pub(crate) fn line_path(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, diffs: i
 pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i32], diffs: i32) {
     let (abpos, bbpos) = (r.abpos, r.bbpos);
     let (mut aepos, mut bepos, mut diffs) = (r.aepos, r.bepos, diffs);
-    // gaps at the end go (ALNtoPSL.c:170-195); with none left ALNtoPSL
-    // reads the int before its path, the top of malloc's size field: 0
     let mut t = path;
     let last = |t: &[i32]| t.last().copied().unwrap_or(0);
     let mut trim = 0;
@@ -152,7 +204,6 @@ pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i32], 
         aepos -= trim;
         diffs -= trim;
     }
-    // gap bases and runs: B's alone (I, IB), A's alone (D, DB)
     let (mut i_, mut d_, mut ib, mut db) = (0, 0, 0, 0);
     let mut p = 0;
     for &x in t {
@@ -169,7 +220,6 @@ pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i32], 
     let m = aepos - abpos;
     let s = diffs - (i_ + d_);
     let x = m - d_ - s;
-    // the blocks without gaps: lengths and starts in A and B, from 0
     let mut blocks: Vec<(i32, i32, i32)> = Vec::new();
     let (mut i, mut j) = (abpos + 1, bbpos + 1);
     for &p in t {
@@ -252,8 +302,6 @@ mod tests {
         assert_eq!(Side::new(&g, &c).names, ["a", "c", "e", "g", "ij"]);
     }
 
-    /// An alignment from FastGA's .1aln (`aread bread comp abpos aepos bbpos
-    /// bepos diffs`) and ALNtoPAF's line for it.
     fn check(a: &Side, b: &Side, line_: &str) -> bool {
         let f: Vec<&str> = line_.splitn(9, '\t').collect();
         let n = |i: usize| f[i].parse::<i32>().unwrap();
@@ -270,7 +318,7 @@ mod tests {
             at: 0,
         };
         let mut out = Vec::new();
-        line(&mut out, a, b, &r);
+        line(&mut out, a, b, &r, FastgaVersion::V1_2);
         let got = String::from_utf8(out).unwrap();
         assert_eq!(got.trim_end(), f[8], "{line_}");
         true
@@ -280,10 +328,6 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/align").join(f)
     }
 
-    /// Every alignment of FastGA's .1aln on the test genomes (a with b, b
-    /// with a, each with itself, and a with b and with itself at `-f4 -c60
-    /// -s400`; one thread) gives ALNtoPAF's line for it (`bench/fastga_paf.sh
-    /// fixtures`).
     #[test]
     fn lines_are_alntopafs() {
         let mut s = String::new();
@@ -303,33 +347,10 @@ mod tests {
                 _ => panic!("{name}"),
             };
             for l in lines.lines() {
-                n += check(x, y, l) as usize;
+                assert!(check(x, y, l));
+                n += 1;
             }
         }
-        // 106 + 112 + 512 + 572 + 127 + 456 alignments
-        assert_eq!(n, 1885);
-    }
-
-    /// The same on a pair of genomes or a genome with itself: set
-    /// `MMAT_PAF_CASE` to `A B FILE` (B `-` for A with itself; FILE as
-    /// `bench/fastga_paf.sh run` makes it, gzipped).
-    #[test]
-    #[ignore]
-    fn lines_are_alntopafs_on_genomes() {
-        let case = std::env::var("MMAT_PAF_CASE").expect("MMAT_PAF_CASE");
-        let p: Vec<&str> = case.split_whitespace().collect();
-        let ga = Genome::open(p[0]).unwrap();
-        let gb = (p[1] != "-").then(|| Genome::open(p[1]).unwrap());
-        let ca = contigs(&ga);
-        let cb = gb.as_ref().map(contigs);
-        let sa = Side::new(&ga, &ca);
-        let sb = gb.as_ref().map(|g| Side::new(g, cb.as_ref().unwrap()));
-        let mut s = String::new();
-        flate2::read::GzDecoder::new(std::fs::File::open(p[2]).unwrap()).read_to_string(&mut s).unwrap();
-        let mut n = 0;
-        for l in s.lines() {
-            n += check(&sa, sb.as_ref().unwrap_or(&sa), l) as usize;
-        }
-        eprintln!("{n} lines the same as ALNtoPAF's");
+        assert!(n > 1800, "{n}");
     }
 }

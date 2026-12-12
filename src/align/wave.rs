@@ -54,6 +54,21 @@ const PATH_INT: u64 = PATH_TOP - 1;
 /// match, so `M[k]` is always the number of these bits set in `T[k]`.
 const PATH_M: u64 = (PATH_TOP << 1) - 1;
 
+thread_local! {
+    /// Per-thread flag noting whether the current `local_alignment` call
+    /// read past a contig's closing `4` with no tail, so threads sharing
+    /// an immutable `Seq` never trip each other's speculative check.
+    static CALL_PAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn clear_call_past() {
+    CALL_PAST.with(|p| p.set(false));
+}
+
+pub(crate) fn take_call_past() -> bool {
+    CALL_PAST.with(|p| p.replace(false))
+}
+
 /// A sequence as the waves read it: codes 0 to 3, with 4 just before the
 /// first base and just after the last, where the waves stop, as in FastGA's
 /// contig buffers. A tail follows: what FastGA's buffer holds past the
@@ -65,14 +80,27 @@ const PATH_M: u64 = (PATH_TOP << 1) - 1;
 /// tail when it does not know it yet. Reads past the tail, or before the
 /// first 4, give 4, and a read past the closing 4 that finds no tail is
 /// noted ([`Seq::read_past`]).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Seq {
     buf: Vec<u8>,
     len: i32,
-    past: std::cell::Cell<bool>,
+    past: std::sync::atomic::AtomicBool,
     /// reads past the closing 4 that found no tail, in tests
     #[cfg(test)]
-    pasts: std::cell::Cell<u32>,
+    pasts: std::sync::atomic::AtomicU32,
+}
+
+impl Clone for Seq {
+    fn clone(&self) -> Seq {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        Seq {
+            buf: self.buf.clone(),
+            len: self.len,
+            past: AtomicBool::new(self.past.load(Ordering::Relaxed)),
+            #[cfg(test)]
+            pasts: std::sync::atomic::AtomicU32::new(self.pasts.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl Seq {
@@ -114,21 +142,22 @@ impl Seq {
     /// [`Seq::clear_past`]: with no tail, whether the answer depended on
     /// what FastGA's buffer holds there (FG-22, FG-24).
     pub(crate) fn read_past(&self) -> bool {
-        self.past.get()
+        self.past.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn clear_past(&self) {
-        self.past.set(false);
+        self.past.store(false, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
-        self.pasts.set(0);
+        self.pasts.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Notes a read past the closing 4 that found no tail.
     #[inline]
     fn went_past(&self) {
-        self.past.set(true);
+        self.past.store(true, std::sync::atomic::Ordering::Relaxed);
+        CALL_PAST.with(|p| p.set(true));
         #[cfg(test)]
-        self.pasts.set(self.pasts.get() + 1);
+        self.pasts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn len(&self) -> i32 {
@@ -1429,7 +1458,14 @@ mod tests {
                 CENSUS.with(|c| *c.borrow_mut() = [0; BRANCHES]);
                 let p = local_alignment(w, &spec, &sa, &sb, acomp, low, hgh, anti, lbord, hbord);
                 SCALAR.with(|s| s.set(false));
-                (p, sa.read_past(), sb.read_past(), sa.pasts.get(), sb.pasts.get(), CENSUS.with(|c| *c.borrow()))
+                (
+                    p,
+                    sa.read_past(),
+                    sb.read_past(),
+                    sa.pasts.load(std::sync::atomic::Ordering::Relaxed),
+                    sb.pasts.load(std::sync::atomic::Ordering::Relaxed),
+                    CENSUS.with(|c| *c.borrow()),
+                )
             };
             let (v, s) = (go(&mut wv, false), go(&mut ws, true));
             pasts += (v.1 || v.2) as usize;

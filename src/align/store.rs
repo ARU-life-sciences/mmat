@@ -27,7 +27,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::{Error, Result};
 
 /// The temp files of a store: a bucket's blocks go to file `bucket % FILES`.
-const FILES: usize = 16;
+const FILES: usize = 64;
 
 /// What a store holds, and how a block of them is encoded.
 pub(crate) trait Record: Copy + Send + Default {
@@ -185,7 +185,7 @@ impl<R: Record> Store<R> {
             blocks: (0..buckets).map(|_| Mutex::new(Vec::new())).collect(),
             waiting: (0..buckets).map(|_| Mutex::default()).collect(),
             // what waits is outside the limit: at most half of it
-            chunk: (limit as usize / buckets.max(1) / 2).clamp(4 << 10, 64 << 10),
+            chunk: (limit as usize / buckets.max(1) / 2).clamp(4 << 10, 256 << 10),
             files: (0..FILES).map(|_| (OnceLock::new(), AtomicU64::new(0))).collect(),
             held: AtomicUsize::new(0),
             limit: limit as usize,
@@ -278,10 +278,18 @@ impl<R: Record> Store<R> {
     }
 
     /// Takes all of bucket `b`'s records (in no particular order).
+    #[allow(dead_code)]
     pub(crate) fn take(&self, b: usize) -> Result<Vec<R>> {
-        let mut v = Vec::with_capacity(self.len(b));
-        self.drain(b, |bytes, n| R::decode_block(bytes, n, &mut v))?;
+        let mut v = Vec::new();
+        self.take_into(b, &mut v)?;
         Ok(v)
+    }
+
+    /// Takes all of bucket `b`'s records into `v`, reusing its allocation.
+    pub(crate) fn take_into(&self, b: usize, v: &mut Vec<R>) -> Result<()> {
+        v.clear();
+        v.reserve(self.len(b));
+        self.drain(b, |bytes, n| R::decode_block(bytes, n, v))
     }
 
     /// Takes all of bucket `b`'s records, handing them to `each` a block
@@ -297,7 +305,7 @@ impl<R: Record> Store<R> {
 
     /// Takes bucket `b`'s blocks, handing each to `each` as its bytes and
     /// records.
-    fn drain(&self, b: usize, mut each: impl FnMut(&[u8], usize)) -> Result<()> {
+    pub(crate) fn drain(&self, b: usize, mut each: impl FnMut(&[u8], usize)) -> Result<()> {
         let chunks = std::mem::take(&mut *self.mem[b].lock().unwrap());
         let blocks = std::mem::take(&mut *self.blocks[b].lock().unwrap());
         let waiting = std::mem::take(&mut *self.waiting[b].lock().unwrap());
