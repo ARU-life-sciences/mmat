@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 
-use mmat::align::{AlignOptions, align_sam};
+use mmat::align::{AlignOptions, FastgaVersion, align_sam};
 use mmat::{Genome, sam};
 
 fn data(f: &str) -> PathBuf {
@@ -66,6 +66,7 @@ type Placed = (u64, u64, u64, u64, u16);
 
 fn opts(threads: usize) -> AlignOptions {
     let mut o = AlignOptions::default();
+    o.fastga = FastgaVersion::V1_2;
     o.threads = threads;
     o
 }
@@ -300,7 +301,9 @@ fn command_line_sam() {
         let pg: Vec<&str> = got.lines().filter(|l| l.starts_with("@PG")).collect();
         assert!(pg.len() == 1 && pg[0].starts_with("@PG\tID:mmat\tPN:mmat\tVN:"), "{pg:?}");
         let got: Vec<&str> = got.lines().filter(|l| !l.starts_with("@PG")).collect();
-        let want = sam_text(&ga, Some(&gb), &opts(2), eqx, seq);
+        let mut o15 = AlignOptions::default();
+        o15.threads = 2;
+        let want = sam_text(&ga, Some(&gb), &o15, eqx, seq);
         assert_eq!(got, want.lines().collect::<Vec<_>>(), "{args:?}");
     }
     let f = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mmat-align-{}.cram", std::process::id()));

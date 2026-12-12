@@ -1,50 +1,23 @@
 //! Genome alignment as [FastGA](https://github.com/thegenemyers/FASTGA)
-//! 1.2 makes it.
+//! 1.5.1 (or 1.2) makes it.
 //!
 //! [`align`] writes FastGA's PAF, with or without CIGARs (`-pafx`, `-pafm`,
-//! `-paf`), and [`align_psl`] its PSL (`-psl`): the same lines once sorted
-//! (FastGA's order depends on its threads, FG-12; mmat's is FastGA's at one
-//! thread). [`align_each`] hands over the same alignments, in the same
-//! order, as [`GenomeAlignment`]s; [`align_sam`] (and `align_cram`) writes
-//! them as SAM (or CRAM) records; [`counts`] gives the numbers FastGA's
-//! `-v` prints. FastGA builds
-//! an index of each genome on disk (GIXmake); mmat builds the same index in
-//! 4,096 parts by first 6 bases, kept in memory up to a limit (`--memory`) and
-//! beyond it in temp files, and sorts and merges a part at a time:
-//!
-//! 1. **Contigs.** Each sequence is split at every N; other letters that
-//!    are not a, c, g or t count as a.
-//! 2. **Index.** The 40-mers that start at a (12,8) closed syncmer, on
-//!    each strand, sorted; those seen `freq` (`-f`, 10) or more times are
-//!    dropped.
-//! 3. **Adaptive seeds.** Each forward 40-mer of the first genome takes the
-//!    longest prefix it shares with the second genome's 40-mers (at least
-//!    12 bases); if that prefix is seen fewer than `freq` times, every pair
-//!    of positions is a seed.
-//! 4. **Chains.** Seeds are put in bands of 64 diagonals and chained along
-//!    each pair of neighbouring bands, a chain ending where the next seed
-//!    starts 1,000 bases (`-s`) past it; a chain covering 85 bases (`-c`)
-//!    is a hit, where FastGA then looks for an alignment.
-//! 5. **Alignments.** Along each hit, a local alignment from every 128
-//!    anti-diagonals not yet passed (FastGA's waves, with its scoring for
-//!    the first genome's base composition); those of 50 bases or more with
-//!    at most 0.35 differences per base are kept (FastGA's real cut-offs,
-//!    not its documented 100 and 0.7).
-//! 6. **Duplicates.** Of the alignments of a contig pair and strand, those
-//!    with the same start or end as another, fused with another where both
-//!    pass the same point on a multiple of 100 bases of A, or boxed in by
-//!    another, are dropped.
-//! 7. **Paths**, for CIGARs and PSL. Each alignment keeps its trace (the
-//!    differences and B's bases in each 100 bases of A, two bytes each),
-//!    from which its path through the bases is found again between the
-//!    trace points and improved where gaps can move, as FastGA's ALNtoPAF
-//!    and ALNtoPSL find it.
+//! `-paf`) and `cs:Z:` difference strings (`-pafs`, `-pafS`), and [`align_psl`]
+//! its PSL (`-psl`): the same lines once sorted (FastGA's order depends on its
+//! threads, FG-12; mmat's is FastGA's at one thread). [`align_each`] hands over
+//! the same alignments, in the same order, as [`GenomeAlignment`]s; [`align_sam`]
+//! (and `align_cram`) writes them as SAM (or CRAM) records; [`counts`] gives the
+//! numbers FastGA's `-v` prints. FastGA builds an index of each genome on disk
+//! (GIXmake); mmat builds the same index in 4,096 parts by first 6 bases, kept
+//! in memory up to a limit (`--memory`) and beyond it in temp files, and sorts
+//! and merges a part at a time.
 
 mod chain;
 mod contig;
 mod dedup;
 mod hits;
 mod index;
+mod mask;
 mod paf;
 mod realign;
 mod seeds;
@@ -67,14 +40,31 @@ pub use seeds::SeedCounts;
 pub use to_sam::align_cram;
 pub use to_sam::align_sam;
 
-use crate::paf::CigarTag;
+use crate::paf::{CigarTag, CsTag};
 use crate::{Cigar, Error, Genome, Result, Span, par};
 use chain::{ChainParams, Frame, Placed};
 use contig::{Contig, contigs};
-use index::{Packing, scan_index, table};
+use index::{Packing, gixmake_ktot, scan_index, table};
+use mask::ContigMasks;
 use seeds::SelfRaw;
 use spec::Spec;
 use store::{Block, Store};
+
+/// Which FastGA release [`align`] matches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FastgaVersion {
+    /// FastGA 1.2: `(12,8)` syncmers under GIXmake 1.2's hash, 40-mers seen
+    /// `freq` or more times dropped from each genome's index before merging,
+    /// and rounded `dv:f:` values.
+    V1_2,
+    /// FastGA 1.5.1 (the default): GIXmake 1.5's `TMap` syncmers, all syncmer
+    /// 40-mers kept in the index and filtered by `freq` during the adaptive
+    /// seed merge, optional soft-masking (`-M` and/or BED interval masks),
+    /// and ALNtoPAF 1.5's truncated `dv:f:` and `cs:Z:` tags (`-pafs`/`-pafS`).
+    #[default]
+    V1_5,
+}
 
 /// Settings for aligning two genomes. Each is the FastGA option named.
 /// Start from the defaults, FastGA's, and set what differs (more settings
@@ -88,8 +78,8 @@ use store::{Block, Store};
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct AlignOptions {
-    /// Drop 40-mers seen this many times or more in a genome, and seeds
-    /// whose match is seen this many times or more (`-f`, 1 to 255).
+    /// Drop seeds whose match is seen this many times or more (`-f`; 1 or
+    /// more in FastGA 1.5, 1 to 255 in FastGA 1.2).
     pub freq: u32,
     /// A chain of seeds must cover this many bases of both genomes (`-c`).
     pub chain_min: u32,
@@ -112,6 +102,28 @@ pub struct AlignOptions {
     /// it as [`GenomeAlignment::cigar`]. [`CigarTag::None`], the default,
     /// leaves it out (`-paf`). [`align_psl`] finds it whatever this says.
     pub cigar: CigarTag,
+    /// Whether [`align`] writes a `cs:Z:` base-difference tag on each PAF
+    /// line ([`CsTag::Short`] for FastGA 1.5's `-pafs`, [`CsTag::Long`] for
+    /// `-pafS`).
+    pub cs: CsTag,
+    /// Soft-mask adaptive seeds using lower-case stretches in the input
+    /// sequences (FastGA 1.5's `-M` with implicit FASTA masks). When combined
+    /// with [`mask_a`](Self::mask_a) or [`mask_b`](Self::mask_b), the union
+    /// of lower-case stretches and BED intervals is masked.
+    pub soft_mask: bool,
+    /// External `.bed` (or `.bed.gz`) mask files for the first (query)
+    /// genome; intervals across multiple files (and lower-case stretches when
+    /// [`soft_mask`](Self::soft_mask) is set) are unioned.
+    pub mask_a: Vec<PathBuf>,
+    /// External `.bed` (or `.bed.gz`) mask files for the second (target)
+    /// genome.
+    pub mask_b: Vec<PathBuf>,
+    /// Which FastGA release to match (`FastgaVersion::V1_5` by default).
+    pub fastga: FastgaVersion,
+    /// Per-genome implicit FASTA lower-case mask flags used by `mmat compat
+    /// FastGA` when `#` is given for only one genome.
+    #[doc(hidden)]
+    pub implicit_mask: [bool; 2],
     /// For testing: a file for a line per hit and per local alignment, as
     /// the instrumented FastGA of `bench/fastga_calls.sh` writes them
     /// (`MMAT_CALLS` in the environment names one for the command).
@@ -128,6 +140,12 @@ impl Default for AlignOptions {
             memory: 0,
             temp_dir: None,
             cigar: CigarTag::None,
+            cs: CsTag::None,
+            soft_mask: false,
+            mask_a: Vec::new(),
+            mask_b: Vec::new(),
+            fastga: FastgaVersion::V1_5,
+            implicit_mask: [false, false],
             calls: None,
         }
     }
@@ -255,11 +273,18 @@ impl Counts {
         if self.index_b.is_none() {
             seeds = seeds.replace("per genome position", "per G1 position");
         }
+        let (ia, ib) = match opts.fastga {
+            FastgaVersion::V1_2 => (
+                self.index_a.fastga_lines(),
+                self.index_b.map(|b| b.fastga_lines()).unwrap_or_default(),
+            ),
+            FastgaVersion::V1_5 => (
+                self.index_a.fastga_lines_v15(),
+                self.index_b.map(|b| b.fastga_lines_v15()).unwrap_or_default(),
+            ),
+        };
         format!(
-            "{}{}{}  Total hits over {}bp = {}, {} aln's, {} non-redundant aln's of ave len {}\n",
-            self.index_a.fastga_lines(),
-            self.index_b.map(|b| b.fastga_lines()).unwrap_or_default(),
-            seeds,
+            "{ia}{ib}{seeds}  Total hits over {}bp = {}, {} aln's, {} non-redundant aln's of ave len {}\n",
             opts.chain_min,
             self.hits,
             self.alignments,
@@ -274,26 +299,36 @@ struct Side {
     contigs: Vec<Contig>,
     pack: Packing,
     longest: u64,
+    masks: Option<ContigMasks>,
     /// the positions of its index entries, by part
     parts: Store<u64>,
 }
 
 impl Side {
     /// Scans `g` for its index, keeping `limit` bytes of it in memory.
-    fn new(g: &Genome, threads: usize, limit: u64, dir: &std::path::Path) -> Result<Side> {
+    fn new(
+        g: &Genome,
+        threads: usize,
+        ver: FastgaVersion,
+        implicit_mask: bool,
+        bed_masks: &[PathBuf],
+        limit: u64,
+        dir: &std::path::Path,
+    ) -> Result<Side> {
         let contigs = contigs(g);
         let pack = Packing::new(&contigs)
             .filter(|_| contigs.len() < 1 << 28 && contigs.iter().all(|c| c.len < 1 << 32))
             .ok_or_else(|| Error::Invalid("too many contigs (2^28), or one of 4 Gb or more".into()))?;
+        let masks = ContigMasks::build(g, &contigs, implicit_mask, bed_masks)?;
         let longest = contigs.iter().map(|c| c.len).max().unwrap_or(0);
         let parts = Store::new("index", index::PARTS, limit, dir);
-        scan_index(g, &contigs, pack, threads, &parts)?;
-        Ok(Side { contigs, pack, longest, parts })
+        scan_index(g, &contigs, pack, threads, ver, &parts)?;
+        Ok(Side { contigs, pack, longest, masks, parts })
     }
 
-    /// The index entries of a part, unsorted.
-    fn part(&self, g: &Genome, part: usize) -> Result<Vec<u128>> {
-        index::entries(g, &self.contigs, self.pack, &self.parts, part)
+    /// The index entries of a part, unsorted, into `out`.
+    fn part_into(&self, g: &Genome, part: usize, threads: usize, out: &mut Vec<u128>) -> Result<()> {
+        index::entries_into(g, &self.contigs, self.pack, self.masks.as_ref(), &self.parts, part, threads, out)
     }
 }
 
@@ -401,27 +436,39 @@ pub(crate) enum Out<'o> {
 
 /// The counts, and the alignments as `out` asks.
 pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out) -> Result<(Counts, Diag)> {
-    if !(1..=255).contains(&opts.freq) {
-        return Err(Error::Invalid(format!("the seed frequency cutoff must be 1 to 255, not {}", opts.freq)));
+    match opts.fastga {
+        FastgaVersion::V1_2 if !(1..=255).contains(&opts.freq) => {
+            return Err(Error::Invalid(format!("the seed frequency cutoff must be 1 to 255, not {}", opts.freq)));
+        }
+        FastgaVersion::V1_5 if opts.freq == 0 => {
+            return Err(Error::Invalid("the seed frequency cutoff must be at least 1, not 0".into()));
+        }
+        _ => {}
     }
+    if b.is_none() && !opts.mask_b.is_empty() {
+        return Err(Error::Invalid("mask_b cannot be set when aligning a genome with itself (use mask_a)".into()));
+    }
+    let ver = opts.fastga;
     let threads = par::resolve(opts.threads);
     let mut clock = Clock::new();
     let bases = a.total_len() + b.map_or(0, |b| b.total_len());
-    // memory for the index and seeds: half for the index's positions while
-    // the genomes are scanned, then half for seeds (the rest of the index
-    // going) and half for the parts being sorted and merged, then all for
-    // the seeds being chained
-    let budget = if opts.memory > 0 { opts.memory } else { (bases / 4).max(256 << 20) };
+    let pair_bases = a.total_len() + b.unwrap_or(a).total_len();
+    let budget = if opts.memory > 0 {
+        opts.memory
+    } else {
+        (pair_bases / 4).max((threads.min(32) as u64).saturating_mul(24 << 20)).max(256 << 20)
+    };
     let half = budget / 2;
     let dir = opts.temp_dir.clone().unwrap_or_else(std::env::temp_dir);
-    // each genome's share of the index's half, by size
     let share = |g: &Genome| (half as u128 * g.total_len() as u128 / bases.max(1) as u128) as u64;
-    let sa = Side::new(a, threads, share(a), &dir)?;
+    let imp_a = opts.soft_mask || opts.implicit_mask[0];
+    let imp_b = opts.soft_mask || opts.implicit_mask[1];
+    let sa = Side::new(a, threads, ver, imp_a, &opts.mask_a, share(a), &dir)?;
     let sb = match b {
-        Some(b) => Some(Side::new(b, threads, share(b), &dir)?),
+        Some(b) => Some(Side::new(b, threads, ver, imp_b, &opts.mask_b, share(b), &dir)?),
         None => None,
     };
-    // the scan's blocks are freed, but glibc keeps them
+    let use_mask = opts.soft_mask || sa.masks.is_some() || sb.as_ref().is_some_and(|s| s.masks.is_some());
     trim();
     clock.lap("index scan");
     let other = sb.as_ref().unwrap_or(&sa);
@@ -458,14 +505,14 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     // with itself, each thread's counts (one per part cost 0.8 s on any
     // genome: 4,096 parts of 1.5 MB to clear and add up)
     let raws: Vec<Mutex<SelfRaw>> = if sb.is_none() { (0..threads).map(|_| Mutex::new(SelfRaw::new())).collect() } else { Vec::new() };
-    // each part on one thread, as many at once as half the budget holds
-    // (as index entries of 16 bytes)
-    let sizes: Vec<(usize, u64)> = (0..index::PARTS)
-        .map(|p| (p, 16 * (sa.parts.len(p) + sb.as_ref().map_or(0, |s| s.parts.len(p))) as u64))
+    // each part on one thread when small enough to keep every thread busy
+    // within half the budget, and cooperatively across all threads along
+    // 12-mer prefix panels when oversized or repeat-heavy
+    let part_lens: Vec<usize> = (0..index::PARTS)
+        .map(|p| sa.parts.len(p) + sb.as_ref().map_or(0, |s| s.parts.len(p)))
         .collect();
+    let sizes: Vec<(usize, u64)> = part_lens.iter().enumerate().map(|(p, &k)| (p, 16 * k as u64)).collect();
     if clock.on {
-        // how unevenly the index falls into parts: a part bigger than a
-        // thread's share of the limit keeps others from running beside it
         let mut by = sizes.iter().map(|x| x.1).collect::<Vec<_>>();
         by.sort_unstable_by(|x, y| y.cmp(x));
         let over: Vec<u64> = by.iter().copied().filter(|&x| x * threads as u64 > half).collect();
@@ -480,60 +527,175 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             mb(by.iter().sum())
         );
     }
+    let mut big_parts = Vec::new();
+    let mut small_sizes = Vec::new();
+    for &(p, sz) in &sizes {
+        if sz == 0 {
+            continue;
+        }
+        if threads > 1
+            && part_lens[p] >= 65_536
+            && (sz.saturating_mul(threads as u64) > half || part_lens[p] >= 2_097_152)
+        {
+            big_parts.push((p, sz));
+        } else {
+            small_sizes.push((p, sz));
+        }
+    }
+    big_parts.sort_by_key(|&(p, sz)| (std::cmp::Reverse(sz), p));
     let mut spent = [Duration::ZERO; 3];
-    par::sized(
-        threads,
-        sizes,
-        half,
-        |slot, part| {
-            let mut out = Part::default();
+    if !big_parts.is_empty() {
+        let (mut ka, mut kb) = (Vec::new(), Vec::new());
+        for (part, _) in big_parts {
             let t = Instant::now();
-            let mut ka = sa.part(a, part)?;
-            let mut kb = match (&sb, b) {
-                (Some(s), Some(b)) => s.part(b, part)?,
-                _ => Vec::new(),
-            };
-            out.spent[0] = t.elapsed();
-            let t = Instant::now();
-            let mut seeds = pending[slot].lock().unwrap();
-            let mut failed = None;
-            let ta = table(&mut ka, opts.freq, &mut out.index_a);
-            let tb = sb.is_some().then(|| table(&mut kb, opts.freq, &mut out.index_b));
-            out.spent[1] = t.elapsed();
-            let t = Instant::now();
-            let mut put = |x: u64, y: u64, len: u32| {
-                let (comp, s) = frame.place(x, y, len);
-                let bi = bucket(comp, s);
-                seeds[bi].push(s);
-                if seeds[bi].len() >= FLUSH
-                    && let Err(e) = store.put(bi, &mut seeds[bi])
-                {
-                    failed.get_or_insert(e);
-                }
-            };
-            if let Some(tb) = &tb {
-                seeds::merge(&ta, tb, opts.freq, &mut out.counts, &mut put);
+            sa.part_into(a, part, threads, &mut ka)?;
+            if let (Some(s), Some(b)) = (&sb, b) {
+                s.part_into(b, part, threads, &mut kb)?;
             } else {
-                seeds::merge_self(&ta, opts.freq, &mut raws[slot].lock().unwrap(), &mut put);
+                kb.clear();
             }
-            if let Some(e) = failed {
-                return Err(e);
+            spent[0] += t.elapsed();
+            let t = Instant::now();
+            let (mut ia, mut ib) = (IndexCounts::default(), IndexCounts::default());
+            let ta = table(part, &mut ka, opts.freq, ver, threads, &mut ia);
+            let tb = sb.is_some().then(|| table(part, &mut kb, opts.freq, ver, threads, &mut ib));
+            n.index_a.add(&ia);
+            if let Some(dst) = &mut n.index_b {
+                dst.add(&ib);
             }
-            out.spent[2] = t.elapsed();
-            Ok(out)
-        },
-        |p: Part| {
-            for (x, y) in spent.iter_mut().zip(p.spent) {
-                *x += y;
+            spent[1] += t.elapsed();
+            let pans = seeds::panels(&ta, threads * 4);
+            if !pans.is_empty() {
+                let next_r = std::sync::atomic::AtomicUsize::new(0);
+                let workers = threads.min(pans.len());
+                let sub_out: Mutex<Vec<(SeedCounts, Duration)>> = Mutex::new(Vec::with_capacity(workers));
+                let sub_err: Mutex<Option<Error>> = Mutex::new(None);
+                std::thread::scope(|sc| {
+                    for slot in 0..workers {
+                        let (pans, ta, tb, pending, raws, store, sub_out, sub_err, next_r) =
+                            (&pans, &ta, &tb, &pending, &raws, &store, &sub_out, &sub_err, &next_r);
+                        sc.spawn(move || {
+                            let tm = Instant::now();
+                            let mut seeds = pending[slot].lock().unwrap();
+                            let mut raw_opt = raws.get(slot).map(|m| m.lock().unwrap());
+                            let mut lc = SeedCounts::default();
+                            let mut failed = None;
+                            loop {
+                                if sub_err.lock().unwrap().is_some() {
+                                    return;
+                                }
+                                let idx = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(rng) = pans.get(idx).cloned() else { break };
+                                let mut put = |x: u64, y: u64, len: u32| {
+                                    let (comp, s) = frame.place(x, y, len);
+                                    let bi = bucket(comp, s);
+                                    seeds[bi].push(s);
+                                    if seeds[bi].len() >= FLUSH
+                                        && let Err(e) = store.put(bi, &mut seeds[bi])
+                                    {
+                                        failed.get_or_insert(e);
+                                    }
+                                };
+                                if let Some(tb) = tb {
+                                    seeds::merge_range(ta, rng, tb, opts.freq, use_mask, ver, &mut lc, &mut put);
+                                } else {
+                                    seeds::merge_self_range(
+                                        ta,
+                                        rng,
+                                        opts.freq,
+                                        use_mask,
+                                        ver,
+                                        raw_opt.as_deref_mut().unwrap(),
+                                        &mut put,
+                                    );
+                                }
+                                if let Some(e) = failed.take() {
+                                    sub_err.lock().unwrap().get_or_insert(e);
+                                    return;
+                                }
+                            }
+                            sub_out.lock().unwrap().push((lc, tm.elapsed()));
+                        });
+                    }
+                });
+                if let Some(e) = sub_err.into_inner().unwrap() {
+                    return Err(e);
+                }
+                for (lc, dur) in sub_out.into_inner().unwrap() {
+                    n.seeds.add(&lc);
+                    spent[2] += dur;
+                }
             }
-            n.index_a.add(&p.index_a);
-            if let Some(ib) = &mut n.index_b {
-                ib.add(&p.index_b);
-            }
-            n.seeds.add(&p.counts);
-            Ok(())
-        },
-    )?;
+        }
+    }
+    if !small_sizes.is_empty() {
+        let scratch: Vec<Mutex<(Vec<u128>, Vec<u128>)>> =
+            (0..threads.max(1)).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();
+        par::sized(
+            threads,
+            small_sizes,
+            half,
+            |slot, part| {
+                let mut out = Part::default();
+                let mut bufs = scratch[slot].lock().unwrap();
+                let (ka, kb) = &mut *bufs;
+                let t = Instant::now();
+                sa.part_into(a, part, 1, ka)?;
+                if let (Some(s), Some(b)) = (&sb, b) {
+                    s.part_into(b, part, 1, kb)?;
+                } else {
+                    kb.clear();
+                }
+                out.spent[0] = t.elapsed();
+                let t = Instant::now();
+                let ta = table(part, ka, opts.freq, ver, 1, &mut out.index_a);
+                let tb = sb.is_some().then(|| table(part, kb, opts.freq, ver, 1, &mut out.index_b));
+                out.spent[1] = t.elapsed();
+                let t = Instant::now();
+                let mut seeds = pending[slot].lock().unwrap();
+                let mut failed = None;
+                let mut put = |x: u64, y: u64, len: u32| {
+                    let (comp, s) = frame.place(x, y, len);
+                    let bi = bucket(comp, s);
+                    seeds[bi].push(s);
+                    if seeds[bi].len() >= FLUSH
+                        && let Err(e) = store.put(bi, &mut seeds[bi])
+                    {
+                        failed.get_or_insert(e);
+                    }
+                };
+                if let Some(tb) = &tb {
+                    seeds::merge_range(&ta, 0..ta.len(), tb, opts.freq, use_mask, ver, &mut out.counts, &mut put);
+                } else {
+                    seeds::merge_self_range(
+                        &ta,
+                        0..ta.len(),
+                        opts.freq,
+                        use_mask,
+                        ver,
+                        &mut raws[slot].lock().unwrap(),
+                        &mut put,
+                    );
+                }
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                out.spent[2] = t.elapsed();
+                Ok(out)
+            },
+            |p: Part| {
+                for (x, y) in spent.iter_mut().zip(p.spent) {
+                    *x += y;
+                }
+                n.index_a.add(&p.index_a);
+                if let Some(ib) = &mut n.index_b {
+                    ib.add(&p.index_b);
+                }
+                n.seeds.add(&p.counts);
+                Ok(())
+            },
+        )?;
+    }
     for p in pending {
         for (bi, mut s) in p.into_inner().unwrap().into_iter().enumerate() {
             store.put(bi, &mut s)?;
@@ -565,6 +727,13 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     if selfish {
         n.seeds = raw.counts(threads);
     }
+    n.index_a.ktot = gixmake_ktot(&ca, threads);
+    if let (Some(ib), Some(cb)) = (&mut n.index_b, &cb) {
+        ib.ktot = gixmake_ktot(cb, threads);
+    }
+    if ver == FastgaVersion::V1_5 {
+        n.seeds.positions = ca.iter().map(|c| c.len).sum();
+    }
     diag.seeds_spilled = store.spilled();
 
     // the buckets, as many at once as the budget holds: the index is gone
@@ -589,7 +758,8 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     let logging = calls.is_some();
     let mut events = dedup::Events::default();
     let mut found: Vec<hits::Aln> = Vec::new();
-    let paths = matches!(out, Out::Psl(_)) || (opts.cigar != CigarTag::None && !matches!(out, Out::Counts));
+    let paths = matches!(out, Out::Psl(_))
+        || ((opts.cigar != CigarTag::None || opts.cs != CsTag::None) && !matches!(out, Out::Counts));
     let keep = match out {
         Out::Counts => hits::Keep::Count,
         _ if paths => hits::Keep::Traces,
@@ -597,7 +767,6 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     };
     // the searches' lists of traces, which the alignments point into
     let mut lists: Vec<Vec<u8>> = Vec::new();
-    let sizes = (0..2 * nb).map(|bi| (bi, store.len(bi) as u64 * std::mem::size_of::<Placed>() as u64)).collect();
     let timing = clock.on;
     let mut buckets: Vec<BucketTime> = Vec::new();
     let mut pair_times: Vec<PairTime> = Vec::new();
@@ -609,107 +778,459 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     // 4s and up to 1 kB of tail), from the start: grown as contigs came,
     // a buffer could reach twice that (napi's 16 were 357 MB, not 242)
     let cap = a_max.max(b_max) as usize + 2048;
-    let spare: Vec<Mutex<Vec<Vec<u8>>>> =
-        (0..threads.max(1)).map(|_| Mutex::new(vec![Vec::with_capacity(cap), Vec::with_capacity(cap)])).collect();
-    par::sized(
-        threads,
-        sizes,
-        budget,
-        |thread, bi| {
-            let t0 = Instant::now();
-            let mut s = store.take(bi)?;
-            let take = t0.elapsed();
-            s.sort_unstable();
-            let sort = t0.elapsed() - take;
-            // the pairs in FastGA's order: A's contigs longest first, and
-            // for each, B's
-            let mut pairs = chain::pairs(&s);
-            let key = |r: &Range<usize>| {
-                let x = s[r.start];
-                (rank_a[chain::a_ctg(x) as usize], rank_b[chain::b_ctg(x) as usize])
+    let spec_mode = selfish || threads > 1;
+    let workers: Vec<Mutex<hits::Searcher<'_>>> = (0..threads.max(1))
+        .map(|_| {
+            let mem = vec![Vec::with_capacity(cap), Vec::with_capacity(cap)];
+            Mutex::new(hits::Searcher::new(&g, &spec, keep, logging, spec_mode).with_spare(mem))
+        })
+        .collect();
+    let mut rem_buckets: std::collections::VecDeque<(usize, u64)> = {
+        let mut v: Vec<(usize, u64)> = (0..2 * nb)
+            .filter_map(|bi| {
+                let len = store.len(bi);
+                (len > 0).then_some((bi, len as u64 * std::mem::size_of::<Placed>() as u64))
+            })
+            .collect();
+        v.sort_by_key(|&(bi, sz)| (std::cmp::Reverse(sz), bi));
+        v.into()
+    };
+    let mut seed_pool: Vec<Vec<Placed>> = Vec::new();
+    let mut pool_bytes = 0u64;
+
+    struct HeavyPair {
+        b_idx: usize,
+        comp: bool,
+        actg: u32,
+        bctg: u32,
+        r: Range<usize>,
+    }
+    struct PairGroup {
+        b_idx: usize,
+        comp: bool,
+        seeds: u64,
+        pairs: Range<usize>,
+    }
+
+    while !rem_buckets.is_empty() {
+        let wave_t0 = Instant::now();
+        let wave_start = wave_t0.duration_since(chains_start).as_secs_f64();
+        let mut batch_ids = Vec::new();
+        let mut used = 0u64;
+        while batch_ids.len() < threads.max(1) {
+            let fits = |s: u64| used == 0 || used + s <= budget;
+            let pick = match (rem_buckets.front(), rem_buckets.back()) {
+                (None, _) => None,
+                (Some(&(bi, s)), _) if fits(s) => rem_buckets.pop_front().map(|_| (bi, s)),
+                (_, Some(&(bi, s))) if fits(s) => rem_buckets.pop_back().map(|_| (bi, s)),
+                _ => None,
             };
-            pairs.sort_by_key(key);
-            let mem = std::mem::take(&mut *spare[thread].lock().unwrap());
-            let mut w = hits::Searcher::new(&g, &spec, keep, logging, selfish).with_spare(mem);
-            let comp = bi >= nb;
-            let mut times = Vec::new();
-            let npairs = pairs.len();
-            for r in pairs {
-                let x = s[r.start];
-                let (actg, bctg) = (chain::a_ctg(x), chain::b_ctg(x));
-                let before = (w.hits, w.steps, w.kept);
-                let t = timing.then(Instant::now);
-                w.pair(actg, bctg, comp, &s[r.clone()], &p);
-                if let Some(t) = t {
-                    times.push(PairTime {
-                        secs: t.elapsed().as_secs_f64(),
-                        actg,
-                        bctg,
-                        comp,
-                        seeds: r.len() as u64,
-                        hits: w.hits - before.0,
-                        steps: w.steps - before.1,
-                        kept: w.kept - before.2,
+            let Some((bi, s)) = pick else { break };
+            used += s;
+            batch_ids.push((bi, s));
+        }
+        let k = batch_ids.len();
+        // Pop largest recycled capacities first to match descending buckets at the front of `batch_ids`.
+        seed_pool.sort_by_key(|v| v.capacity());
+        let mut wave_seeds: Vec<Vec<Placed>> = (0..k)
+            .map(|_| {
+                if let Some(v) = seed_pool.pop() {
+                    pool_bytes = pool_bytes.saturating_sub((v.capacity() * std::mem::size_of::<Placed>()) as u64);
+                    v
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let total_bytes: u64 = batch_ids.iter().map(|x| x.1).sum::<u64>().max(1);
+        let free_threads = threads.saturating_sub(k);
+        let shares: Vec<usize> = batch_ids
+            .iter()
+            .map(|&(_, sz)| 1 + ((free_threads as u128 * sz as u128) / total_bytes as u128) as usize)
+            .collect();
+        let mut wave_pairs: Vec<Vec<Range<usize>>> = (0..k).map(|_| Vec::new()).collect();
+        let mut take_s = vec![0.0f64; k];
+        let mut sort_s = vec![0.0f64; k];
+        let load_err: Mutex<Option<Error>> = Mutex::new(None);
+        std::thread::scope(|sc| {
+            for (((&(bi, _), &th), s), (ps, (ts, ss))) in batch_ids
+                .iter()
+                .zip(&shares)
+                .zip(&mut wave_seeds)
+                .zip(wave_pairs.iter_mut().zip(take_s.iter_mut().zip(sort_s.iter_mut())))
+            {
+                let (store, rank_a, rank_b, load_err) = (&store, &rank_a, &rank_b, &load_err);
+                sc.spawn(move || {
+                    let t0 = Instant::now();
+                    if let Err(e) = store.take_into(bi, s) {
+                        load_err.lock().unwrap().get_or_insert(e);
+                        return;
+                    }
+                    let td = t0.elapsed();
+                    *ts = td.as_secs_f64();
+                    par::sort_unstable(s, th.max(1));
+                    *ss = (t0.elapsed() - td).as_secs_f64();
+                    let mut prs = chain::pairs(s);
+                    prs.sort_by_key(|r| {
+                        let x = s[r.start];
+                        (rank_a[chain::a_ctg(x) as usize], rank_b[chain::b_ctg(x) as usize])
                     });
+                    *ps = prs;
+                });
+            }
+        });
+        if let Some(e) = load_err.into_inner().unwrap() {
+            return Err(e);
+        }
+
+        let wave_nseeds: usize = wave_seeds.iter().map(|s| s.len()).sum();
+        let total_pairs: usize = wave_pairs.iter().map(|v| v.len()).sum();
+        let split_min = (wave_nseeds / threads.max(1)).max(32_768);
+        let mut actg_runs = 0usize;
+        for (b_idx, prs) in wave_pairs.iter().enumerate() {
+            let s = &wave_seeds[b_idx];
+            let mut prev_a = u32::MAX;
+            for r in prs {
+                if r.len() >= split_min {
+                    continue;
+                }
+                let a_id = chain::a_ctg(s[r.start]);
+                if a_id != prev_a {
+                    actg_runs += 1;
+                    prev_a = a_id;
                 }
             }
-            *spare[thread].lock().unwrap() = w.take_spare();
-            let nseeds = s.len();
-            drop(s);
-            trim();
-            let bt = BucketTime {
-                unpacked: w.unpacked,
-                bucket: bi,
-                seeds: nseeds as u64,
-                pairs: npairs,
-                take: take.as_secs_f64(),
-                sort: sort.as_secs_f64(),
-                secs: t0.elapsed().as_secs_f64(),
-                start: t0.duration_since(chains_start).as_secs_f64(),
-            };
-            Ok((w, bt, times))
-        },
-        |(mut w, bt, times): (hits::Searcher, BucketTime, Vec<PairTime>)| {
+        }
+        let max_group_pairs = if threads <= 1 || actg_runs >= threads * 3 {
+            usize::MAX
+        } else {
+            (total_pairs / (threads * 4).max(1)).clamp(1, 32)
+        };
+        let mut heavy = Vec::new();
+        let mut flat_norm: Vec<Range<usize>> = Vec::new();
+        let mut groups = Vec::new();
+        for (b_idx, (&(bi, _), prs)) in batch_ids.iter().zip(&wave_pairs).enumerate() {
+            let comp = bi >= nb;
+            let s = &wave_seeds[b_idx];
+            let mut g_start = flat_norm.len();
+            let mut g_actg = u32::MAX;
+            let mut g_seeds = 0u64;
+            for r in prs {
+                let x = s[r.start];
+                let (actg, bctg) = (chain::a_ctg(x), chain::b_ctg(x));
+                if threads > 1 && r.len() >= split_min {
+                    heavy.push(HeavyPair { b_idx, comp, actg, bctg, r: r.clone() });
+                    continue;
+                }
+                if flat_norm.len() > g_start && (actg != g_actg || flat_norm.len() - g_start >= max_group_pairs) {
+                    groups.push(PairGroup { b_idx, comp, seeds: g_seeds, pairs: g_start..flat_norm.len() });
+                    g_start = flat_norm.len();
+                    g_seeds = 0;
+                }
+                g_actg = actg;
+                g_seeds += r.len() as u64;
+                flat_norm.push(r.clone());
+            }
+            if flat_norm.len() > g_start {
+                groups.push(PairGroup { b_idx, comp, seeds: g_seeds, pairs: g_start..flat_norm.len() });
+            }
+        }
+        if threads > 1 {
+            heavy.sort_by_key(|h| std::cmp::Reverse(h.r.len()));
+            groups.sort_by_key(|g| std::cmp::Reverse(g.seeds));
+        }
+
+        let mut busy_align = 0.0f64;
+        let pair_times_mu = Mutex::new(Vec::new());
+        let sub_cap = threads.max(1);
+        for sub in heavy.chunks(sub_cap) {
+            let built: Mutex<Vec<(usize, hits::SplitPair<'_>, Instant, u64)>> = Mutex::new(Vec::new());
+            let sub_busy = Mutex::new(0.0f64);
+            std::thread::scope(|sc| {
+                for (slot, hp) in sub.iter().enumerate() {
+                    let (workers, wave_seeds, g, built, pair_times_mu, sub_busy) =
+                        (&workers, &wave_seeds, &g, &built, &pair_times_mu, &sub_busy);
+                    sc.spawn(move || {
+                        let pt0 = Instant::now();
+                        let s_slice = &wave_seeds[hp.b_idx][hp.r.clone()];
+                        let mut w = workers[slot].lock().unwrap();
+                        let sp = hits::SplitPair::try_new(g, hp.actg, hp.bctg, hp.comp, s_slice, &p, threads * 8, || {
+                            let mut bufs = w.take_spare();
+                            (bufs.pop().unwrap_or_default(), bufs.pop().unwrap_or_default())
+                        });
+                        match sp {
+                            Some(sp) => built.lock().unwrap().push((slot, sp, pt0, s_slice.len() as u64)),
+                            None => {
+                                let before = (w.hits, w.steps, w.kept);
+                                w.pair(hp.actg, hp.bctg, hp.comp, s_slice, &p);
+                                let el = pt0.elapsed().as_secs_f64();
+                                *sub_busy.lock().unwrap() += el;
+                                if timing {
+                                    pair_times_mu.lock().unwrap().push(PairTime {
+                                        secs: el,
+                                        actg: hp.actg,
+                                        bctg: hp.bctg,
+                                        comp: hp.comp,
+                                        seeds: s_slice.len() as u64,
+                                        hits: w.hits - before.0,
+                                        steps: w.steps - before.1,
+                                        kept: w.kept - before.2,
+                                    });
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            busy_align += *sub_busy.lock().unwrap();
+            let mut active = built.into_inner().unwrap();
+            active.sort_by_key(|x| x.0);
+            if !active.is_empty() {
+                let mut flat_tasks = Vec::new();
+                for (si, (_, sp, _, _)) in active.iter().enumerate() {
+                    for (slot, tr) in sp.tasks() {
+                        flat_tasks.push((si, *slot, tr.clone()));
+                    }
+                }
+                let next_t = std::sync::atomic::AtomicUsize::new(0);
+                let chunk_busy = Mutex::new(0.0f64);
+                std::thread::scope(|sc| {
+                    for w_mu in workers.iter().take(threads.min(flat_tasks.len())) {
+                        let (active, flat_tasks, next_t, g, spec, chunk_busy) =
+                            (&active, &flat_tasks, &next_t, &g, &spec, &chunk_busy);
+                        sc.spawn(move || {
+                            let tt0 = Instant::now();
+                            let mut w = w_mu.lock().unwrap();
+                            loop {
+                                let idx = next_t.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some((si, slot, tr)) = flat_tasks.get(idx).cloned() else { break };
+                                active[si].1.run_chunk(w.work_mut(), g, spec, slot, tr, logging);
+                            }
+                            *chunk_busy.lock().unwrap() += tt0.elapsed().as_secs_f64();
+                        });
+                    }
+                });
+                let fin_busy = Mutex::new(0.0f64);
+                std::thread::scope(|sc| {
+                    for (slot, sp, pt0, n_s) in active {
+                        let (workers, g, spec, pair_times_mu, fin_busy) =
+                            (&workers, &g, &spec, &pair_times_mu, &fin_busy);
+                        sc.spawn(move || {
+                            let ft0 = Instant::now();
+                            let mut w = workers[slot].lock().unwrap();
+                            let (actg, bctg, comp) = (sp.actg, sp.bctg, sp.comp);
+                            let before = (w.hits, w.steps, w.kept);
+                            let (ba, bb) = sp.finish(&mut w, g, spec, logging);
+                            w.put_spare(ba, bb);
+                            *fin_busy.lock().unwrap() += ft0.elapsed().as_secs_f64();
+                            if timing {
+                                pair_times_mu.lock().unwrap().push(PairTime {
+                                    secs: pt0.elapsed().as_secs_f64(),
+                                    actg,
+                                    bctg,
+                                    comp,
+                                    seeds: n_s,
+                                    hits: w.hits - before.0,
+                                    steps: w.steps - before.1,
+                                    kept: w.kept - before.2,
+                                });
+                            }
+                        });
+                    }
+                });
+                busy_align += *chunk_busy.lock().unwrap() + *fin_busy.lock().unwrap();
+            }
+        }
+
+        if !groups.is_empty() {
+            if threads <= 1 {
+                let tt0 = Instant::now();
+                let mut w = workers[0].lock().unwrap();
+                let mut cur_b = usize::MAX;
+                for grp in &groups {
+                    if !spec_mode && grp.b_idx != cur_b {
+                        cur_b = grp.b_idx;
+                        w.reset_bucket();
+                    }
+                    let s = &wave_seeds[grp.b_idx];
+                    for r in &flat_norm[grp.pairs.clone()] {
+                        let x = s[r.start];
+                        let (actg, bctg) = (chain::a_ctg(x), chain::b_ctg(x));
+                        let before = (w.hits, w.steps, w.kept);
+                        let t = timing.then(Instant::now);
+                        w.pair(actg, bctg, grp.comp, &s[r.clone()], &p);
+                        if let Some(t) = t {
+                            pair_times_mu.lock().unwrap().push(PairTime {
+                                secs: t.elapsed().as_secs_f64(),
+                                actg,
+                                bctg,
+                                comp: grp.comp,
+                                seeds: r.len() as u64,
+                                hits: w.hits - before.0,
+                                steps: w.steps - before.1,
+                                kept: w.kept - before.2,
+                            });
+                        }
+                    }
+                }
+                busy_align += tt0.elapsed().as_secs_f64();
+            } else {
+                let next_g = std::sync::atomic::AtomicUsize::new(0);
+                let grp_busy = Mutex::new(0.0f64);
+                std::thread::scope(|sc| {
+                    for w_mu in workers.iter().take(threads.min(groups.len())) {
+                        let (groups, flat_norm, wave_seeds, next_g, grp_busy, pair_times_mu) =
+                            (&groups, &flat_norm, &wave_seeds, &next_g, &grp_busy, &pair_times_mu);
+                        sc.spawn(move || {
+                            let tt0 = Instant::now();
+                            let mut w = w_mu.lock().unwrap();
+                            let mut local_pt = Vec::new();
+                            loop {
+                                let gi = next_g.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(grp) = groups.get(gi) else { break };
+                                let s = &wave_seeds[grp.b_idx];
+                                for r in &flat_norm[grp.pairs.clone()] {
+                                    let x = s[r.start];
+                                    let (actg, bctg) = (chain::a_ctg(x), chain::b_ctg(x));
+                                    let before = (w.hits, w.steps, w.kept);
+                                    let t = timing.then(Instant::now);
+                                    w.pair(actg, bctg, grp.comp, &s[r.clone()], &p);
+                                    if let Some(t) = t {
+                                        local_pt.push(PairTime {
+                                            secs: t.elapsed().as_secs_f64(),
+                                            actg,
+                                            bctg,
+                                            comp: grp.comp,
+                                            seeds: r.len() as u64,
+                                            hits: w.hits - before.0,
+                                            steps: w.steps - before.1,
+                                            kept: w.kept - before.2,
+                                        });
+                                    }
+                                }
+                            }
+                            *grp_busy.lock().unwrap() += tt0.elapsed().as_secs_f64();
+                            if !local_pt.is_empty() {
+                                pair_times_mu.lock().unwrap().extend(local_pt);
+                            }
+                        });
+                    }
+                });
+                busy_align += *grp_busy.lock().unwrap();
+            }
+        }
+
+        let mut wave_unpacked = 0u64;
+        for w_mu in &workers {
+            let mut w = w_mu.lock().unwrap();
             outs.append(&mut w.pairs);
             take_alns(&mut found, &mut lists, &mut w);
-            n.hits += w.hits;
-            n.alignments += w.kept;
-            n.non_redundant += w.live;
-            n.non_redundant_bases += w.cover;
-            events.add(&w.events);
-            if let (Some(f), Some(log)) = (&mut calls, w.log) {
-                f.write_all(&log)?;
+            n.hits += std::mem::take(&mut w.hits);
+            n.alignments += std::mem::take(&mut w.kept);
+            n.non_redundant += std::mem::take(&mut w.live);
+            n.non_redundant_bases += std::mem::take(&mut w.cover);
+            let _ = std::mem::take(&mut w.steps);
+            wave_unpacked += std::mem::take(&mut w.unpacked);
+            events.add(&std::mem::take(&mut w.events));
+            if let (Some(f), Some(log)) = (&mut calls, &mut w.log)
+                && !log.is_empty()
+            {
+                f.write_all(log)?;
+                log.clear();
             }
-            if timing {
-                buckets.push(bt);
-                pair_times.extend(times);
+        }
+        if timing {
+            pair_times.extend(pair_times_mu.into_inner().unwrap());
+            let wave_nseeds: usize = wave_seeds.iter().map(|s| s.len()).sum();
+            for (j, &(bi, _)) in batch_ids.iter().enumerate() {
+                let ns = wave_seeds[j].len();
+                let frac = if wave_nseeds > 0 { ns as f64 / wave_nseeds as f64 } else { 1.0 / k as f64 };
+                buckets.push(BucketTime {
+                    unpacked: if j == 0 { wave_unpacked } else { 0 },
+                    bucket: bi,
+                    seeds: ns as u64,
+                    pairs: wave_pairs[j].len(),
+                    take: take_s[j],
+                    sort: sort_s[j],
+                    secs: take_s[j] + sort_s[j] * shares[j] as f64 + busy_align * frac,
+                    start: wave_start,
+                });
             }
-            Ok(())
-        },
-    )?;
+        }
+        if !rem_buckets.is_empty() {
+            let max_keep_bytes = rem_buckets.front().map_or(0, |&(_, sz)| (sz * 2).max(16 << 20));
+            let pool_limit = half.max(max_keep_bytes);
+            wave_seeds.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+            let mut dropped_big = false;
+            for mut s in wave_seeds {
+                s.clear();
+                let cap_bytes = (s.capacity() * std::mem::size_of::<Placed>()) as u64;
+                if cap_bytes > 0
+                    && cap_bytes <= max_keep_bytes
+                    && seed_pool.len() < threads
+                    && pool_bytes + cap_bytes <= pool_limit
+                {
+                    pool_bytes += cap_bytes;
+                    seed_pool.push(s);
+                } else if cap_bytes >= (16 << 20) {
+                    dropped_big = true;
+                }
+            }
+            if dropped_big {
+                trim();
+            }
+        }
+    }
+    drop(workers);
+    drop(seed_pool);
     if timing {
         report_chain_times(&mut buckets, &mut pair_times, chains_start.elapsed().as_secs_f64(), threads);
     }
-    // with itself: each search's pairs in FastGA's order, those that
-    // stopped searched again with what the pairs before them left
+    // Replay any speculative pairs that needed preceding path/buffer state in
+    // FastGA's exact order: per (strand, A group) for self-alignment, or per
+    // bucket for pairwise multi-threaded alignment.
     let mut again = 0;
-    if selfish {
+    if spec_mode && outs.iter().any(|x| x.again.is_some()) {
         let t = Instant::now();
-        outs.sort_by_key(|x| (x.comp, group_a[x.actg as usize], rank_a[x.actg as usize], rank_b[x.bctg as usize]));
+        let stream_key = |x: &hits::PairOut| -> usize {
+            let ga = group_a[x.actg as usize] as usize;
+            if selfish {
+                (x.comp as usize) * na + ga
+            } else {
+                ga * nbg + group_b[x.bctg as usize] as usize + if x.comp { nb } else { 0 }
+            }
+        };
+        par::sort_by_key(
+            &mut outs,
+            threads,
+            |x| (stream_key(x), rank_a[x.actg as usize], rank_b[x.bctg as usize]),
+        );
         let mut streams: Vec<Mutex<Vec<hits::PairOut>>> = Vec::new();
-        let mut cost = Vec::new();
+        let mut sizes: Vec<(usize, u64)> = Vec::new();
+        let mut cur_vec = Vec::new();
+        let mut cur_cost = 0u64;
         let mut at = None;
         for x in outs {
-            let key = (x.comp, group_a[x.actg as usize]);
+            let key = stream_key(&x);
             if at != Some(key) {
+                if cur_cost > 0 {
+                    let idx = streams.len();
+                    streams.push(Mutex::new(std::mem::take(&mut cur_vec)));
+                    sizes.push((idx, cur_cost));
+                } else {
+                    cur_vec.clear();
+                }
                 at = Some(key);
-                streams.push(Mutex::new(Vec::new()));
-                cost.push(0u64);
+                cur_cost = 0;
             }
-            *cost.last_mut().unwrap() += x.again.as_ref().map_or(0, |s| s.len() as u64);
-            streams.last().unwrap().lock().unwrap().push(x);
+            cur_cost += x.again.as_ref().map_or(0, |s| s.len() as u64);
+            cur_vec.push(x);
         }
-        let sizes = cost.iter().enumerate().map(|(i, &c)| (i, c)).collect();
+        if cur_cost > 0 {
+            let idx = streams.len();
+            streams.push(Mutex::new(cur_vec));
+            sizes.push((idx, cur_cost));
+        }
         par::sized(
             threads,
             sizes,
@@ -719,7 +1240,9 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
                 Ok(hits::settle(&g, &spec, keep, logging, stream, &p))
             },
             |(mut w, k): (hits::Searcher, usize)| {
-                again += k;
+                if selfish {
+                    again += k;
+                }
                 take_alns(&mut found, &mut lists, &mut w);
                 n.hits += w.hits;
                 n.alignments += w.kept;
@@ -733,13 +1256,16 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             },
         )?;
         diag.searched_again = again as u64;
-        if timing {
+        if timing && selfish {
             eprintln!("mmat: chains: {again} pairs searched again in FastGA's order: {:.1} s", t.elapsed().as_secs_f64());
         }
+    } else {
+        drop(outs);
     }
     if let Some(mut f) = calls {
         f.flush()?;
     }
+    trim();
     clock.lap(&format!(
         "chains ({} seeds spilled, {:.2} GB; duplicates: {} with the same start or end ({} FG-09), {} fused, {} boxed in, {} FG-10)",
         diag.seeds_spilled,
@@ -754,7 +1280,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     // contig, start, B contig, strand, then the order written, which within
     // a pair (no two share the first four) is the order its alignments are
     // left in; a stable sort keeps that
-    found.sort_by_key(|x| (x.actg, x.abpos, x.bctg, x.comp));
+    par::sort_by_key(&mut found, threads, |x| (x.actg, x.abpos, x.bctg, x.comp));
     let cbs = cb.as_deref().unwrap_or(&ca);
     let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists);
     match out {
@@ -763,14 +1289,16 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let sa = paf::Side::new(a, &ca);
             let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
             let sb = sb.as_ref().unwrap_or(&sa);
-            let tag = opts.cigar;
+            let (tag, cs) = (opts.cigar, opts.cs);
             let misses = with_paths(&found, threads, |w, x, buf: &mut Vec<u8>| {
                 let diffs = found_paths.find(w, x).map_err(|e| no_path(x, e))?;
                 let mut c = found_paths.cigar(w, x).map_err(|e| no_path(x, e))?;
                 if x.comp {
                     c.reverse();
                 }
-                paf::line_path(buf, &sa, sb, x, diffs, &c, tag);
+                let (mut qb, mut tb) = (std::mem::take(&mut w.q_buf), std::mem::take(&mut w.t_buf));
+                paf::line_path(buf, &sa, sb, x, diffs, &c, tag, cs, ver, &mut qb, &mut tb);
+                (w.q_buf, w.t_buf) = (qb, tb);
                 Ok(())
             }, |buf: Vec<u8>| Ok(out.write_all(&buf)?))?;
             diag.path_misses = misses;
@@ -808,15 +1336,36 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let sa = paf::Side::new(a, &ca);
             let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
             let sb = sb.as_ref().unwrap_or(&sa);
-            let mut buf = Vec::with_capacity(1 << 20);
-            for x in &found {
-                paf::line(&mut buf, &sa, sb, x);
-                if buf.len() >= 1 << 20 {
-                    out.write_all(&buf)?;
-                    buf.clear();
+            if threads <= 1 || found.len() < 16_384 {
+                let mut buf = Vec::with_capacity(1 << 20);
+                for x in &found {
+                    paf::line(&mut buf, &sa, sb, x, ver);
+                    if buf.len() >= 1 << 20 {
+                        out.write_all(&buf)?;
+                        buf.clear();
+                    }
                 }
+                out.write_all(&buf)?;
+            } else {
+                const CHUNK: usize = 4096;
+                par::ordered_window(
+                    threads,
+                    8,
+                    (0..found.len().div_ceil(CHUNK)).map(|i| i * CHUNK..((i + 1) * CHUNK).min(found.len())),
+                    || (),
+                    |(), r| {
+                        let mut buf = Vec::with_capacity(r.len() * 96);
+                        for x in &found[r] {
+                            paf::line(&mut buf, &sa, sb, x, ver);
+                        }
+                        Ok(buf)
+                    },
+                    |buf| {
+                        out.write_all(&buf)?;
+                        Ok(true)
+                    },
+                )?;
             }
-            out.write_all(&buf)?;
             clock.lap(&format!("PAF ({} lines)", found.len()));
         }
         Out::Each(each) => {
@@ -852,8 +1401,9 @@ fn with_paths<T: Default + Send>(
     mut each: impl FnMut(T) -> Result<()>,
 ) -> Result<u64> {
     let mut misses = 0;
-    par::ordered(
+    par::ordered_window(
         threads,
+        8,
         realign::pieces(found).into_iter(),
         realign::Worker::default,
         |w, r| {

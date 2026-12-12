@@ -1,25 +1,25 @@
-//! `mmat compat FastGA ARGS...`: a FastGA 1.2 command line, unchanged, run
-//! as `mmat align`: FastGA's options, defaults (8 threads, temp files in
-//! `$TMPDIR` or `.`), the names it finds its genomes by, and its output on
-//! stdout, sorted the same; messages start `mmat:` rather than `FastGA:`.
-//! What mmat does not do (FastGA's own .1aln, .1gdb and .gix files, `-k`,
-//! `-S`, and `-l` and `-i` other than FastGA's defaults) is refused in one
-//! line.
+//! `mmat compat FastGA ARGS...`: a FastGA 1.5.1 (or 1.2) command line,
+//! unchanged, run as `mmat align`: FastGA's options, defaults (8 threads,
+//! temp files in `$TMPDIR` or `.`), `-M` and `#` / `#<mask>[.bed]` soft
+//! masks, `-L:<logfile>`, `-paf[mxsS]*` / `-psl`, the names it finds its
+//! genomes by, and its output on stdout, sorted the same; messages start
+//! `mmat:` rather than `FastGA:`. What mmat does not do (FastGA's own
+//! `.1aln`, `.1gdb`, `.gix` and `.1ano` files, `-k`, `-S`, and `-l` and
+//! `-i` other than FastGA's defaults) is refused in one line.
 
+use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 use mmat::Genome;
-use mmat::align::{AlignOptions, align, align_psl};
-use mmat::paf::CigarTag;
+use mmat::align::{AlignOptions, FastgaVersion, align, align_psl};
+use mmat::paf::{CigarTag, CsTag};
 
 /// FastGA's output formats.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Format {
+enum OutType {
     Paf,
-    Pafx,
-    Pafm,
     Psl,
 }
 
@@ -60,11 +60,7 @@ fn real(arg: &str) -> anyhow::Result<f64> {
     }
 }
 
-/// A genome named as FastGA finds it (`Get_GDB_Paths`, FastGA.c:3780-3850):
-/// `name` itself, or with the first of FastGA's extensions that is there
-/// (a genome database before a FASTA); then, beside it, an index (`.gix`)
-/// or genome database of the same root, which FastGA would align instead.
-/// mmat reads FASTA alone, so finding one of FastGA's own files is an error.
+/// A genome named as FastGA finds it (`Get_GDB_Paths`).
 fn source(name: &str) -> anyhow::Result<PathBuf> {
     let there = |s: &str| Path::new(s).exists();
     let gix = "FastGA's .gix indexes are not read by mmat: give the FASTA";
@@ -77,7 +73,6 @@ fn source(name: &str) -> anyhow::Result<PathBuf> {
         bail!("Could not find {file} or a fasta or 1-code extension there of");
     };
     let path = format!("{name}{suffix}");
-    // the root: the name less its extension
     let fasta = [".fasta.gz", ".fna.gz", ".fa.gz", ".fasta", ".fna", ".fa"];
     let root = match *suffix {
         ".1gdb" | ".gdb" => bail!("{path}: FastGA's genome databases (.1gdb) are not read by mmat: give the FASTA"),
@@ -107,24 +102,77 @@ fn source(name: &str) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
+/// Resolves a `#<mask>` argument to a standard `.bed` (or `.bed.gz`) file,
+/// refusing FastGA's `.1ano` / `.ano` files in one line.
+fn mask_source(name: &str) -> anyhow::Result<PathBuf> {
+    if name.ends_with(".1ano") || name.ends_with(".ano") {
+        bail!("#{name}: FastGA's .1ano mask files are not read by mmat: give a .bed file");
+    }
+    let there = |s: &str| Path::new(s).exists();
+    for suffix in ["", ".bed", ".bed.gz", ".bed.bgz"] {
+        let candidate = format!("{name}{suffix}");
+        if there(&candidate) {
+            return Ok(PathBuf::from(candidate));
+        }
+    }
+    if there(&format!("{name}.1ano")) || there(&format!("{name}.ano")) {
+        bail!("#{name}: FastGA's .1ano mask files are not read by mmat: give a .bed file");
+    }
+    bail!("Cannot find/open BED mask file {name}");
+}
+
 /// Runs `mmat compat FastGA ARGS...`.
 pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     let mut opts = AlignOptions::default();
     opts.threads = 8;
     opts.temp_dir = Some(std::env::var_os("TMPDIR").map_or_else(|| PathBuf::from("."), PathBuf::from));
-    let mut format = Format::Paf;
+    let mut out_type = OutType::Paf;
+    let (mut paf_m, mut paf_x, mut paf_s, mut paf_l) = (false, false, false, false);
     let (mut align_min, mut identity) = (100, None);
+    let mut log_path: Option<&str> = None;
     let mut flags = Vec::new();
     let mut sources = Vec::new();
+    let mut has_hash_mask = false;
+
     for a in args {
+        if let Some(v) = a.strip_prefix("--fastga=") {
+            opts.fastga = match v {
+                "1.2" => FastgaVersion::V1_2,
+                "1.5" | "1.5.1" => FastgaVersion::V1_5,
+                _ => bail!("--fastga={v}: unknown FastGA version (expected 1.5 or 1.2)"),
+            };
+            continue;
+        }
+        if let Some(m) = a.strip_prefix('#') {
+            if sources.is_empty() {
+                bail!("{a}: mask argument must follow a genome source");
+            }
+            has_hash_mask = true;
+            let side = sources.len() - 1;
+            if m.is_empty() {
+                opts.implicit_mask[side] = true;
+            } else {
+                let p = mask_source(m)?;
+                if side == 0 {
+                    opts.mask_a.push(p);
+                } else {
+                    opts.mask_b.push(p);
+                }
+            }
+            continue;
+        }
         if !a.starts_with('-') {
+            if sources.len() >= 2 {
+                sources.push(a.as_str());
+                continue;
+            }
             sources.push(a.as_str());
             continue;
         }
         let rest = a.get(2..).unwrap_or("");
         match a.as_bytes().get(1) {
             Some(b'1') if a.starts_with("-1:") => {
-                bail!("{a}: FastGA's .1aln output is not written by mmat (-paf, -pafx, -pafm and -psl are)")
+                bail!("{a}: FastGA's .1aln output is not written by mmat (-paf[mxsS]* and -psl are)")
             }
             Some(b'1') => bail!("Do not recognize option {a}"),
             Some(b'c') => opts.chain_min = non_negative(a, "minimum seed cover")?,
@@ -138,21 +186,34 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
             }
             Some(b'l') => align_min = non_negative(a, "minimum alignment length")?,
             Some(b'p') if a.get(1..4) == Some("paf") => {
-                format = match a.as_bytes().get(4) {
-                    None => Format::Paf,
-                    Some(b'm') => Format::Pafm,
-                    Some(b'x') => Format::Pafx,
-                    _ => bail!("Do not recognize option {a}"),
+                out_type = OutType::Paf;
+                for ch in a[4..].chars() {
+                    match ch {
+                        'm' => paf_m = true,
+                        'x' => paf_x = true,
+                        's' => paf_s = true,
+                        'S' => paf_l = true,
+                        _ => bail!("Do not recognize option {a}"),
+                    }
                 }
             }
-            Some(b'p') if a == "-psl" => format = Format::Psl,
+            Some(b'p') if a == "-psl" => out_type = OutType::Psl,
             Some(b'p') => bail!("Do not recognize option {a}"),
             Some(b's') => opts.chain_break = non_negative(a, "seed chain break threshold")?,
+            Some(b'L') => {
+                let Some(path) = rest.strip_prefix(':') else {
+                    bail!("option -L must be followed by :<filename>");
+                };
+                if path.is_empty() {
+                    bail!("Cannot open logfile  for output");
+                }
+                log_path = Some(path);
+            }
             Some(b'P') => opts.temp_dir = Some(PathBuf::from(rest)),
             Some(b'T') => opts.threads = non_negative(a, "number of threads to use")? as usize,
             _ => {
                 for c in a[1..].chars() {
-                    if !"vkS".contains(c) {
+                    if !"vkMS".contains(c) {
                         bail!("-{c} is an illegal option");
                     }
                     flags.push(c);
@@ -160,11 +221,20 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
             }
         }
     }
+    if paf_m && paf_x {
+        bail!("Only one of -paf[m] or -paf[x] can be set");
+    }
+    if paf_s && paf_l {
+        bail!("Only one of -paf[s] or -paf[S] can be set");
+    }
     if sources.is_empty() || sources.len() > 2 {
         bail!("FastGA takes one or two genomes: mmat compat FastGA [options] GENOME1 [GENOME2] ('mmat compat FastGA --help')");
     }
-    if opts.freq > 255 {
+    if opts.fastga == FastgaVersion::V1_2 && opts.freq > 255 {
         bail!("The maximum allowable frequency cutoff is 255");
+    }
+    if opts.freq == 0 {
+        bail!("the seed frequency cutoff must be at least 1, not 0");
     }
     if flags.contains(&'k') {
         bail!("-k (keep FastGA's .1gdb and .gix files) is not supported: mmat makes neither");
@@ -175,8 +245,6 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     if align_min != 100 {
         bail!("-l{align_min}: mmat keeps the alignments FastGA keeps by default only (-l100)");
     }
-    // FastGA keeps alignments with up to 1-i+.05 differences per base (FG-05);
-    // without -i that is .3+.05, which -i.7 is not quite (1-.7 is not .3)
     if let Some((_, arg)) = identity.filter(|&(x, _)| (1. - x) + 0.05 != 0.3 + 0.05) {
         bail!("{arg}: mmat keeps the alignments FastGA keeps without -i only (even -i.7 differs, as 1-.7 is not .3 in floating point)");
     }
@@ -186,11 +254,30 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     if opts.temp_dir.as_ref().is_some_and(|d| d.as_os_str().is_empty()) {
         opts.temp_dir = Some(PathBuf::from("."));
     }
-    opts.cigar = match format {
-        Format::Pafx => CigarTag::Eqx,
-        Format::Pafm => CigarTag::M,
+    if flags.contains(&'M') && !has_hash_mask {
+        opts.soft_mask = true;
+    }
+    opts.cigar = match (out_type, paf_x, paf_m) {
+        (OutType::Paf, true, _) => CigarTag::Eqx,
+        (OutType::Paf, _, true) => CigarTag::M,
         _ => CigarTag::None,
     };
+    opts.cs = match (out_type, paf_s, paf_l) {
+        (OutType::Paf, true, _) => CsTag::Short,
+        (OutType::Paf, _, true) => CsTag::Long,
+        _ => CsTag::None,
+    };
+    let mut log_file = match log_path {
+        Some(p) => Some(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .map_err(|_| anyhow::anyhow!("Cannot open logfile {p} for output"))?,
+        ),
+        None => None,
+    };
+
     let a = source(sources[0])?;
     let b = sources.get(1).map(|s| source(s)).transpose()?;
     let (ga, gb) = match &b {
@@ -201,13 +288,20 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
         None => (Genome::open(&a)?, None),
     };
     let mut w = BufWriter::with_capacity(1 << 20, io::stdout().lock());
-    let n = match format {
-        Format::Psl => align_psl(&ga, gb.as_ref(), &opts, &mut w)?,
-        _ => align(&ga, gb.as_ref(), &opts, &mut w)?,
+    let n = match out_type {
+        OutType::Psl => align_psl(&ga, gb.as_ref(), &opts, &mut w)?,
+        OutType::Paf => align(&ga, gb.as_ref(), &opts, &mut w)?,
     };
     w.flush()?;
-    if flags.contains(&'v') {
-        eprint!("{}", n.fastga_report(&opts));
+    if flags.contains(&'v') || log_file.is_some() {
+        let rep = n.fastga_report(&opts);
+        if flags.contains(&'v') {
+            eprint!("{rep}");
+        }
+        if let Some(f) = &mut log_file {
+            let cl = format!("mmat compat FastGA {}", args.join(" "));
+            writeln!(f, "\n{cl}\n{rep}")?;
+        }
     }
     Ok(())
 }

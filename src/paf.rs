@@ -24,8 +24,8 @@ use std::str::FromStr;
 
 use crate::{Alignment, Cigar, Error, Genome, Result};
 
-/// Whether and how a [`Writer`] adds each alignment's path as a `cg:Z:`
-/// tag.
+/// Whether and how a [`Writer`] or [`align`](crate::align::align) adds each
+/// alignment's path as a `cg:Z:` tag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CigarTag {
@@ -38,6 +38,21 @@ pub enum CigarTag {
     M,
 }
 
+/// Whether and how [`align`](crate::align::align) or a [`Writer`] adds each
+/// alignment's base differences as a `cs:Z:` tag (FastGA 1.5's `-pafs` and
+/// `-pafS`, minimap2's `--cs` and `--cs=long`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CsTag {
+    /// No `cs:Z:` tag.
+    #[default]
+    None,
+    /// Short form: `:N` for matches (FastGA's `-pafs`, minimap2's `--cs`).
+    Short,
+    /// Long form: `=ACGT...` for matches (FastGA's `-pafS`, minimap2's `--cs=long`).
+    Long,
+}
+
 /// Writes alignments as PAF lines: the 12 standard columns (column 10
 /// matches, 11 alignment columns, 12 a mapping quality of 255, meaning
 /// none), then `NM:i:` (mismatches and gap columns), and the CIGAR and `cs`
@@ -45,7 +60,7 @@ pub enum CigarTag {
 pub struct Writer<W: Write> {
     out: W,
     cigar: CigarTag,
-    cs: bool,
+    cs: CsTag,
     line: String,
 }
 
@@ -53,7 +68,7 @@ impl<W: Write> Writer<W> {
     /// A writer with no CIGAR or `cs` tags. Give it a buffered writer:
     /// it writes a line at a time.
     pub fn new(out: W) -> Writer<W> {
-        Writer { out, cigar: CigarTag::None, cs: false, line: String::new() }
+        Writer { out, cigar: CigarTag::None, cs: CsTag::None, line: String::new() }
     }
 
     /// Adds each path as a `cg:Z:` tag, as `tag` says.
@@ -64,7 +79,13 @@ impl<W: Write> Writer<W> {
 
     /// Adds each path as a `cs:Z:` tag (short form).
     pub fn cs(mut self, on: bool) -> Writer<W> {
-        self.cs = on;
+        self.cs = if on { CsTag::Short } else { CsTag::None };
+        self
+    }
+
+    /// Adds each path as a `cs:Z:` tag, in short or long form as `tag` says.
+    pub fn cs_tag(mut self, tag: CsTag) -> Writer<W> {
+        self.cs = tag;
         self
     }
 
@@ -101,8 +122,14 @@ impl<W: Write> Writer<W> {
                 let _ = write!(l, "\tcg:Z:{}", cigar.to_m_string());
             }
         }
-        if self.cs {
-            let _ = write!(l, "\tcs:Z:{}", aln.cs(query, target));
+        match self.cs {
+            CsTag::None => {}
+            CsTag::Short => {
+                let _ = write!(l, "\tcs:Z:{}", aln.cs(query, target));
+            }
+            CsTag::Long => {
+                let _ = write!(l, "\tcs:Z:{}", aln.cs_long(query, target));
+            }
         }
         l.push('\n');
         self.out.write_all(l.as_bytes())?;

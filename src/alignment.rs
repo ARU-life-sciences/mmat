@@ -366,21 +366,38 @@ impl Alignment {
     }
 
     /// The alignment as a short `cs` string (minimap2's `cs:Z:` tag
-    /// without the prefix): `:N` for N matches, `*xy` for target base x
-    /// against query base y, `+bases` for bases only in the query, `-bases`
-    /// for bases only in the target, all in lower case.
+    /// without the prefix, FastGA's `-pafs`): `:N` for N matches, `*xy`
+    /// for target base x against query base y, `+bases` for bases only in
+    /// the query, `-bases` for bases only in the target, all in lower case.
     pub fn cs(&self, query: &Genome, target: &Genome) -> String {
+        self.cs_form(query, target, false)
+    }
+
+    /// The alignment as a long `cs` string (minimap2's `--cs=long`,
+    /// FastGA's `-pafS`): `=ACGT...` (upper case) for matches, and `*xy`,
+    /// `+bases`, `-bases` (lower case) as in [`cs`](Self::cs).
+    pub fn cs_long(&self, query: &Genome, target: &Genome) -> String {
+        self.cs_form(query, target, true)
+    }
+
+    fn cs_form(&self, query: &Genome, target: &Genome, long: bool) -> String {
         let (mut q, mut t) = (Vec::new(), Vec::new());
         self.query_codes(query, &mut q);
         target.codes(self.target.seq, self.target.start, self.target.end, &mut t);
         let low = |c: u8| b"acgt"[c as usize] as char;
+        let up = |c: u8| b"ACGT"[c as usize] as char;
         let (mut i, mut j) = (0usize, 0usize);
         let mut s = String::new();
         for (op, n) in self.cigar(query, target).iter() {
             let n = n as usize;
             match op {
                 Op::Match => {
-                    s.push_str(&format!(":{n}"));
+                    if long {
+                        s.push('=');
+                        s.extend(q[i..i + n].iter().map(|&c| up(c)));
+                    } else {
+                        s.push_str(&format!(":{n}"));
+                    }
                     i += n;
                     j += n;
                 }
