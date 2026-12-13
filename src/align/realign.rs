@@ -877,8 +877,8 @@ mod tests {
                 c.reverse();
             }
             let mut got = Vec::new();
-            paf::line_path(&mut got, &sa, &sb, x, diffs, &c, CigarTag::Eqx);
-            paf::line_path(&mut got, &sa, &sb, x, diffs, &c, CigarTag::M);
+            paf::line_path(&mut got, &sa, &sb, x, diffs, &c, CigarTag::Eqx, crate::align::FastgaVersion::V1_2);
+            paf::line_path(&mut got, &sa, &sb, x, diffs, &c, CigarTag::M, crate::align::FastgaVersion::V1_2);
             paf::psl(&mut got, &sa, &sb, x, &w.re.path, diffs);
             let got = String::from_utf8(got).unwrap();
             let got: Vec<&str> = got.lines().collect();

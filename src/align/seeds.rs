@@ -1,7 +1,10 @@
-//! FastGA's adaptive seeds (`merge_thread`): each 40-mer of the first
-//! genome's index is matched to the second's as far as it can be, and seeds
-//! are made where that longest match is rare enough.
+//! FastGA's adaptive seeds (`new_merge_thread` / `new_self_merge_thread` in
+//! FastGA 1.5.1, and `old_merge_thread` / `old_self_merge_thread` in 1.2):
+//! each 40-mer of the first genome's index is matched to the second's as
+//! far as it can be, and seeds are made where that longest match is seen
+//! fewer than `freq` times.
 
+use super::FastgaVersion;
 use super::index::{KMER, Table, first_bases, lcp_entries, post};
 
 /// The position bits of an index entry.
@@ -15,7 +18,10 @@ pub struct SeedCounts {
     pub seeds: u64,
     /// Their lengths added up.
     pub length: u64,
-    /// Positions of the first genome with at least one seed.
+    /// Denominator of FastGA's "seeds per genome position": in FastGA 1.5,
+    /// the total contig bases of the first genome (`gdb1->seqtot`); in
+    /// FastGA 1.2, positions of the first genome with at least one seed
+    /// (or kept positions for self).
     pub positions: u64,
 }
 
@@ -49,8 +55,16 @@ const MIN_SEED: u32 = 12;
 ///
 /// The 40-mers are compared as their entries ([`Table::head`]): `x`'s with
 /// its position cleared is below every entry of a greater or equal 40-mer.
-pub(crate) fn merge(a: &Table, b: &Table, freq: u32, n: &mut SeedCounts, mut seed: impl FnMut(u64, u64, u32)) {
+pub(crate) fn merge(
+    a: &Table,
+    b: &Table,
+    freq: u32,
+    ver: FastgaVersion,
+    n: &mut SeedCounts,
+    mut seed: impl FnMut(u64, u64, u32),
+) {
     let nb = b.len();
+    let v12 = ver == FastgaVersion::V1_2;
     let mut p = 0;
     for ai in 0..a.len() {
         let x = a.head(ai) & !POST;
@@ -89,7 +103,9 @@ pub(crate) fn merge(a: &Table, b: &Table, freq: u32, n: &mut SeedCounts, mut see
             }
             n.seeds += total as u64;
             n.length += total as u64 * len as u64;
-            n.positions += 1;
+            if v12 {
+                n.positions += 1;
+            }
             for &be in bs {
                 seed(ap, post(be), len);
             }
@@ -214,7 +230,87 @@ impl SelfRaw {
 /// when a once-seen 40-mer's position is in the wrapped part of its range,
 /// the copy's address isn't the original's, so the position is paired
 /// with itself (same strand, its seed length), outside the counts.
-pub(crate) fn merge_self(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u64, u64, u32)) {
+/// Self merge dispatcher for FastGA 1.5.1 (`new_self_merge_thread`) and
+/// FastGA 1.2 (`old_self_merge_thread`).
+pub(crate) fn merge_self(
+    a: &Table,
+    freq: u32,
+    ver: FastgaVersion,
+    n: &mut SelfRaw,
+    seed: impl FnMut(u64, u64, u32),
+) {
+    match ver {
+        FastgaVersion::V1_5 => merge_self_v15(a, freq, n, seed),
+        FastgaVersion::V1_2 => merge_self_v12(a, freq, n, seed),
+    }
+}
+
+/// FastGA 1.5.1's `new_self_merge_thread` (`FastGA.c:1645-1908`): `T1` holds
+/// every sampled position (so thread slicing in `self_adaptamer_merge` is by
+/// total positions, `c > 1` copies of a 40-mer are dropped at `c >= freq` and
+/// otherwise have `plen == 40`, and there is no 4,096-entry ring buffer
+/// wrap-around self-pairing).
+fn merge_self_v15(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u64, u64, u32)) {
+    let nk = a.len();
+    let near = |x: u128, i: usize| {
+        let l = lcp_entries(x, a.head(i));
+        if l >= MIN_SEED { l } else { MIN_SEED - 1 }
+    };
+    for xi in 0..nk {
+        let x = a.head(xi) & !POST;
+        let pfx = (x >> 112) as usize & 0xffff;
+        let c = a.count(xi);
+        n.kmers[pfx] += c as u64;
+        let own = a.entries(xi..xi + 1);
+        if c > 1 {
+            if c >= freq {
+                continue;
+            }
+            let pairs = c as u64 * (c as u64 - 1);
+            n.seeds[pfx] += pairs;
+            n.length[pfx] += pairs * KMER;
+            for &p in own {
+                for &q in own {
+                    if p != q {
+                        seed(post(p), post(q), KMER as u32);
+                    }
+                }
+            }
+            continue;
+        }
+        let below = if xi > 0 { near(x, xi - 1) } else { MIN_SEED - 1 };
+        let above = if xi + 1 < nk { near(x, xi + 1) } else { MIN_SEED - 1 };
+        let len = below.max(above);
+        if len < MIN_SEED {
+            continue;
+        }
+        let shared = first_bases(len);
+        let mut total = 1;
+        let mut lo = xi;
+        while lo > 0 && (x ^ a.head(lo - 1)) & shared == 0 && total < freq {
+            lo -= 1;
+            total += a.count(lo);
+        }
+        let mut hi = xi + 1;
+        while hi < nk && (x ^ a.head(hi)) & shared == 0 && total < freq {
+            total += a.count(hi);
+            hi += 1;
+        }
+        if total >= freq {
+            continue;
+        }
+        n.seeds[pfx] += total as u64 - 1;
+        n.length[pfx] += (total as u64 - 1) * len as u64;
+        let p = post(own[0]);
+        for &q in a.entries(lo..hi) {
+            if post(q) != p {
+                seed(p, post(q), len);
+            }
+        }
+    }
+}
+
+fn merge_self_v12(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u64, u64, u32)) {
     const RING: u32 = 4096;
     let nk = a.len();
     // the first 40-mer of the current 12-base panel
@@ -412,15 +508,18 @@ mod tests {
             // b shares some of a's 40-mers
             kb.extend(ka.iter().step_by(3).map(|&e| e ^ 0x10));
             let mut na = IndexCounts::default();
-            let (ta, tb) = (table(&mut ka, 10, &mut na), table(&mut kb, 10, &mut na));
+            let (ta, tb) = (
+                table(&mut ka, 10, FastgaVersion::V1_2, &mut na),
+                table(&mut kb, 10, FastgaVersion::V1_2, &mut na),
+            );
             let (mut n1, mut n2) = (SeedCounts::default(), SeedCounts::default());
             let (mut s1, mut s2) = (Vec::new(), Vec::new());
-            merge(&ta, &tb, 10, &mut n1, |a, b, l| s1.push((a, b, l)));
+            merge(&ta, &tb, 10, FastgaVersion::V1_2, &mut n1, |a, b, l| s1.push((a, b, l)));
             merge_ref(&ta, &tb, 10, &mut n2, |a, b, l| s2.push((a, b, l)));
             assert!(!s1.is_empty() && s1 == s2 && n1 == n2);
             let (mut r1, mut r2) = (SelfRaw::new(), SelfRaw::new());
             let (mut s1, mut s2) = (Vec::new(), Vec::new());
-            merge_self(&ta, 10, &mut r1, |a, b, l| s1.push((a, b, l)));
+            merge_self(&ta, 10, FastgaVersion::V1_2, &mut r1, |a, b, l| s1.push((a, b, l)));
             merge_self_ref(&ta, 10, &mut r2, |a, b, l| s2.push((a, b, l)));
             assert!(!s1.is_empty() && s1 == s2);
             assert!(r1.seeds == r2.seeds && r1.length == r2.length && r1.kmers == r2.kmers && r1.positions == r2.positions);

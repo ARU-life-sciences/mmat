@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 
-use mmat::align::{AlignOptions, GenomeAlignment, align, align_each, align_psl, counts};
+use mmat::align::{AlignOptions, FastgaVersion, GenomeAlignment, align, align_each, align_psl, counts};
 use mmat::paf::CigarTag;
 use mmat::{Genome, Op};
 
@@ -25,7 +25,7 @@ fn data(f: &str) -> PathBuf {
 
 /// FastGA's lines for each case.
 fn fastga() -> HashMap<String, String> {
-    let t = std::fs::read_to_string(data("fastga.txt")).unwrap();
+    let t = std::fs::read_to_string(data("fastga.txt")).unwrap().replace("\r\n", "\n");
     let mut out = HashMap::new();
     for block in t.split('>').skip(1) {
         let (name, lines) = block.split_once('\n').unwrap();
@@ -46,8 +46,13 @@ fn check(case: &str, a: &str, b: Option<&str>, opts: AlignOptions) {
 /// so it cannot be written out).
 fn opts(set: impl FnOnce(&mut AlignOptions)) -> AlignOptions {
     let mut o = AlignOptions::default();
+    o.fastga = FastgaVersion::V1_2;
     set(&mut o);
     o
+}
+
+fn v12_default() -> AlignOptions {
+    opts(|_| {})
 }
 
 fn threads(t: usize) -> AlignOptions {
@@ -125,10 +130,10 @@ fn paf_matches_fastga() {
     let gb = Genome::open(data("b.fa.gz")).unwrap();
     let opts = opts(fastga_opts);
     for (case, a, b, o) in [
-        ("pair", &ga, Some(&gb), AlignOptions::default()),
-        ("swap", &gb, Some(&ga), AlignOptions::default()),
-        ("selfa", &ga, None, AlignOptions::default()),
-        ("selfb", &gb, None, AlignOptions::default()),
+        ("pair", &ga, Some(&gb), v12_default()),
+        ("swap", &gb, Some(&ga), v12_default()),
+        ("selfa", &ga, None, v12_default()),
+        ("selfb", &gb, None, v12_default()),
         ("pairopts", &ga, Some(&gb), opts.clone()),
         ("selfopts", &ga, None, opts.clone()),
     ] {
@@ -190,10 +195,10 @@ fn paths_match_fastga() {
     let opts = opts(fastga_opts);
     let mut extras = 0;
     for (case, a, b, o) in [
-        ("pair", &ga, Some(&gb), AlignOptions::default()),
-        ("swap", &gb, Some(&ga), AlignOptions::default()),
-        ("selfa", &ga, None, AlignOptions::default()),
-        ("selfb", &gb, None, AlignOptions::default()),
+        ("pair", &ga, Some(&gb), v12_default()),
+        ("swap", &gb, Some(&ga), v12_default()),
+        ("selfa", &ga, None, v12_default()),
+        ("selfb", &gb, None, v12_default()),
         ("pairopts", &ga, Some(&gb), opts.clone()),
         ("selfopts", &ga, None, opts.clone()),
     ] {
@@ -263,7 +268,7 @@ fn no_alignments_no_lines() {
     let n = align(&g1, Some(&g2), &threads(2), &mut out).unwrap();
     assert!(out.is_empty());
     assert_eq!((n.alignments, n.non_redundant), (0, 0));
-    assert!(n.fastga_report(&AlignOptions::default()).ends_with("0 non-redundant aln's of ave len 0\n"));
+    assert!(n.fastga_report(&v12_default()).ends_with("0 non-redundant aln's of ave len 0\n"));
 }
 
 #[test]
@@ -282,12 +287,12 @@ fn options_match_fastga() {
 fn command_line_paf() {
     let mmat = env!("CARGO_BIN_EXE_mmat");
     let (a, b) = (data("a.fa.gz"), data("b.fa.gz"));
-    let out = Command::new(mmat).args(["align", "-t", "2", "-v"]).arg(&a).arg(&b).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--fastga", "1.2", "-t", "2", "-v"]).arg(&a).arg(&b).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga_paf()["pair"]);
     assert_eq!(String::from_utf8(out.stderr).unwrap(), fastga()["pairT2"]);
     let f = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mmat-align-{}.paf", std::process::id()));
-    let out = Command::new(mmat).args(["align", "-t", "1", "-o"]).arg(&f).arg(&a).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--fastga", "1.2", "-t", "1", "-o"]).arg(&f).arg(&a).output().unwrap();
     assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
     assert_eq!(std::fs::read_to_string(&f).unwrap(), fastga_paf()["selfa"]);
     std::fs::remove_file(&f).unwrap();
@@ -300,7 +305,7 @@ fn command_line_paths() {
     let mmat = env!("CARGO_BIN_EXE_mmat");
     let want = fastga_paths();
     for (k, f) in ["pafx", "pafm", "psl"].iter().enumerate() {
-        let out = Command::new(mmat).args(["align", "-t", "2", "-F", f]).arg(data("a.fa.gz")).arg(data("b.fa.gz")).output().unwrap();
+        let out = Command::new(mmat).args(["align", "--fastga", "1.2", "-t", "2", "-F", f]).arg(data("a.fa.gz")).arg(data("b.fa.gz")).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8(out.stdout).unwrap(), want["pair"][k], "-F {f}");
     }
@@ -322,7 +327,7 @@ fn compat_fastga() {
     let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let (paf, paths, v) = (fastga_paf(), fastga_paths(), fastga());
     let fg = |args: &str| {
-        Command::new(mmat).args(["compat", "FastGA"]).args(args.split(' ')).current_dir(data("")).env("TMPDIR", &tmp).output().unwrap()
+        Command::new(mmat).args(["compat", "FastGA", "--fastga=1.2"]).args(args.split(' ')).current_dir(data("")).env("TMPDIR", &tmp).output().unwrap()
     };
     for (args, want, counts) in [
         ("-v -T1 a.fa.gz b.fa.gz", &paf["pair"], Some("pairT1")),
@@ -392,11 +397,11 @@ fn command_line_counts() {
     let mmat = env!("CARGO_BIN_EXE_mmat");
     let a = data("a.fa.gz");
     let b = data("b.fa.gz");
-    let out = Command::new(mmat).args(["align", "--counts", "-t", "4"]).arg(&a).arg(&b).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--fastga", "1.2", "--counts", "-t", "4"]).arg(&a).arg(&b).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga()["pairT4"]);
     let out = Command::new(mmat)
-        .args(["align", "--counts", "-t", "1", "-f4", "-c60", "-s400", "--memory", "1K"])
+        .args(["align", "--fastga", "1.2", "--counts", "-t", "1", "-f4", "-c60", "-s400", "--memory", "1K"])
         .arg(&a)
         .output()
         .unwrap();
@@ -404,7 +409,7 @@ fn command_line_counts() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga()["selfopts"]);
     // a temp directory that isn't there is an error once seeds spill
     let out = Command::new(mmat)
-        .args(["align", "--counts", "--memory", "1K", "-P", "/nonexistent/mmat-test"])
+        .args(["align", "--fastga", "1.2", "--counts", "--memory", "1K", "-P", "/nonexistent/mmat-test"])
         .arg(&a)
         .arg(&b)
         .output()
@@ -412,11 +417,11 @@ fn command_line_counts() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("/nonexistent/mmat-test"));
     // sizes are checked
-    let out = Command::new(mmat).args(["align", "--counts", "--memory", "lots"]).arg(&a).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--fastga", "1.2", "--counts", "--memory", "lots"]).arg(&a).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a size"));
     // --counts takes a format only after '=', so a genome after it is a genome
-    let out = Command::new(mmat).args(["align", "--counts", "-t", "1"]).arg(&a).arg(&b).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--fastga", "1.2", "--counts", "-t", "1"]).arg(&a).arg(&b).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga()["pairT1"]);
 }
@@ -429,7 +434,7 @@ fn command_line_counts_tsv() {
     let (ga, gb) = (Genome::open(&a).unwrap(), Genome::open(&b).unwrap());
     for (target, gt) in [(Some(&b), Some(&gb)), (None, None)] {
         let mut cmd = Command::new(mmat);
-        cmd.args(["align", "--counts=tsv", "-t", "2"]).arg(&a);
+        cmd.args(["align", "--fastga", "1.2", "--counts=tsv", "-t", "2"]).arg(&a);
         if let Some(t) = target {
             cmd.arg(t);
         }
@@ -471,7 +476,7 @@ fn command_line_call_log() {
     let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mmat-align-calls-{}", std::process::id()));
     let out = Command::new(mmat)
         .env("MMAT_CALLS", &log)
-        .args(["align", "--counts", "-t", "2"])
+        .args(["align", "--fastga", "1.2", "--counts", "-t", "2"])
         .arg(data("a.fa.gz"))
         .arg(data("b.fa.gz"))
         .output()
@@ -481,4 +486,91 @@ fn command_line_call_log() {
     std::fs::remove_file(&log).unwrap();
     let kinds: std::collections::BTreeSet<&str> = text.lines().map(|l| l.split('\t').next().unwrap()).collect();
     assert!(kinds.contains("C") && kinds.contains("L") && kinds.contains("D"), "{kinds:?}");
+}
+
+/// Reference counts and sorted lines written by C FastGA 1.5.1
+/// (`bench/fastga15_paf.sh fixtures`).
+fn fastga15() -> HashMap<String, String> {
+    let mut gz = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(data("fastga15.txt.gz")).unwrap())
+        .read_to_string(&mut gz)
+        .unwrap();
+    let mut out = HashMap::new();
+    for block in gz.split('>').skip(1) {
+        let (name, lines) = block.split_once('\n').unwrap();
+        out.insert(name.to_string(), lines.to_string());
+    }
+    out
+}
+
+/// FastGA 1.5.1 parity (the default): TMap syncmer sampling, deferred
+/// frequency filtering, truncated `dv:f:`, `-pafx` / `-pafm` / `-psl`,
+/// self-alignment without ring wrap, and thread-count determinism, against
+/// C FastGA 1.5.1 (`bench/fastga15_paf.sh`).
+#[test]
+fn fastga_v15_paf_psl_and_counts() {
+    let want = fastga15();
+    let ga = Genome::open(data("a.fa.gz")).unwrap();
+    let gb = Genome::open(data("b.fa.gz")).unwrap();
+
+    for (cigar, key) in [
+        (CigarTag::None, "pair_paf"),
+        (CigarTag::Eqx, "pair_pafx"),
+        (CigarTag::M, "pair_pafm"),
+    ] {
+        let mut ref_out = None;
+        for t in [1, 2, 4] {
+            let mut o = AlignOptions::default();
+            o.threads = t;
+            o.cigar = cigar;
+            let mut out = Vec::new();
+            let n = align(&ga, Some(&gb), &o, &mut out).unwrap();
+            let got = String::from_utf8(out).unwrap();
+            assert_eq!(sorted(&got), sorted(&want[key]), "{key} T{t}");
+            assert_eq!(n.non_redundant as usize, want[key].lines().count());
+            if t == 2 && cigar == CigarTag::None {
+                assert_eq!(n.fastga_report(&o), want["counts_pairT2"]);
+            }
+            if let Some(prev) = &ref_out {
+                assert_eq!(&got, prev, "deterministic order across -t");
+            } else {
+                ref_out = Some(got);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut o = AlignOptions::default();
+    o.threads = 2;
+    align_psl(&ga, Some(&gb), &o, &mut out).unwrap();
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["pair_psl"]));
+
+    out.clear();
+    align(&gb, Some(&ga), &o, &mut out).unwrap();
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["swap_paf"]));
+
+    out.clear();
+    let mut o_opts = AlignOptions::default();
+    fastga_opts(&mut o_opts);
+    o_opts.threads = 1;
+    align(&ga, Some(&gb), &o_opts, &mut out).unwrap();
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["pairopts_paf"]));
+
+    for (g, paf_key, counts_key, psl_key) in [
+        (&ga, "selfa_paf", "counts_selfaT2", Some("selfa_psl")),
+        (&gb, "selfb_paf", "counts_selfbT2", None),
+    ] {
+        let mut o = AlignOptions::default();
+        o.threads = 2;
+        out.clear();
+        let n = align(g, None, &o, &mut out).unwrap();
+        assert_eq!(n.fastga_report(&o), want[counts_key]);
+        assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want[paf_key]));
+        if let Some(pk) = psl_key {
+            o.threads = 1;
+            out.clear();
+            align_psl(g, None, &o, &mut out).unwrap();
+            assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want[pk]));
+        }
+    }
 }

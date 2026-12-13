@@ -1,17 +1,18 @@
-//! `mmat compat FastGA ARGS...`: a FastGA 1.2 command line, unchanged, run
-//! as `mmat align`: FastGA's options, defaults (8 threads, temp files in
-//! `$TMPDIR` or `.`), the names it finds its genomes by, and its output on
+//! `mmat compat FastGA ARGS...`: a FastGA 1.5.1 (or 1.2) command line,
+//! unchanged, run as `mmat align`: FastGA's options, defaults (8 threads,
+//! temp files in `$TMPDIR` or `.`), `-L:<logfile>`, the names it finds its genomes by, and its output on
 //! stdout, sorted the same; messages start `mmat:` rather than `FastGA:`.
 //! What mmat does not do (FastGA's own .1aln, .1gdb and .gix files, `-k`,
 //! `-S`, and `-l` and `-i` other than FastGA's defaults) is refused in one
 //! line.
 
+use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 use mmat::Genome;
-use mmat::align::{AlignOptions, align, align_psl};
+use mmat::align::{AlignOptions, FastgaVersion, align, align_psl};
 use mmat::paf::CigarTag;
 
 /// FastGA's output formats.
@@ -114,9 +115,18 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     opts.temp_dir = Some(std::env::var_os("TMPDIR").map_or_else(|| PathBuf::from("."), PathBuf::from));
     let mut format = Format::Paf;
     let (mut align_min, mut identity) = (100, None);
+    let mut log_path: Option<&str> = None;
     let mut flags = Vec::new();
     let mut sources = Vec::new();
     for a in args {
+        if let Some(v) = a.strip_prefix("--fastga=") {
+            opts.fastga = match v {
+                "1.2" => FastgaVersion::V1_2,
+                "1.5" | "1.5.1" => FastgaVersion::V1_5,
+                _ => bail!("--fastga={v}: unknown FastGA version (expected 1.5 or 1.2)"),
+            };
+            continue;
+        }
         if !a.starts_with('-') {
             sources.push(a.as_str());
             continue;
@@ -148,6 +158,15 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
             Some(b'p') if a == "-psl" => format = Format::Psl,
             Some(b'p') => bail!("Do not recognize option {a}"),
             Some(b's') => opts.chain_break = non_negative(a, "seed chain break threshold")?,
+            Some(b'L') => {
+                let Some(path) = rest.strip_prefix(':') else {
+                    bail!("option -L must be followed by :<filename>");
+                };
+                if path.is_empty() {
+                    bail!("Cannot open logfile  for output");
+                }
+                log_path = Some(path);
+            }
             Some(b'P') => opts.temp_dir = Some(PathBuf::from(rest)),
             Some(b'T') => opts.threads = non_negative(a, "number of threads to use")? as usize,
             _ => {
@@ -163,8 +182,11 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     if sources.is_empty() || sources.len() > 2 {
         bail!("FastGA takes one or two genomes: mmat compat FastGA [options] GENOME1 [GENOME2] ('mmat compat FastGA --help')");
     }
-    if opts.freq > 255 {
+    if opts.fastga == FastgaVersion::V1_2 && opts.freq > 255 {
         bail!("The maximum allowable frequency cutoff is 255");
+    }
+    if opts.freq == 0 {
+        bail!("the seed frequency cutoff must be at least 1, not 0");
     }
     if flags.contains(&'k') {
         bail!("-k (keep FastGA's .1gdb and .gix files) is not supported: mmat makes neither");
@@ -191,6 +213,16 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
         Format::Pafm => CigarTag::M,
         _ => CigarTag::None,
     };
+    let mut log_file = match log_path {
+        Some(p) => Some(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .map_err(|_| anyhow::anyhow!("Cannot open logfile {p} for output"))?,
+        ),
+        None => None,
+    };
     let a = source(sources[0])?;
     let b = sources.get(1).map(|s| source(s)).transpose()?;
     let (ga, gb) = match &b {
@@ -206,8 +238,15 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
         _ => align(&ga, gb.as_ref(), &opts, &mut w)?,
     };
     w.flush()?;
-    if flags.contains(&'v') {
-        eprint!("{}", n.fastga_report(&opts));
+    if flags.contains(&'v') || log_file.is_some() {
+        let rep = n.fastga_report(&opts);
+        if flags.contains(&'v') {
+            eprint!("{rep}");
+        }
+        if let Some(f) = &mut log_file {
+            let cl = format!("mmat compat FastGA {}", args.join(" "));
+            writeln!(f, "\n{cl}\n{rep}")?;
+        }
     }
     Ok(())
 }

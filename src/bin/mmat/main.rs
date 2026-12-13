@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mmat::align::{AlignOptions, Counts, IndexCounts};
+use mmat::align::{AlignOptions, Counts, FastgaVersion, IndexCounts};
 use mmat::paf::CigarTag;
 use mmat::search::{Placement, SearchOptions, Task, place, search};
 use mmat::{Genome, Hit, Index, IndexOptions, blast, sam};
@@ -52,7 +52,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum CompatCmd {
-    /// FastGA 1.2: align two genomes, or one with itself
+    /// FastGA 1.5.1: align two genomes, or one with itself
     #[command(name = "FastGA", disable_help_flag = true, after_help = help::COMPAT_AFTER)]
     Fastga(CompatArgs),
 }
@@ -81,6 +81,14 @@ enum AlignFormat {
     Sam,
     /// CRAM: the same records, with the target genome as the reference
     Cram,
+}
+
+fn parse_fastga_version(s: &str) -> Result<FastgaVersion, String> {
+    match s {
+        "1.5" | "1.5.1" => Ok(FastgaVersion::V1_5),
+        "1.2" => Ok(FastgaVersion::V1_2),
+        _ => Err(format!("'{s}' is not a supported FastGA version (expected 1.5 or 1.2)")),
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -137,6 +145,9 @@ struct AlignArgs {
     /// A seed this far past a chain starts a new one (FastGA -s)
     #[arg(short = 's', long, default_value_t = 1000, value_name = "BASES")]
     chain_break: u32,
+    /// FastGA release to match: 1.5 (FastGA 1.5.1) or 1.2
+    #[arg(long, default_value = "1.5", value_name = "VER", value_parser = parse_fastga_version)]
+    fastga: FastgaVersion,
     /// Hold this much of the index and seeds in memory (e.g. 2G), and write
     /// the rest to temp files; peak memory is about the genomes plus 1.5
     /// times this [default: a quarter of a byte per base of the genomes, at
@@ -573,6 +584,7 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
     opts.freq = a.freq;
     opts.chain_min = a.chain_min;
     opts.chain_break = a.chain_break;
+    opts.fastga = a.fastga;
     opts.threads = a.common.threads;
     opts.memory = a.memory.unwrap_or(0);
     opts.temp_dir = a.temp_dir.clone();
