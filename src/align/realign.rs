@@ -732,6 +732,9 @@ pub(crate) struct Worker {
     /// the alignment's B bases, as [`b_piece`] loads them
     b: Vec<u8>,
     bzero: isize,
+    /// scratch buffers reused when formatting `cs:Z:` tags
+    pub q_buf: Vec<u8>,
+    pub t_buf: Vec<u8>,
     /// reads of the alignment's bases where mmat does not know what
     /// FastGA's buffers hold
     miss: Cell<u32>,
@@ -877,8 +880,33 @@ mod tests {
                 c.reverse();
             }
             let mut got = Vec::new();
-            paf::line_path(&mut got, &sa, &sb, x, diffs, &c, CigarTag::Eqx, crate::align::FastgaVersion::V1_2);
-            paf::line_path(&mut got, &sa, &sb, x, diffs, &c, CigarTag::M, crate::align::FastgaVersion::V1_2);
+            let (mut qb, mut tb) = (Vec::new(), Vec::new());
+            paf::line_path(
+                &mut got,
+                &sa,
+                &sb,
+                x,
+                diffs,
+                &c,
+                CigarTag::Eqx,
+                crate::paf::CsTag::None,
+                crate::align::FastgaVersion::V1_2,
+                &mut qb,
+                &mut tb,
+            );
+            paf::line_path(
+                &mut got,
+                &sa,
+                &sb,
+                x,
+                diffs,
+                &c,
+                CigarTag::M,
+                crate::paf::CsTag::None,
+                crate::align::FastgaVersion::V1_2,
+                &mut qb,
+                &mut tb,
+            );
             paf::psl(&mut got, &sa, &sb, x, &w.re.path, diffs);
             let got = String::from_utf8(got).unwrap();
             let got: Vec<&str> = got.lines().collect();

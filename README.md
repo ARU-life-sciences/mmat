@@ -19,9 +19,10 @@ Five commands:
   itself, without its index files, in FastGA's one-thread order at any thread count (`--fastga 1.2`
   for FastGA 1.2's: on four genome pairs up to two bat genomes, 1.23 million lines, the same lines
   once sorted, 2.5 to 4.3 times faster at 8 threads).
-  `-F pafx` and `-F pafm` add FastGA's CIGARs (`-pafx`, `-pafm`) and `-F psl` writes its PSL
-  (`-psl`; for FastGA 1.2 on the same four pairs, the same lines once sorted, at 16 threads 2.3 to
-  4.5 times faster than FastGA and its converter together, and 1 to 19 seconds slower than
+  `-F pafx` and `-F pafm` add FastGA's CIGARs (`-pafx`, `-pafm`), `-F pafs` and `-F pafS` add
+  `cs:Z:` base-difference tags (`-pafs`, `-pafS`, or combined as `-F pafxs`), and `-F psl` writes
+  its PSL (`-psl`; for FastGA 1.2 on the same four pairs, the same lines once sorted, at 16 threads
+  2.3 to 4.5 times faster than FastGA and its converter together, and 1 to 19 seconds slower than
   without).
   `-F sam` and `-F cram` write the same alignments as SAM or CRAM records, with the second genome
   as the reference (PAF's target) and the -pafx paths as CIGARs (`--eqx` for = and X), primary,

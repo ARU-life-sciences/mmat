@@ -35,9 +35,9 @@
 //!    with the same start or end as another, fused with another where both
 //!    pass the same point on a multiple of 100 bases of A, or boxed in by
 //!    another, are dropped.
-//! 7. **Paths**, for CIGARs and PSL. Each alignment keeps its trace (the
-//!    differences and B's bases in each 100 bases of A, two bytes each),
-//!    from which its path through the bases is found again between the
+//! 7. **Paths**, for CIGARs, `cs:Z:` tags and PSL. Each alignment keeps its
+//!    trace (the differences and B's bases in each 100 bases of A, two bytes
+//!    each), from which its path through the bases is found again between the
 //!    trace points and improved where gaps can move, as FastGA's ALNtoPAF
 //!    and ALNtoPSL find it.
 
@@ -68,7 +68,7 @@ pub use seeds::SeedCounts;
 pub use to_sam::align_cram;
 pub use to_sam::align_sam;
 
-use crate::paf::CigarTag;
+use crate::paf::{CigarTag, CsTag};
 use crate::{Cigar, Error, Genome, Result, Span, par};
 use chain::{ChainParams, Frame, Placed};
 use contig::{Contig, contigs};
@@ -87,7 +87,8 @@ pub enum FastgaVersion {
     V1_2,
     /// FastGA 1.5.1 (the default): GIXmake 1.5's `TMap` syncmers, all syncmer
     /// 40-mers kept in the index and filtered by `freq` during the adaptive
-    /// seed merge, and ALNtoPAF 1.5's truncated `dv:f:`.
+    /// seed merge, and ALNtoPAF 1.5's truncated `dv:f:` and `cs:Z:` tags
+    /// (`-pafs` / `-pafS`).
     #[default]
     V1_5,
 }
@@ -129,6 +130,10 @@ pub struct AlignOptions {
     /// it as [`GenomeAlignment::cigar`]. [`CigarTag::None`], the default,
     /// leaves it out (`-paf`). [`align_psl`] finds it whatever this says.
     pub cigar: CigarTag,
+    /// Whether [`align`] writes a `cs:Z:` base-difference tag on each PAF
+    /// line ([`CsTag::Short`] for FastGA 1.5's `-pafs`, [`CsTag::Long`] for
+    /// `-pafS`).
+    pub cs: CsTag,
     /// Which FastGA release to match (`FastgaVersion::V1_5` by default).
     pub fastga: FastgaVersion,
     /// For testing: a file for a line per hit and per local alignment, as
@@ -147,6 +152,7 @@ impl Default for AlignOptions {
             memory: 0,
             temp_dir: None,
             cigar: CigarTag::None,
+            cs: CsTag::None,
             fastga: FastgaVersion::V1_5,
             calls: None,
         }
@@ -630,7 +636,12 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     let logging = calls.is_some();
     let mut events = dedup::Events::default();
     let mut found: Vec<hits::Aln> = Vec::new();
-    let paths = matches!(out, Out::Psl(_)) || (opts.cigar != CigarTag::None && !matches!(out, Out::Counts));
+    let paths = match out {
+        Out::Counts => false,
+        Out::Psl(_) => true,
+        Out::Paf(_) => opts.cigar != CigarTag::None || opts.cs != CsTag::None,
+        Out::Each(_) => opts.cigar != CigarTag::None,
+    };
     let keep = match out {
         Out::Counts => hits::Keep::Count,
         _ if paths => hits::Keep::Traces,
@@ -805,13 +816,14 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
             let sb = sb.as_ref().unwrap_or(&sa);
             let tag = opts.cigar;
+            let cs = opts.cs;
             let misses = with_paths(&found, threads, |w, x, buf: &mut Vec<u8>| {
                 let diffs = found_paths.find(w, x).map_err(|e| no_path(x, e))?;
                 let mut c = found_paths.cigar(w, x).map_err(|e| no_path(x, e))?;
                 if x.comp {
                     c.reverse();
                 }
-                paf::line_path(buf, &sa, sb, x, diffs, &c, tag, ver);
+                paf::line_path(buf, &sa, sb, x, diffs, &c, tag, cs, ver, &mut w.q_buf, &mut w.t_buf);
                 Ok(())
             }, |buf: Vec<u8>| Ok(out.write_all(&buf)?))?;
             diag.path_misses = misses;

@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mmat::align::{AlignOptions, Counts, FastgaVersion, IndexCounts};
-use mmat::paf::CigarTag;
+use mmat::paf::{CigarTag, CsTag};
 use mmat::search::{Placement, SearchOptions, Task, place, search};
 use mmat::{Genome, Hit, Index, IndexOptions, blast, sam};
 
@@ -67,20 +67,65 @@ struct CompatArgs {
     help: Option<bool>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AlignFormat {
-    /// PAF without CIGARs (FastGA -paf)
-    Paf,
-    /// PAF with a cg:Z: CIGAR of =, X, I and D (FastGA -pafx)
-    Pafx,
-    /// PAF with a cg:Z: CIGAR of M, I and D (FastGA -pafm)
-    Pafm,
+    /// PAF, optionally with cg:Z: (x or m) and/or cs:Z: (s or S)
+    Paf(CigarTag, CsTag),
     /// PSL (FastGA -psl)
     Psl,
     /// SAM: a record per alignment, the target genome the reference
     Sam,
     /// CRAM: the same records, with the target genome as the reference
     Cram,
+}
+
+fn parse_align_format(s: &str) -> Result<AlignFormat, String> {
+    match s {
+        "psl" | "PSL" => return Ok(AlignFormat::Psl),
+        "sam" | "SAM" => return Ok(AlignFormat::Sam),
+        "cram" | "CRAM" => return Ok(AlignFormat::Cram),
+        _ => {}
+    }
+    if let Some(rest) = s.strip_prefix("paf") {
+        let (mut m, mut x, mut cs_s, mut cs_l) = (false, false, false, false);
+        for ch in rest.chars() {
+            match ch {
+                'm' => m = true,
+                'x' => x = true,
+                's' => cs_s = true,
+                'S' => cs_l = true,
+                _ => {
+                    return Err(format!(
+                        "'{s}' is not an output format (expected paf, pafx, pafm, pafs, pafS, pafxs, psl, sam or cram)"
+                    ));
+                }
+            }
+        }
+        if m && x {
+            return Err(format!("'{s}': choose at most one of m and x for cg:Z:"));
+        }
+        if cs_s && cs_l {
+            return Err(format!("'{s}': choose at most one of s and S for cs:Z:"));
+        }
+        let cg = if x {
+            CigarTag::Eqx
+        } else if m {
+            CigarTag::M
+        } else {
+            CigarTag::None
+        };
+        let cs = if cs_s {
+            CsTag::Short
+        } else if cs_l {
+            CsTag::Long
+        } else {
+            CsTag::None
+        };
+        return Ok(AlignFormat::Paf(cg, cs));
+    }
+    Err(format!(
+        "'{s}' is not an output format (expected paf, pafx, pafm, pafs, pafS, pafxs, psl, sam or cram)"
+    ))
 }
 
 fn parse_fastga_version(s: &str) -> Result<FastgaVersion, String> {
@@ -157,9 +202,9 @@ struct AlignArgs {
     /// Directory for the temp files [default: $TMPDIR] (FastGA -P)
     #[arg(short = 'P', long, value_name = "DIR")]
     temp_dir: Option<PathBuf>,
-    /// Output format: paf, pafx, pafm or psl (FastGA -paf, -pafx, -pafm,
-    /// -psl), or sam or cram (see Output below)
-    #[arg(short = 'F', long, value_enum, default_value_t = AlignFormat::Paf, value_name = "FORMAT", hide_possible_values = true)]
+    /// Output format: paf, pafx, pafm, pafs, pafS, pafxs or psl (FastGA
+    /// -paf[mxsS]*, -psl), or sam or cram (see Output below)
+    #[arg(short = 'F', long, default_value = "paf", value_name = "FORMAT", value_parser = parse_align_format)]
     format: AlignFormat,
     /// With -F sam: CIGARs of =, X, I and D rather than M, I and D
     /// (minimap2's --eqx)
@@ -588,11 +633,10 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
     opts.threads = a.common.threads;
     opts.memory = a.memory.unwrap_or(0);
     opts.temp_dir = a.temp_dir.clone();
-    opts.cigar = match a.format {
-        AlignFormat::Pafx => CigarTag::Eqx,
-        AlignFormat::Pafm => CigarTag::M,
-        _ => CigarTag::None,
-    };
+    if let AlignFormat::Paf(cg, cs) = a.format {
+        opts.cigar = cg;
+        opts.cs = cs;
+    }
     let sam_out = matches!(a.format, AlignFormat::Sam | AlignFormat::Cram) && a.counts.is_none();
     if a.eqx && a.format != AlignFormat::Sam {
         bail!("--eqx is for -F sam (CRAM keeps no = or X: its readers give M)");

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use mmat::align::{AlignOptions, FastgaVersion, GenomeAlignment, align, align_each, align_psl, counts};
-use mmat::paf::CigarTag;
+use mmat::paf::{CigarTag, CsTag};
 use mmat::{Genome, Op};
 
 fn data(f: &str) -> PathBuf {
@@ -504,31 +504,36 @@ fn fastga15() -> HashMap<String, String> {
 }
 
 /// FastGA 1.5.1 parity (the default): TMap syncmer sampling, deferred
-/// frequency filtering, truncated `dv:f:`, `-pafx` / `-pafm` / `-psl`,
-/// self-alignment without ring wrap, and thread-count determinism, against
-/// C FastGA 1.5.1 (`bench/fastga15_paf.sh`).
+/// frequency filtering, truncated `dv:f:`, `-pafx` / `-pafm` / `-pafs` /
+/// `-pafS` (`cs:Z:` tags) / `-psl`, self-alignment without ring wrap, and
+/// thread-count determinism, against C FastGA 1.5.1 (`bench/fastga15_paf.sh`).
 #[test]
 fn fastga_v15_paf_psl_and_counts() {
     let want = fastga15();
     let ga = Genome::open(data("a.fa.gz")).unwrap();
     let gb = Genome::open(data("b.fa.gz")).unwrap();
 
-    for (cigar, key) in [
-        (CigarTag::None, "pair_paf"),
-        (CigarTag::Eqx, "pair_pafx"),
-        (CigarTag::M, "pair_pafm"),
+    for (cigar, cs, key) in [
+        (CigarTag::None, CsTag::None, "pair_paf"),
+        (CigarTag::Eqx, CsTag::None, "pair_pafx"),
+        (CigarTag::M, CsTag::None, "pair_pafm"),
+        (CigarTag::None, CsTag::Short, "pair_pafs"),
+        (CigarTag::None, CsTag::Long, "pair_pafS"),
+        (CigarTag::Eqx, CsTag::Short, "pair_pafxs"),
+        (CigarTag::M, CsTag::Long, "pair_pafmS"),
     ] {
         let mut ref_out = None;
         for t in [1, 2, 4] {
             let mut o = AlignOptions::default();
             o.threads = t;
             o.cigar = cigar;
+            o.cs = cs;
             let mut out = Vec::new();
             let n = align(&ga, Some(&gb), &o, &mut out).unwrap();
             let got = String::from_utf8(out).unwrap();
             assert_eq!(sorted(&got), sorted(&want[key]), "{key} T{t}");
             assert_eq!(n.non_redundant as usize, want[key].lines().count());
-            if t == 2 && cigar == CigarTag::None {
+            if t == 2 && cigar == CigarTag::None && cs == CsTag::None {
                 assert_eq!(n.fastga_report(&o), want["counts_pairT2"]);
             }
             if let Some(prev) = &ref_out {
@@ -550,15 +555,21 @@ fn fastga_v15_paf_psl_and_counts() {
     assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["swap_paf"]));
 
     out.clear();
+    o.cigar = CigarTag::Eqx;
+    o.cs = CsTag::Short;
+    align(&gb, Some(&ga), &o, &mut out).unwrap();
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["swap_pafxs"]));
+
+    out.clear();
     let mut o_opts = AlignOptions::default();
     fastga_opts(&mut o_opts);
     o_opts.threads = 1;
     align(&ga, Some(&gb), &o_opts, &mut out).unwrap();
     assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["pairopts_paf"]));
 
-    for (g, paf_key, counts_key, psl_key) in [
-        (&ga, "selfa_paf", "counts_selfaT2", Some("selfa_psl")),
-        (&gb, "selfb_paf", "counts_selfbT2", None),
+    for (g, paf_key, counts_key, psl_key, pafxs_key) in [
+        (&ga, "selfa_paf", "counts_selfaT2", Some("selfa_psl"), Some("selfa_pafxs")),
+        (&gb, "selfb_paf", "counts_selfbT2", None, None),
     ] {
         let mut o = AlignOptions::default();
         o.threads = 2;
@@ -572,5 +583,33 @@ fn fastga_v15_paf_psl_and_counts() {
             align_psl(g, None, &o, &mut out).unwrap();
             assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want[pk]));
         }
+        if let Some(xk) = pafxs_key {
+            o.threads = 2;
+            o.cigar = CigarTag::Eqx;
+            o.cs = CsTag::Short;
+            out.clear();
+            align(g, None, &o, &mut out).unwrap();
+            assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want[xk]));
+        }
     }
+
+    let mmat = env!("CARGO_BIN_EXE_mmat");
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let cli = Command::new(mmat)
+        .args(["align", "-t", "2", "-F", "pafxs"])
+        .arg(data("a.fa.gz"))
+        .arg(data("b.fa.gz"))
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+    assert_eq!(sorted(&String::from_utf8(cli.stdout.clone()).unwrap()), sorted(&want["pair_pafxs"]));
+
+    let compat = Command::new(mmat)
+        .args(["compat", "FastGA", "-T2", "-pafxs", "a.fa.gz", "b.fa.gz"])
+        .current_dir(data(""))
+        .env("TMPDIR", &tmp)
+        .output()
+        .unwrap();
+    assert!(compat.status.success(), "{}", String::from_utf8_lossy(&compat.stderr));
+    assert_eq!(compat.stdout, cli.stdout);
 }
