@@ -27,7 +27,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::{Error, Result};
 
 /// The temp files of a store: a bucket's blocks go to file `bucket % FILES`.
-const FILES: usize = 16;
+const FILES: usize = 64;
 
 /// What a store holds, and how a block of them is encoded.
 pub(crate) trait Record: Copy + Send + Default {

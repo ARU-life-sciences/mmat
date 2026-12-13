@@ -64,6 +64,7 @@ fn write_dv(out: &mut Vec<u8>, la: i32, matches: i32, ver: FastgaVersion) {
 }
 
 /// Appends the PAF line of an alignment of `a` with `b`.
+#[inline]
 pub(crate) fn line(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, ver: FastgaVersion) {
     ends(out, a, b, r);
     let la = r.aepos - r.abpos;
@@ -108,6 +109,7 @@ fn b_ends(cb: Contig, comp: bool, bb: i32, be: i32) -> (i64, i64) {
 /// [`CigarTag::Eqx`], `-pafm` with [`CigarTag::M`], `-pafs` / `-pafS` with
 /// [`CsTag::Short`] / [`CsTag::Long`]): `diffs` its differences and `cigar`
 /// the path read along B's forward strand.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn line_path(
     out: &mut Vec<u8>,

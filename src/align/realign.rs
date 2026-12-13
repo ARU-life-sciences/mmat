@@ -35,7 +35,6 @@ use super::contig::Contig;
 use super::hits::{self, Aln};
 use crate::{Cigar, Genome, Op};
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 /// FastGA's trace spacing on A (`TSPACE`).
@@ -720,7 +719,8 @@ pub(crate) struct Paths<'g> {
     cb: &'g [Contig],
     /// the lists of traces the alignments' `list` and `at` point into
     lists: &'g [Vec<u8>],
-    loaded: Mutex<HashMap<u32, Weak<Vec<u8>>>>,
+    /// per-contig slot so threads on distinct A contigs never block each other
+    loaded: Vec<Mutex<Weak<Vec<u8>>>>,
 }
 
 /// One thread's memory for finding paths.
@@ -753,20 +753,19 @@ impl Worker {
 
 impl<'g> Paths<'g> {
     pub(crate) fn new(a: &'g Genome, ca: &'g [Contig], b: &'g Genome, cb: &'g [Contig], lists: &'g [Vec<u8>]) -> Paths<'g> {
-        Paths { a, ca, b, cb, lists, loaded: Mutex::new(HashMap::new()) }
+        let loaded = (0..ca.len()).map(|_| Mutex::new(Weak::new())).collect();
+        Paths { a, ca, b, cb, lists, loaded }
     }
 
-    /// A's contig `actg`, loaded once while any thread is on it.
+    /// A's contig `actg`, loaded once while any thread is on it, without
+    /// blocking threads that are loading other contigs.
     fn contig(&self, actg: u32) -> Arc<Vec<u8>> {
-        let mut m = self.loaded.lock().unwrap();
-        if let Some(v) = m.get(&actg).and_then(Weak::upgrade) {
+        let mut slot = self.loaded[actg as usize].lock().unwrap();
+        if let Some(v) = slot.upgrade() {
             return v;
         }
         let v = Arc::new(a_contig(self.a, self.ca[actg as usize]));
-        if m.len() >= 1024 {
-            m.retain(|_, w| w.strong_count() > 0);
-        }
-        m.insert(actg, Arc::downgrade(&v));
+        *slot = Arc::downgrade(&v);
         v
     }
 
@@ -808,7 +807,7 @@ pub(crate) fn pieces(found: &[Aln]) -> Vec<std::ops::Range<usize>> {
     let (mut start, mut cost) = (0, 0u64);
     for (i, x) in found.iter().enumerate() {
         cost += (x.aepos - x.abpos) as u64 + 1000;
-        if cost >= 1 << 21 || i + 1 - start >= 1024 {
+        if cost >= 1 << 19 || i + 1 - start >= 256 {
             out.push(start..i + 1);
             start = i + 1;
             cost = 0;

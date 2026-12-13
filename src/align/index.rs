@@ -280,40 +280,63 @@ fn scan_index_in(
     parts: &Store<u64>,
     stretch: u64,
 ) -> Result<()> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     let v15 = ver == FastgaVersion::V1_5;
     // the stretches are about the same size, and each gives nothing back
     let items = stretches(contigs, stretch);
-    let window = items.len().div_ceil(threads);
-    par::ordered_window(
-        threads,
-        window,
-        items.into_iter(),
-        Scatter::new,
-        |sc, spans| {
-            for sp in &spans {
-                let c = &contigs[sp.ci];
-                let end = (sp.hi + TMER - 1).min(c.len);
-                let w = g.words(c.seq as usize);
-                let codes = (c.start + sp.lo..c.start + end).map(|p| ((w[(p / 32) as usize] >> (62 - 2 * (p % 32))) & 3) as u8);
-                let ci = sp.ci as u32;
-                let put = |j, fwd, rev| {
-                    if let Some(b) = fwd {
-                        sc.put(b, pack.post(ci, j, false), parts);
+    let workers = par::resolve(threads).min(items.len().max(1));
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let err: Mutex<Option<crate::Error>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut sc = Scatter::new();
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
                     }
-                    if let Some(b) = rev {
-                        sc.put(b, pack.post(ci, j, true), parts);
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(spans) = items.get(idx) else { break };
+                    for sp in spans {
+                        let c = &contigs[sp.ci];
+                        let end = (sp.hi + TMER - 1).min(c.len);
+                        let w = g.words(c.seq as usize);
+                        let codes = (c.start + sp.lo..c.start + end)
+                            .map(|p| ((w[(p / 32) as usize] >> (62 - 2 * (p % 32))) & 3) as u8);
+                        let ci = sp.ci as u32;
+                        let put = |j, fwd, rev| {
+                            if let Some(b) = fwd {
+                                sc.put(b, pack.post(ci, j, false), parts);
+                            }
+                            if let Some(b) = rev {
+                                sc.put(b, pack.post(ci, j, true), parts);
+                            }
+                        };
+                        if v15 {
+                            scan_contig_with::<true>(c.len, sp.lo, codes, put);
+                        } else {
+                            scan_contig_with::<false>(c.len, sp.lo, codes, put);
+                        }
                     }
-                };
-                if v15 {
-                    scan_contig_with::<true>(c.len, sp.lo, codes, put);
-                } else {
-                    scan_contig_with::<false>(c.len, sp.lo, codes, put);
+                    if let Some(e) = sc.failed.take() {
+                        stop.store(true, Ordering::Relaxed);
+                        err.lock().unwrap().get_or_insert(e);
+                        return;
+                    }
                 }
-            }
-            sc.finish(parts)
-        },
-        |()| Ok(true),
-    )?;
+                if let Err(e) = sc.finish(parts) {
+                    stop.store(true, Ordering::Relaxed);
+                    err.lock().unwrap().get_or_insert(e);
+                }
+            });
+        }
+    });
+    if let Some(e) = err.into_inner().unwrap() {
+        return Err(e);
+    }
     parts.flush()
 }
 
@@ -587,16 +610,15 @@ impl Table<'_> {
 /// first 6 bases) share from their start (40 if equal).
 #[inline]
 pub(crate) fn lcp_entries(x: u128, y: u128) -> u32 {
-    let d = (x ^ y) & !META;
-    if d == 0 { KMER as u32 } else { 6 + d.leading_zeros() / 2 }
+    6 + ((x ^ y) | META).leading_zeros() / 2
 }
 
 /// The bits of an entry in a part that hold bases `7..=len` of its 40-mer
-/// (`len` in `6..=40`; the first 6 bases are fixed by the part).
+/// (`len` in `7..=40`; the first 6 bases are fixed by the part).
 #[inline]
 pub(crate) fn first_bases(len: u32) -> u128 {
-    debug_assert!((6..=KMER as u32).contains(&len));
-    if len == 6 { 0 } else { !0u128 << (128 - 2 * (len - 6)) }
+    debug_assert!((7..=KMER as u32).contains(&len));
+    !0u128 << (140 - 2 * len)
 }
 
 /// An entry's position.

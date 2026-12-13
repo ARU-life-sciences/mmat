@@ -849,7 +849,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     // contig, start, B contig, strand, then the order written, which within
     // a pair (no two share the first four) is the order its alignments are
     // left in; a stable sort keeps that
-    found.sort_by_key(|x| (x.actg, x.abpos, x.bctg, x.comp));
+    par::sort_by_key(&mut found, threads, |x| (x.actg, x.abpos, x.bctg, x.comp));
     let cbs = cb.as_deref().unwrap_or(&ca);
     let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists);
     match out {

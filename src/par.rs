@@ -225,6 +225,128 @@ where
     })
 }
 
+/// Stably sorts `v` by `key` across up to `threads` threads using parallel
+/// chunk sorts followed by co-ranked parallel merges, falling back to
+/// [`slice::sort_by_key`] when `threads <= 1` or `v` is small.
+pub(crate) fn sort_by_key<T: Copy + Send + Sync, K: Ord>(
+    v: &mut [T],
+    threads: usize,
+    key: impl Fn(&T) -> K + Sync,
+) {
+    let threads = resolve(threads);
+    if threads <= 1 || v.len() < 32_768 {
+        v.sort_by_key(key);
+        return;
+    }
+    let n = v.len();
+    let parts = threads.min(n / 8_192).max(2);
+    let bounds: Vec<usize> = (0..=parts).map(|p| p * n / parts).collect();
+
+    // Sort contiguous leaf slices in parallel (preserving relative order within each).
+    std::thread::scope(|sc| {
+        let mut rem = &mut v[..];
+        for p in 0..parts {
+            let len = bounds[p + 1] - bounds[p];
+            let (chunk, rest) = rem.split_at_mut(len);
+            rem = rest;
+            let key = &key;
+            sc.spawn(move || chunk.sort_by_key(key));
+        }
+    });
+
+    let mut tmp = v.to_vec();
+    let mut in_tmp = false;
+    let mut width = 1usize;
+    while width < parts {
+        let (src, dst): (&[T], &mut [T]) = if in_tmp { (&tmp, v) } else { (v, &mut tmp) };
+        let groups = parts.div_ceil(2 * width);
+        let sub_per = (threads / groups.max(1)).max(1);
+        std::thread::scope(|sc| {
+            let mut rem_dst = dst;
+            for g in 0..groups {
+                let c0 = g * 2 * width;
+                let c1 = (c0 + width).min(parts);
+                let c2 = (c0 + 2 * width).min(parts);
+                let (lo, mid, hi) = (bounds[c0], bounds[c1], bounds[c2]);
+                let (group_dst, next_dst) = rem_dst.split_at_mut(hi - lo);
+                rem_dst = next_dst;
+                let (left, right) = (&src[lo..mid], &src[mid..hi]);
+                if right.is_empty() {
+                    let sub = sub_per.min(left.len().div_ceil(16_384).max(1));
+                    let mut d = group_dst;
+                    for s in 0..sub {
+                        let a = s * left.len() / sub;
+                        let b = (s + 1) * left.len() / sub;
+                        let (dc, dr) = d.split_at_mut(b - a);
+                        d = dr;
+                        let sc_src = &left[a..b];
+                        sc.spawn(move || dc.copy_from_slice(sc_src));
+                    }
+                    continue;
+                }
+                let sub = sub_per.min(left.len().div_ceil(8_192).max(1));
+                let mut l_cuts = Vec::with_capacity(sub + 1);
+                let mut r_cuts = Vec::with_capacity(sub + 1);
+                l_cuts.push(0);
+                r_cuts.push(0);
+                for s in 1..sub {
+                    let lc = s * left.len() / sub;
+                    let k = key(&left[lc]);
+                    let rc = right.partition_point(|y| key(y) < k);
+                    l_cuts.push(lc);
+                    r_cuts.push(rc);
+                }
+                l_cuts.push(left.len());
+                r_cuts.push(right.len());
+
+                let mut d = group_dst;
+                for s in 0..sub {
+                    let (a, b) = (&left[l_cuts[s]..l_cuts[s + 1]], &right[r_cuts[s]..r_cuts[s + 1]]);
+                    let (dc, dr) = d.split_at_mut(a.len() + b.len());
+                    d = dr;
+                    let key = &key;
+                    sc.spawn(move || merge_stable(a, b, dc, key));
+                }
+            }
+        });
+        in_tmp = !in_tmp;
+        width *= 2;
+    }
+    if in_tmp {
+        let sub = threads.min(n.div_ceil(16_384).max(1));
+        std::thread::scope(|sc| {
+            let mut rem = &mut v[..];
+            for s in 0..sub {
+                let a = s * n / sub;
+                let b = (s + 1) * n / sub;
+                let (dc, dr) = rem.split_at_mut(b - a);
+                rem = dr;
+                let sc_src = &tmp[a..b];
+                sc.spawn(move || dc.copy_from_slice(sc_src));
+            }
+        });
+    }
+}
+
+fn merge_stable<T: Copy, K: Ord>(a: &[T], b: &[T], dst: &mut [T], key: impl Fn(&T) -> K) {
+    let (mut ia, mut ib, mut o) = (0, 0, 0);
+    while ia < a.len() && ib < b.len() {
+        if key(&b[ib]) < key(&a[ia]) {
+            dst[o] = b[ib];
+            ib += 1;
+        } else {
+            dst[o] = a[ia];
+            ia += 1;
+        }
+        o += 1;
+    }
+    if ia < a.len() {
+        dst[o..].copy_from_slice(&a[ia..]);
+    } else if ib < b.len() {
+        dst[o..].copy_from_slice(&b[ib..]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +455,30 @@ mod tests {
             .unwrap_err();
             assert_eq!(e.to_string(), "item 200");
             assert_eq!(seen, (0..200).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn parallel_stable_sort_matches_std() {
+        let mut x = 0xfeed_face_cafe_beefu64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for n in [0, 1, 17, 40_000, 150_000] {
+            // Many equal keys (k / 16 and explicit constant runs) to verify stability.
+            let pairs: Vec<(u32, u32)> = (0..n as u32)
+                .map(|i| (if i % 7 == 0 { 42 } else { (next() % 4_000) as u32 / 4 }, i))
+                .collect();
+            let mut want = pairs.clone();
+            want.sort_by_key(|p| p.0);
+            for t in [1, 2, 3, 4, 8, 20] {
+                let mut got = pairs.clone();
+                sort_by_key(&mut got, t, |p| p.0);
+                assert_eq!(got, want, "stable n={n} t={t}");
+            }
         }
     }
 }
