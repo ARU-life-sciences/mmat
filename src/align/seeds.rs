@@ -2,13 +2,10 @@
 //! FastGA 1.5.1, and `old_merge_thread` / `old_self_merge_thread` in 1.2):
 //! each 40-mer of the first genome's index is matched to the second's as
 //! far as it can be, and seeds are made where that longest match is seen
-//! fewer than `freq` times.
+//! fewer than `freq` times (and not soft-masked).
 
 use super::FastgaVersion;
-use super::index::{KMER, Table, first_bases, lcp_entries, post};
-
-/// The position bits of an index entry.
-const POST: u128 = (1 << 48) - 1;
+use super::index::{KMER, META, Table, first_bases, lcp_entries, mask_len, post};
 
 /// Counts as FastGA reports them after its seed merge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,12 +50,18 @@ const MIN_SEED: u32 = 12;
 /// fewer than `freq` times in all, each forward position of `x` is paired
 /// with each of their positions. `seed(a_post, b_post, len)` gets each pair.
 ///
+/// Frequency counting (`total >= freq`) always counts all matching positions
+/// in `b` before soft-mask filtering, matching `FastGA.c:819-826`. When
+/// `soft_mask` is enabled, any entry whose masked prefix length is at least
+/// `len` (`pbg >= len`) is skipped.
+///
 /// The 40-mers are compared as their entries ([`Table::head`]): `x`'s with
-/// its position cleared is below every entry of a greater or equal 40-mer.
+/// its metadata cleared is below every entry of a greater or equal 40-mer.
 pub(crate) fn merge(
     a: &Table,
     b: &Table,
     freq: u32,
+    soft_mask: bool,
     ver: FastgaVersion,
     n: &mut SeedCounts,
     mut seed: impl FnMut(u64, u64, u32),
@@ -67,7 +70,7 @@ pub(crate) fn merge(
     let v12 = ver == FastgaVersion::V1_2;
     let mut p = 0;
     for ai in 0..a.len() {
-        let x = a.head(ai) & !POST;
+        let x = a.head(ai) & !META;
         while p < nb && b.head(p) < x {
             p += 1;
         }
@@ -95,19 +98,39 @@ pub(crate) fn merge(
             continue;
         }
         let bs = b.entries(lo..hi);
-        for &ae in a.entries(ai..ai + 1) {
-            let ap = post(ae);
-            if ap & 1 != 0 {
-                // a reverse position
-                continue;
+        if !soft_mask {
+            for &ae in a.entries(ai..ai + 1) {
+                let ap = post(ae);
+                if ap & 1 != 0 {
+                    // a reverse position
+                    continue;
+                }
+                n.seeds += total as u64;
+                n.length += total as u64 * len as u64;
+                if v12 {
+                    n.positions += 1;
+                }
+                for &be in bs {
+                    seed(ap, post(be), len);
+                }
             }
-            n.seeds += total as u64;
-            n.length += total as u64 * len as u64;
-            if v12 {
-                n.positions += 1;
-            }
-            for &be in bs {
-                seed(ap, post(be), len);
+        } else {
+            for &ae in a.entries(ai..ai + 1) {
+                let ap = post(ae);
+                if ap & 1 != 0 || mask_len(ae) >= len {
+                    continue;
+                }
+                if v12 {
+                    n.positions += 1;
+                }
+                for &be in bs {
+                    if mask_len(be) >= len {
+                        continue;
+                    }
+                    n.seeds += 1;
+                    n.length += len as u64;
+                    seed(ap, post(be), len);
+                }
             }
         }
     }
@@ -235,13 +258,14 @@ impl SelfRaw {
 pub(crate) fn merge_self(
     a: &Table,
     freq: u32,
+    soft_mask: bool,
     ver: FastgaVersion,
     n: &mut SelfRaw,
     seed: impl FnMut(u64, u64, u32),
 ) {
     match ver {
-        FastgaVersion::V1_5 => merge_self_v15(a, freq, n, seed),
-        FastgaVersion::V1_2 => merge_self_v12(a, freq, n, seed),
+        FastgaVersion::V1_5 => merge_self_v15(a, freq, soft_mask, n, seed),
+        FastgaVersion::V1_2 => merge_self_v12(a, freq, soft_mask, n, seed),
     }
 }
 
@@ -250,15 +274,21 @@ pub(crate) fn merge_self(
 /// total positions, `c > 1` copies of a 40-mer are dropped at `c >= freq` and
 /// otherwise have `plen == 40`, and there is no 4,096-entry ring buffer
 /// wrap-around self-pairing).
-fn merge_self_v15(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u64, u64, u32)) {
+fn merge_self_v15(
+    a: &Table,
+    freq: u32,
+    soft_mask: bool,
+    n: &mut SelfRaw,
+    mut seed: impl FnMut(u64, u64, u32),
+) {
     let nk = a.len();
     let near = |x: u128, i: usize| {
         let l = lcp_entries(x, a.head(i));
         if l >= MIN_SEED { l } else { MIN_SEED - 1 }
     };
     for xi in 0..nk {
-        let x = a.head(xi) & !POST;
-        let pfx = (x >> 112) as usize & 0xffff;
+        let x = a.head(xi) & !META;
+        let pfx = a.prefix8(xi);
         let c = a.count(xi);
         n.kmers[pfx] += c as u64;
         let own = a.entries(xi..xi + 1);
@@ -266,13 +296,30 @@ fn merge_self_v15(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u6
             if c >= freq {
                 continue;
             }
-            let pairs = c as u64 * (c as u64 - 1);
-            n.seeds[pfx] += pairs;
-            n.length[pfx] += pairs * KMER;
-            for &p in own {
-                for &q in own {
-                    if p != q {
-                        seed(post(p), post(q), KMER as u32);
+            if !soft_mask {
+                let pairs = c as u64 * (c as u64 - 1);
+                n.seeds[pfx] += pairs;
+                n.length[pfx] += pairs * KMER;
+                for &p in own {
+                    for &q in own {
+                        if p != q {
+                            seed(post(p), post(q), KMER as u32);
+                        }
+                    }
+                }
+            } else {
+                for (ip, &pe) in own.iter().enumerate() {
+                    if mask_len(pe) >= KMER as u32 {
+                        continue;
+                    }
+                    let p = post(pe);
+                    for (iq, &qe) in own.iter().enumerate() {
+                        if ip == iq || mask_len(qe) >= KMER as u32 {
+                            continue;
+                        }
+                        n.seeds[pfx] += 1;
+                        n.length[pfx] += KMER;
+                        seed(p, post(qe), KMER as u32);
                     }
                 }
             }
@@ -299,18 +346,40 @@ fn merge_self_v15(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u6
         if total >= freq {
             continue;
         }
-        n.seeds[pfx] += total as u64 - 1;
-        n.length[pfx] += (total as u64 - 1) * len as u64;
-        let p = post(own[0]);
-        for &q in a.entries(lo..hi) {
-            if post(q) != p {
-                seed(p, post(q), len);
+        if !soft_mask {
+            n.seeds[pfx] += total as u64 - 1;
+            n.length[pfx] += (total as u64 - 1) * len as u64;
+            let p = post(own[0]);
+            for &q in a.entries(lo..hi) {
+                if post(q) != p {
+                    seed(p, post(q), len);
+                }
+            }
+        } else {
+            let pe = own[0];
+            if mask_len(pe) >= len {
+                continue;
+            }
+            let p = post(pe);
+            for &qe in a.entries(lo..hi) {
+                if post(qe) == p || mask_len(qe) >= len {
+                    continue;
+                }
+                n.seeds[pfx] += 1;
+                n.length[pfx] += len as u64;
+                seed(p, post(qe), len);
             }
         }
     }
 }
 
-fn merge_self_v12(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u64, u64, u32)) {
+fn merge_self_v12(
+    a: &Table,
+    freq: u32,
+    soft_mask: bool,
+    n: &mut SelfRaw,
+    mut seed: impl FnMut(u64, u64, u32),
+) {
     const RING: u32 = 4096;
     let nk = a.len();
     // the first 40-mer of the current 12-base panel
@@ -323,13 +392,13 @@ fn merge_self_v12(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u6
     };
     let mut prev: Option<u128> = None;
     for xi in 0..nk {
-        // its entry with the position cleared (see [`merge`])
-        let x = a.head(xi) & !POST;
-        if prev.is_some_and(|p| x >> 104 != p >> 104) {
+        // its entry with the metadata cleared (see [`merge`])
+        let x = a.head(xi) & !META;
+        if prev.is_some_and(|p| (x ^ p) & first_bases(MIN_SEED) != 0) {
             panel = xi;
         }
         prev = Some(x);
-        let pfx = (x >> 112) as usize & 0xffff;
+        let pfx = a.prefix8(xi);
         n.kmers[pfx] += 1;
         let c = a.count(xi);
         // FastGA counts every seed's length as this, even those of 40
@@ -338,14 +407,30 @@ fn merge_self_v12(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u6
         let len = below.max(above);
         let own = a.entries(xi..xi + 1);
         if c > 1 {
-            let pairs = c as u64 * (c as u64 - 1);
-            n.seeds[pfx] += pairs;
-            n.length[pfx] += pairs * len as u64;
-            n.positions += c as u64;
-            for &p in own {
-                for &q in own {
-                    if p != q {
-                        seed(post(p), post(q), KMER as u32);
+            if !soft_mask {
+                let pairs = c as u64 * (c as u64 - 1);
+                n.seeds[pfx] += pairs;
+                n.length[pfx] += pairs * len as u64;
+                n.positions += c as u64;
+                for &p in own {
+                    for &q in own {
+                        if p != q {
+                            seed(post(p), post(q), KMER as u32);
+                        }
+                    }
+                }
+            } else {
+                for (ip, &pe) in own.iter().enumerate() {
+                    if mask_len(pe) >= KMER as u32 {
+                        continue;
+                    }
+                    n.positions += 1;
+                    for (iq, &qe) in own.iter().enumerate() {
+                        if ip != iq && mask_len(qe) < KMER as u32 {
+                            n.seeds[pfx] += 1;
+                            n.length[pfx] += len as u64;
+                            seed(post(pe), post(qe), KMER as u32);
+                        }
                     }
                 }
             }
@@ -370,19 +455,34 @@ fn merge_self_v12(a: &Table, freq: u32, n: &mut SelfRaw, mut seed: impl FnMut(u6
         if total >= freq {
             continue;
         }
-        n.seeds[pfx] += total as u64 - 1;
-        n.length[pfx] += (total as u64 - 1) * len as u64;
-        n.positions += 1;
-        let p = post(own[0]);
-        for &q in a.entries(lo..hi) {
-            if post(q) != p {
-                seed(p, post(q), len);
-            }
+        let pe = own[0];
+        if soft_mask && mask_len(pe) >= len {
+            continue;
         }
-        // where the range and this 40-mer's position are in the ring
-        let (first, mine) = (a.first(lo) - a.first(panel), a.first(xi) - a.first(panel));
-        if mine / RING > first / RING {
-            seed(p, p, len);
+        let p = post(pe);
+        if !soft_mask {
+            n.seeds[pfx] += total as u64 - 1;
+            n.length[pfx] += (total as u64 - 1) * len as u64;
+            n.positions += 1;
+            for &q in a.entries(lo..hi) {
+                if post(q) != p {
+                    seed(p, post(q), len);
+                }
+            }
+            // where the range and this 40-mer's position are in the ring
+            let (first, mine) = (a.first(lo) - a.first(panel), a.first(xi) - a.first(panel));
+            if mine / RING > first / RING {
+                seed(p, p, len);
+            }
+        } else {
+            n.positions += 1;
+            for &qe in a.entries(lo..hi) {
+                if post(qe) != p && mask_len(qe) < len {
+                    n.seeds[pfx] += 1;
+                    n.length[pfx] += len as u64;
+                    seed(p, post(qe), len);
+                }
+            }
         }
     }
 }
@@ -474,18 +574,17 @@ mod tests {
     /// A part's index entries: 40-mers from a few, each a variant of one
     /// before it past its first 12 bases (so many share prefixes of 12 to
     /// 39 bases), each seen 1 to 14 times at random positions.
-    fn entries(seed: u64, n: usize) -> Vec<u128> {
+    fn sample_entries(seed: u64, n: usize) -> Vec<u128> {
         let mut x = seed;
         let mut next = move || {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             x >> 11
         };
-        let part = 0x5a5u128 << 68;
         let mut kmers: Vec<u128> = Vec::new();
         let mut out = Vec::new();
         while out.len() < n {
             let k = if kmers.is_empty() || next() % 5 == 0 {
-                part | ((next() as u128) << 40 | next() as u128) & ((1 << 68) - 1)
+                ((next() as u128) << 40 | next() as u128) & ((1 << 68) - 1)
             } else {
                 // change a base at 13 to 40 of an earlier 40-mer
                 let k = kmers[next() as usize % kmers.len()];
@@ -495,7 +594,7 @@ mod tests {
             };
             kmers.push(k);
             for _ in 0..1 + next() % 14 {
-                out.push(k << 48 | (next() & ((1 << 48) - 1)) as u128);
+                out.push(k << 60 | ((next() & ((1 << 48) - 1)) as u128) << 12);
             }
         }
         out
@@ -504,25 +603,79 @@ mod tests {
     #[test]
     fn merges_match_their_first_form() {
         for s in 0..40 {
-            let (mut ka, mut kb) = (entries(s, 3000), entries(s + 1000, 3000));
+            let (mut ka, mut kb) = (sample_entries(s, 3000), sample_entries(s + 1000, 3000));
             // b shares some of a's 40-mers
-            kb.extend(ka.iter().step_by(3).map(|&e| e ^ 0x10));
+            kb.extend(ka.iter().step_by(3).map(|&e| e ^ (0x10 << 12)));
             let mut na = IndexCounts::default();
             let (ta, tb) = (
-                table(&mut ka, 10, FastgaVersion::V1_2, &mut na),
-                table(&mut kb, 10, FastgaVersion::V1_2, &mut na),
+                table(0x5a5, &mut ka, 10, FastgaVersion::V1_2, &mut na),
+                table(0x5a5, &mut kb, 10, FastgaVersion::V1_2, &mut na),
             );
             let (mut n1, mut n2) = (SeedCounts::default(), SeedCounts::default());
             let (mut s1, mut s2) = (Vec::new(), Vec::new());
-            merge(&ta, &tb, 10, FastgaVersion::V1_2, &mut n1, |a, b, l| s1.push((a, b, l)));
+            merge(&ta, &tb, 10, false, FastgaVersion::V1_2, &mut n1, |a, b, l| s1.push((a, b, l)));
             merge_ref(&ta, &tb, 10, &mut n2, |a, b, l| s2.push((a, b, l)));
             assert!(!s1.is_empty() && s1 == s2 && n1 == n2);
             let (mut r1, mut r2) = (SelfRaw::new(), SelfRaw::new());
             let (mut s1, mut s2) = (Vec::new(), Vec::new());
-            merge_self(&ta, 10, FastgaVersion::V1_2, &mut r1, |a, b, l| s1.push((a, b, l)));
+            merge_self(&ta, 10, false, FastgaVersion::V1_2, &mut r1, |a, b, l| s1.push((a, b, l)));
             merge_self_ref(&ta, 10, &mut r2, |a, b, l| s2.push((a, b, l)));
             assert!(!s1.is_empty() && s1 == s2);
             assert!(r1.seeds == r2.seeds && r1.length == r2.length && r1.kmers == r2.kmers && r1.positions == r2.positions);
         }
+    }
+
+    #[test]
+    fn soft_mask_filters_fully_masked_seeds_only() {
+        use crate::Genome;
+        use crate::align::contig::contigs;
+        use crate::align::index::{PARTS, Packing, entries, scan_index};
+        use crate::align::store::Store;
+
+        let mut x = 99887766u64;
+        let mut rand_seq = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x % 4) as usize]
+                })
+                .collect()
+        };
+        let mut s1 = rand_seq(400);
+        let s2 = s1.clone();
+        for b in &mut s1[100..250] {
+            *b = b.to_ascii_lowercase();
+        }
+        let ga = Genome::from_seqs([("a", s1.as_slice())]);
+        let gb = Genome::from_seqs([("b", s2.as_slice())]);
+        let (ca, cb) = (contigs(&ga), contigs(&gb));
+        let (pa, pb) = (Packing::new(&ca).unwrap(), Packing::new(&cb).unwrap());
+        let ma = crate::align::mask::ContigMasks::build(&ga, &ca, true, &[] as &[&str]).unwrap();
+        let dir = std::env::temp_dir();
+        let (sa, sb) = (Store::new("tma", PARTS, 1 << 20, &dir), Store::new("tmb", PARTS, 1 << 20, &dir));
+        scan_index(&ga, &ca, pa, 1, FastgaVersion::V1_5, &sa).unwrap();
+        scan_index(&gb, &cb, pb, 1, FastgaVersion::V1_5, &sb).unwrap();
+
+        let (mut unmasked_seeds, mut masked_seeds) = (0u64, 0u64);
+        for part in 0..PARTS {
+            let mut ka = entries(&ga, &ca, pa, ma.as_ref(), &sa, part).unwrap();
+            let mut kb = entries(&gb, &cb, pb, None, &sb, part).unwrap();
+            let (mut ia, mut ib) = (IndexCounts::default(), IndexCounts::default());
+            let ta = table(part, &mut ka, 10, FastgaVersion::V1_5, &mut ia);
+            let tb = table(part, &mut kb, 10, FastgaVersion::V1_5, &mut ib);
+            let (mut c0, mut c1) = (SeedCounts::default(), SeedCounts::default());
+            merge(&ta, &tb, 10, false, FastgaVersion::V1_5, &mut c0, |_, _, _| {});
+            merge(&ta, &tb, 10, true, FastgaVersion::V1_5, &mut c1, |ap, _, len| {
+                let st = pa.start(ap);
+                if (100..250).contains(&st) {
+                    assert!(st + (len as u64) > 250, "seed at {st} len {len} should have been masked");
+                }
+            });
+            unmasked_seeds += c0.seeds;
+            masked_seeds += c1.seeds;
+        }
+        assert!(unmasked_seeds > masked_seeds && masked_seeds > 0, "{unmasked_seeds} vs {masked_seeds}");
     }
 }

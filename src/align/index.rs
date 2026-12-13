@@ -2,10 +2,11 @@
 //! (12,8) closed syncmer, on both strands, sorted.
 //!
 //! In FastGA 1.5.1 (the default), s-mers are ordered by GIXmake's `TMap`
-//! permutation and every syncmer 40-mer is kept in the index (with
-//! frequency filtering deferred to the adaptive seed merge); in FastGA 1.2
-//! mode, s-mers use GIXmake 1.2's `hash` and 40-mers seen `freq` or more
-//! times in one genome are dropped from its index.
+//! permutation, every syncmer 40-mer is kept in the index (with frequency
+//! filtering deferred to the adaptive seed merge), and each position carries
+//! its soft-mask prefix length (`pbg`, 0..=40); in FastGA 1.2 mode, s-mers
+//! use GIXmake 1.2's `hash` and 40-mers seen `freq` or more times in one
+//! genome are dropped from its index.
 //!
 //! As FastGA does, mmat scans each genome once and keeps the index in
 //! parts by first 6-mer ([`PARTS`] of them), in memory up to a limit and beyond
@@ -19,6 +20,7 @@ use std::ops::Range;
 
 use super::FastgaVersion;
 use super::contig::Contig;
+use super::mask::ContigMasks;
 use super::store::{Block, Store};
 use crate::mem::prefetch;
 use crate::{Genome, Result, par};
@@ -39,11 +41,11 @@ const KM4: u64 = KMER - 8;
 /// they are always in the same part.
 pub(crate) const PARTS: usize = 1 << 12;
 
-/// The part of an index entry: its first 6 bases.
-#[cfg(test)]
-fn part_of(entry: u128) -> usize {
-    (entry >> (48 + 68)) as usize
-}
+/// Low 60 bits of an index entry: 48 bits of packed position (`bits 12..60`)
+/// and 12 bits holding the soft-mask prefix length `pbg` (`bits 0..8`).
+/// The top 68 bits (`bits 60..128`) hold bases 7..=40 of the 40-mer (whose
+/// first 6 bases are the part index).
+pub(crate) const META: u128 = (1u128 << 60) - 1;
 
 /// GIXmake 1.2's `hash`: a shuffle of the 256 4-mers, used to order s-mers.
 const HASH: [u32; 256] = {
@@ -315,29 +317,59 @@ fn scan_index_in(
     parts.flush()
 }
 
-/// Takes the positions of part `b` from `parts` as index entries: each
-/// position's 40-mer, read from the genome, in the top 80 bits and the
-/// position in the low 48.
-pub(crate) fn entries(g: &Genome, contigs: &[Contig], pack: Packing, parts: &Store<u64>, b: usize) -> Result<Vec<u128>> {
+/// Takes the positions of part `b` from `parts` as index entries: bases
+/// 7..=40 of each position's 40-mer, read from the genome, in the top 68
+/// bits, the packed position in bits `12..60`, and the soft-mask prefix
+/// length `pbg` (`0..=40`) in the low 8 bits.
+pub(crate) fn entries(
+    g: &Genome,
+    contigs: &[Contig],
+    pack: Packing,
+    masks: Option<&ContigMasks>,
+    parts: &Store<u64>,
+    b: usize,
+) -> Result<Vec<u128>> {
     // where a position's 40-mer starts: the reads are far apart in the
     // genome, so each would miss the cache; they are started this many
     // positions ahead
     const AHEAD: usize = 32;
+    const SUF68: u128 = (1u128 << 68) - 1;
     // where each contig starts among the genome's packed bases
     let first: Vec<u64> = contigs.iter().map(|c| g.packed_start(c.seq as usize) + c.start).collect();
     let at = |p: u64| first[pack.ctg(p) as usize] + pack.start(p) - if pack.rc(p) { KMER - TMER } else { 0 };
     let mut out = Vec::with_capacity(parts.len(b));
-    parts.take_each(b, |posts| {
-        for (i, &p) in posts.iter().enumerate() {
-            if let Some(&q) = posts.get(i + AHEAD) {
-                let x = at(q);
-                prefetch(g.packed_word(x));
-                prefetch(g.packed_word(x + KMER - 1));
+    if let Some(m) = masks {
+        parts.take_each(b, |posts| {
+            for (i, &p) in posts.iter().enumerate() {
+                if let Some(&q) = posts.get(i + AHEAD) {
+                    let x = at(q);
+                    prefetch(g.packed_word(x));
+                    prefetch(g.packed_word(x + KMER - 1));
+                }
+                let k = g.kmer40_at(at(p));
+                let k = if pack.rc(p) { rc40(k) } else { k };
+                // FastGA 1.5's setup_thread_with_masks evaluates pbg at `bost`
+                // (the syncmer start `pack.start(p)`) before `if (inv) bost += TMER`.
+                let pbg = m.pbg(pack.ctg(p) as usize, pack.start(p));
+                debug_assert!((k >> 68) as usize == b);
+                out.push((k & SUF68) << 60 | (p as u128) << 12 | pbg as u128);
             }
-            let k = g.kmer40_at(at(p));
-            out.push((if pack.rc(p) { rc40(k) } else { k }) << 48 | p as u128);
-        }
-    })?;
+        })?;
+    } else {
+        parts.take_each(b, |posts| {
+            for (i, &p) in posts.iter().enumerate() {
+                if let Some(&q) = posts.get(i + AHEAD) {
+                    let x = at(q);
+                    prefetch(g.packed_word(x));
+                    prefetch(g.packed_word(x + KMER - 1));
+                }
+                let k = g.kmer40_at(at(p));
+                let k = if pack.rc(p) { rc40(k) } else { k };
+                debug_assert!((k >> 68) as usize == b);
+                out.push((k & SUF68) << 60 | (p as u128) << 12);
+            }
+        })?;
+    }
     Ok(out)
 }
 
@@ -492,10 +524,11 @@ pub(crate) fn lcp(x: u128, y: u128) -> u32 {
     if x == y { KMER as u32 } else { ((x ^ y).leading_zeros() - (128 - 2 * KMER as u32)) / 2 }
 }
 
-/// The index of one part: its entries (40-mer and position, as one
-/// number) whose 40-mers are seen fewer than `freq` times, sorted, and
-/// where each 40-mer's entries start.
+/// The index of one part (`0..PARTS`): its entries (40-mer suffix, position
+/// and soft-mask length, as one number), sorted, and where each 40-mer's
+/// entries start.
 pub(crate) struct Table<'a> {
+    part: usize,
     keys: &'a [u128],
     /// the first entry of each 40-mer, and the number of entries at the end
     start: Vec<u32>,
@@ -512,11 +545,19 @@ impl Table<'_> {
     #[cfg(test)]
     #[inline]
     pub fn kmer(&self, i: usize) -> u128 {
-        self.keys[self.start[i] as usize] >> 48
+        (self.part as u128) << 68 | (self.keys[self.start[i] as usize] >> 60)
     }
 
-    /// The entry of the `i`th 40-mer's first position: the 40-mer in the
-    /// top 80 bits, so that two compare as their 40-mers do, unless equal.
+    /// The first 8 bases (16 bits) of the `i`th 40-mer, for FastGA's thread
+    /// prefix division in `self_adaptamer_merge`.
+    #[inline]
+    pub fn prefix8(&self, i: usize) -> usize {
+        (self.part << 4) | ((self.keys[self.start[i] as usize] >> 124) as usize)
+    }
+
+    /// The entry of the `i`th 40-mer's first position: bases 7..=40 in the
+    /// top 68 bits, so two entries in the same part compare as their 40-mers
+    /// do, unless equal.
     #[inline]
     pub fn head(&self, i: usize) -> u128 {
         self.keys[self.start[i] as usize]
@@ -542,22 +583,32 @@ impl Table<'_> {
     }
 }
 
-/// The bases two entries' 40-mers share from their start (40 if equal).
+/// The bases two entries' 40-mers (from the same part, so sharing their
+/// first 6 bases) share from their start (40 if equal).
 #[inline]
 pub(crate) fn lcp_entries(x: u128, y: u128) -> u32 {
-    ((x ^ y).leading_zeros() / 2).min(KMER as u32)
+    let d = (x ^ y) & !META;
+    if d == 0 { KMER as u32 } else { 6 + d.leading_zeros() / 2 }
 }
 
-/// The bits of an entry that hold the first `len` bases of its 40-mer.
+/// The bits of an entry in a part that hold bases `7..=len` of its 40-mer
+/// (`len` in `6..=40`; the first 6 bases are fixed by the part).
 #[inline]
 pub(crate) fn first_bases(len: u32) -> u128 {
-    !0u128 << (128 - 2 * len)
+    debug_assert!((6..=KMER as u32).contains(&len));
+    if len == 6 { 0 } else { !0u128 << (128 - 2 * (len - 6)) }
 }
 
 /// An entry's position.
 #[inline]
 pub(crate) fn post(entry: u128) -> u64 {
-    (entry & 0xffff_ffff_ffff) as u64
+    ((entry >> 12) & 0xffff_ffff_ffff) as u64
+}
+
+/// An entry's soft-mask prefix length (`pbg`, 0..=40).
+#[inline]
+pub(crate) fn mask_len(entry: u128) -> u32 {
+    (entry & 0xff) as u32
 }
 
 /// Counts as GIXmake reports them.
@@ -633,6 +684,7 @@ impl IndexCounts {
 /// mode, 40-mers seen `freq` or more times are dropped in place; in FastGA
 /// 1.5 mode, all 40-mers are kept (`GIXmake` has no `-f`).
 pub(crate) fn table<'a>(
+    part: usize,
     keys: &'a mut [u128],
     freq: u32,
     ver: FastgaVersion,
@@ -647,9 +699,9 @@ pub(crate) fn table<'a>(
     let mut start = vec![0u32];
     let (mut i, mut w) = (0, 0);
     while i < keys.len() {
-        let k = keys[i] >> 48;
+        let k = keys[i] >> 60;
         let mut j = i + 1;
-        while j < keys.len() && keys[j] >> 48 == k {
+        while j < keys.len() && keys[j] >> 60 == k {
             j += 1;
         }
         let c = j - i;
@@ -666,7 +718,7 @@ pub(crate) fn table<'a>(
         }
         i = j;
     }
-    Table { keys: &keys[..w], start }
+    Table { part, keys: &keys[..w], start }
 }
 
 #[cfg(test)]
@@ -756,9 +808,17 @@ mod tests {
                 scan_index_in(&g, &c, p, 3, ver, &parts, stretch).unwrap();
                 let mut got = Vec::new();
                 for b in 0..PARTS {
-                    for k in entries(&g, &c, p, &parts, b).unwrap() {
-                        assert_eq!(part_of(k), b);
-                        got.push((b as u16, post(k)));
+                    for k in entries(&g, &c, p, None, &parts, b).unwrap() {
+                        let po = post(k);
+                        let ct = &c[p.ctg(po) as usize];
+                        let full = (b as u128) << 68 | (k >> 60);
+                        let exp = if p.rc(po) {
+                            rc40(g.kmer40_at(g.packed_start(ct.seq as usize) + ct.start + p.start(po) - (KMER - TMER)))
+                        } else {
+                            g.kmer40_at(g.packed_start(ct.seq as usize) + ct.start + p.start(po))
+                        };
+                        assert_eq!(full, exp);
+                        got.push((b as u16, po));
                     }
                 }
                 got.sort_unstable();

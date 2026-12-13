@@ -1,10 +1,12 @@
-//! `mmat compat FastGA ARGS...`: a FastGA 1.5.1 (or 1.2) command line,
-//! unchanged, run as `mmat align`: FastGA's options, defaults (8 threads,
-//! temp files in `$TMPDIR` or `.`), `-L:<logfile>`, `-paf[mxsS]*` / `-psl`,
-//! the names it finds its genomes by, and its output on stdout, sorted the
-//! same; messages start `mmat:` rather than `FastGA:`. What mmat does not do
-//! (FastGA's own .1aln, .1gdb and .gix files, `-k`, `-S`, and `-l` and `-i`
-//! other than FastGA's defaults) is refused in one line.
+//! `mmat compat FastGA ARGS...`: a FastGA 1.5.1 (or 1.2) command line, run
+//! as `mmat align`: FastGA's options, defaults (8 threads, temp files in
+//! `$TMPDIR` or `.`), `-M` and `#` soft masks (with standard `.bed` files
+//! after `#` as an extension in place of FastGA's `.1ano`), `-L:<logfile>`,
+//! `-paf[mxsS]*` / `-psl`, the names it finds its genomes by, and its output
+//! on stdout, sorted the same; messages start `mmat:` rather than `FastGA:`.
+//! What mmat does not do (FastGA's own `.1aln`, `.1gdb`, `.gix` and `.1ano`
+//! files, `-k`, `-S`, and `-l` and `-i` other than FastGA's defaults) is
+//! refused in one line.
 
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
@@ -106,6 +108,25 @@ fn source(name: &str) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
+/// Resolves a `#<mask>` argument to a standard `.bed` (or `.bed.gz`) file,
+/// refusing FastGA's `.1ano` / `.ano` files in one line.
+fn mask_source(name: &str) -> anyhow::Result<PathBuf> {
+    if name.ends_with(".1ano") || name.ends_with(".ano") {
+        bail!("#{name}: FastGA's .1ano mask files are not read by mmat: give a .bed file");
+    }
+    let there = |s: &str| Path::new(s).exists();
+    for suffix in ["", ".bed", ".bed.gz", ".bed.bgz"] {
+        let candidate = format!("{name}{suffix}");
+        if there(&candidate) {
+            return Ok(PathBuf::from(candidate));
+        }
+    }
+    if there(&format!("{name}.1ano")) || there(&format!("{name}.ano")) {
+        bail!("#{name}: FastGA's .1ano mask files are not read by mmat: give a .bed file");
+    }
+    bail!("Cannot find/open BED mask file {name}");
+}
+
 /// Runs `mmat compat FastGA ARGS...`.
 pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     let mut opts = AlignOptions::default();
@@ -117,6 +138,7 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     let mut log_path: Option<&str> = None;
     let mut flags = Vec::new();
     let mut sources = Vec::new();
+    let mut has_hash_mask = false;
     for a in args {
         if let Some(v) = a.strip_prefix("--fastga=") {
             opts.fastga = match v {
@@ -126,8 +148,29 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
             };
             continue;
         }
+        if let Some(m) = a.strip_prefix('#') {
+            if sources.is_empty() {
+                bail!("{a}: mask argument must follow a genome source");
+            }
+            has_hash_mask = true;
+            let side = sources.len() - 1;
+            if m.is_empty() {
+                opts.implicit_mask[side] = true;
+            } else {
+                let p = mask_source(m)?;
+                if side == 0 {
+                    opts.mask_a.push(p);
+                } else {
+                    opts.mask_b.push(p);
+                }
+            }
+            continue;
+        }
         if !a.starts_with('-') {
             sources.push(a.as_str());
+            if sources.len() > 2 {
+                break;
+            }
             continue;
         }
         let rest = a.get(2..).unwrap_or("");
@@ -175,7 +218,7 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
             Some(b'T') => opts.threads = non_negative(a, "number of threads to use")? as usize,
             _ => {
                 for c in a[1..].chars() {
-                    if !"vkS".contains(c) {
+                    if !"vkMS".contains(c) {
                         bail!("-{c} is an illegal option");
                     }
                     flags.push(c);
@@ -217,6 +260,9 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     }
     if opts.temp_dir.as_ref().is_some_and(|d| d.as_os_str().is_empty()) {
         opts.temp_dir = Some(PathBuf::from("."));
+    }
+    if flags.contains(&'M') && !has_hash_mask {
+        opts.soft_mask = true;
     }
     opts.cigar = match (out_type, paf_x, paf_m) {
         (OutType::Paf, true, _) => CigarTag::Eqx,

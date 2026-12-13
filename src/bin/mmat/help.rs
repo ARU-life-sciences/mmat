@@ -131,23 +131,29 @@ Examples:
   mmat place --format cram -o placed.cram pieces.fa genome.fa";
 
 pub const COMPAT_AFTER: &str = "\
-FastGA 1.5.1's command line, unchanged:
-  mmat compat FastGA [-v] [-L:<log>] [-T<int(8)>] [-P<dir($TMPDIR)>] [-paf[mxsS]*|-psl]
-                     [-f<int(10)>] [-c<int(85)>] [-s<int(1000)>] <source1> [<source2>]
+FastGA 1.5.1's command line (with .bed files after '#' in place of FastGA's .1ano):
+  mmat compat FastGA [-vM] [-L:<log>] [-T<int(8)>] [-P<dir($TMPDIR)>] [-paf[mxsS]*|-psl]
+                     [-f<int(10)>] [-c<int(85)>] [-s<int(1000)>]
+                     <source1> (#[<mask>[.bed]])* [<source2> (#[<mask>[.bed]])*]
 
 As FastGA: 8 threads unless -T, temp files in -P, else $TMPDIR, else '.'; the PAF or PSL on stdout
 and -v's counts on stderr (and/or appended to -L:<log>); a source is NAME, or NAME with the first
-of .fasta.gz, .fna.gz, .fa.gz, .gz, .fasta, .fna, .fa that is there. The lines are FastGA 1.5.1's
-once sorted (or FastGA 1.2's with --fastga=1.2), in FastGA's order at one thread. Messages start
-'mmat:', exit status 1.
+of .fasta.gz, .fna.gz, .fa.gz, .gz, .fasta, .fna, .fa that is there. -M soft-masks using lower-case
+stretches in the FASTAs, '#' soft-masks the preceding genome's lower-case stretches, and '#FILE'
+(an mmat extension where FastGA takes .1ano) soft-masks it with intervals from a standard BED (.bed
+or .bed.gz) file; multiple '#' / '#FILE' masks are unioned. The lines are FastGA 1.5.1's once sorted
+(or FastGA 1.2's with --fastga=1.2), in FastGA's order at one thread. Messages start 'mmat:', exit
+status 1.
 
-Refused, with a one-line error: -1: (FastGA's .1aln), -k, -S, -l other than 100, -i (even -i.7
-differs from FastGA's default, as 1-.7 is not .3 in floating point), FastGA's .gix and .1gdb files,
-and 1-code sequence files. A FASTA with a .gix or .1gdb of its root beside it is refused too, as
-FastGA would align those instead.
+Refused, with a one-line error: -1: (FastGA's .1aln), .1ano mask files (give .bed instead), -k, -S,
+-l other than 100, -i (even -i.7 differs from FastGA's default, as 1-.7 is not .3 in floating
+point), FastGA's .gix and .1gdb files, and 1-code sequence files. A FASTA with a .gix or .1gdb of
+its root beside it is refused too, as FastGA would align those instead.
 
 Examples:
   mmat compat FastGA -pafx -T16 A.fa.gz B.fa.gz > out.paf
+  mmat compat FastGA -M -pafxs A.fa.gz B.fa.gz > out.paf
+  mmat compat FastGA -paf A.fa.gz # #repeats.bed B.fa.gz #repeats_b.bed > out.paf
   mmat compat FastGA -psl -v genome.fa > self.psl";
 
 pub const INDEX_AFTER: &str = "\

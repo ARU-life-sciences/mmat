@@ -59,7 +59,7 @@ enum CompatCmd {
 
 #[derive(Args)]
 struct CompatArgs {
-    /// FastGA's arguments, as FastGA takes them
+    /// FastGA's arguments (with .bed mask files after '#' in place of .1ano)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
     args: Vec<String>,
     /// Print help
@@ -190,6 +190,19 @@ struct AlignArgs {
     /// A seed this far past a chain starts a new one (FastGA -s)
     #[arg(short = 's', long, default_value_t = 1000, value_name = "BASES")]
     chain_break: u32,
+    /// Soft-mask seeds in lower-case stretches of the input sequences
+    /// (FastGA 1.5 -M); unioned with any --mask-query / --mask-target BED
+    /// intervals
+    #[arg(short = 'M', long)]
+    soft_mask: bool,
+    /// Soft-mask seeds in intervals of this BED (.bed or .bed.gz) file on
+    /// the query genome (may be repeated; unioned)
+    #[arg(long = "mask-query", visible_alias = "mask", value_name = "BED")]
+    mask_query: Vec<PathBuf>,
+    /// Soft-mask seeds in intervals of this BED (.bed or .bed.gz) file on
+    /// the target genome (may be repeated; unioned)
+    #[arg(long = "mask-target", value_name = "BED")]
+    mask_target: Vec<PathBuf>,
     /// FastGA release to match: 1.5 (FastGA 1.5.1) or 1.2
     #[arg(long, default_value = "1.5", value_name = "VER", value_parser = parse_fastga_version)]
     fastga: FastgaVersion,
@@ -625,10 +638,16 @@ fn counts_tsv(n: &Counts) -> String {
 }
 
 fn run_align(a: AlignArgs) -> anyhow::Result<()> {
+    if a.target.is_none() && !a.mask_target.is_empty() {
+        bail!("--mask-target requires a target genome (for self-alignment use --mask-query / --mask)");
+    }
     let mut opts = AlignOptions::default();
     opts.freq = a.freq;
     opts.chain_min = a.chain_min;
     opts.chain_break = a.chain_break;
+    opts.soft_mask = a.soft_mask;
+    opts.mask_a = a.mask_query.clone();
+    opts.mask_b = a.mask_target.clone();
     opts.fastga = a.fastga;
     opts.threads = a.common.threads;
     opts.memory = a.memory.unwrap_or(0);
