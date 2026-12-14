@@ -56,6 +56,7 @@ mod index;
 mod mask;
 mod paf;
 mod realign;
+mod saved;
 mod seeds;
 mod spec;
 mod store;
@@ -71,6 +72,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub use index::IndexCounts;
+pub use saved::IndexFile;
 pub use seeds::SeedCounts;
 #[cfg(feature = "cram")]
 pub use to_sam::align_cram;
@@ -80,7 +82,7 @@ use crate::paf::{CigarTag, CsTag};
 use crate::{Cigar, Error, Genome, Result, Span, par};
 use chain::{ChainParams, Frame, Placed};
 use contig::{Contig, contigs};
-use index::{Packing, gixmake_ktot, scan_index, table};
+use index::{Packing, PartPositions, gixmake_ktot, scan_index, table};
 use mask::ContigMasks;
 use seeds::SelfRaw;
 use spec::Spec;
@@ -175,6 +177,14 @@ pub struct AlignOptions {
     pub mask_b: Vec<PathBuf>,
     /// Which FastGA release to match (`FastgaVersion::V1_5` by default).
     pub fastga: FastgaVersion,
+    /// A folder to keep each genome's index in, and to find it in later
+    /// runs (`--index-dir`; `None`, the default, for none). A genome's index
+    /// found there is read rather than made again, which saves its scan and
+    /// sort; one not found is made and saved there. A file is named after a hash of the genome's bases and
+    /// contigs, and of the FastGA release, and serves any masks and `-f`. It
+    /// takes about 5 bytes a position: some 7 GB for a 2 Gb mammal.
+    /// [`Counts::index_files`] says which were read and which written.
+    pub index_dir: Option<PathBuf>,
     /// Per-genome implicit FASTA lower-case mask flags used by `mmat compat
     /// FastGA` when `#` is given for only one genome.
     #[doc(hidden)]
@@ -203,6 +213,7 @@ impl Default for AlignOptions {
             mask_a: Vec::new(),
             mask_b: Vec::new(),
             fastga: FastgaVersion::V1_5,
+            index_dir: None,
             implicit_mask: [false; 2],
             calls: None,
         }
@@ -230,6 +241,9 @@ pub struct Counts {
     /// The sum of their lengths on the first genome ("ave len" is this over
     /// `non_redundant`).
     pub non_redundant_bases: u64,
+    /// The saved indexes the run read or wrote ([`AlignOptions::index_dir`]),
+    /// not one of FastGA's counts.
+    pub index_files: Vec<IndexFile>,
 }
 
 /// What a run did that is not FastGA's to count: for `MMAT_TIMES` and the
@@ -359,11 +373,57 @@ struct Side {
     longest: u64,
     masks: Option<ContigMasks>,
     /// the positions of its index entries, by part
-    parts: Store<u64>,
+    parts: Positions,
+    /// where to save its index, and its hash, when it is to be saved
+    save: Option<(PathBuf, u64)>,
+}
+
+/// Where a genome's index positions come from.
+enum Positions {
+    /// the scan, in a store
+    Scan(Store<u64>),
+    /// a saved index, each part in order
+    Saved(saved::Saved),
+}
+
+impl PartPositions for Positions {
+    fn len(&self, b: usize) -> usize {
+        match self {
+            Positions::Scan(s) => PartPositions::len(s, b),
+            Positions::Saved(s) => s.len(b),
+        }
+    }
+
+    fn take_each(&self, b: usize, each: impl FnMut(&[u64])) -> Result<()> {
+        match self {
+            Positions::Scan(s) => PartPositions::take_each(s, b, each),
+            Positions::Saved(s) => s.take_each(b, each),
+        }
+    }
+}
+
+impl Positions {
+    /// Positions that went to temp files.
+    fn spilled(&self) -> u64 {
+        match self {
+            Positions::Scan(s) => s.spilled(),
+            Positions::Saved(_) => 0,
+        }
+    }
+
+    /// The bytes of them.
+    fn spilled_bytes(&self) -> u64 {
+        match self {
+            Positions::Scan(s) => s.spilled_bytes(),
+            Positions::Saved(_) => 0,
+        }
+    }
 }
 
 impl Side {
-    /// Scans `g` for its index, keeping `limit` bytes of it in memory.
+    /// Scans `g` for its index, keeping `limit` bytes of it in memory; or,
+    /// with an `index_dir` that holds `g`'s saved index, reads it from there.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         g: &Genome,
         threads: usize,
@@ -372,6 +432,7 @@ impl Side {
         mask_beds: &[PathBuf],
         limit: u64,
         dir: &std::path::Path,
+        index_dir: Option<&std::path::Path>,
     ) -> Result<Side> {
         let contigs = contigs(g);
         let pack = Packing::new(&contigs)
@@ -379,14 +440,50 @@ impl Side {
             .ok_or_else(|| Error::Invalid("too many contigs (2^28), or one of 4 Gb or more".into()))?;
         let masks = ContigMasks::build(g, &contigs, implicit_mask, mask_beds)?;
         let longest = contigs.iter().map(|c| c.len).max().unwrap_or(0);
+        let mut save = None;
+        if let Some(d) = index_dir {
+            let hash = saved::fingerprint(g, &contigs);
+            let path = saved::path(d, hash, ver);
+            if let Some(s) = saved::Saved::open(&path, hash, ver, &contigs, pack)? {
+                return Ok(Side { contigs, pack, longest, masks, parts: Positions::Saved(s), save });
+            }
+            save = Some((path, hash));
+        }
         let parts = Store::new("index", index::PARTS, limit, dir);
         scan_index(g, &contigs, pack, threads, ver, &parts)?;
-        Ok(Side { contigs, pack, longest, masks, parts })
+        Ok(Side { contigs, pack, longest, masks, parts: Positions::Scan(parts), save })
     }
 
-    /// The index entries of a part, unsorted.
+    /// The index entries of a part, unsorted (in order from a saved index,
+    /// which is checked).
     fn part(&self, g: &Genome, part: usize) -> Result<Vec<u128>> {
-        index::entries(g, &self.contigs, self.pack, self.masks.as_ref(), &self.parts, part)
+        let e = index::entries(g, &self.contigs, self.pack, self.masks.as_ref(), &self.parts, part);
+        let Positions::Saved(s) = &self.parts else { return e };
+        let e = e.map_err(|e| match e {
+            Error::Invalid(m) => s.damaged(&m),
+            e => e,
+        })?;
+        // in the order of (40-mer, position), each once
+        if e.windows(2).any(|w| w[0] >> 12 >= w[1] >> 12) {
+            return Err(s.damaged(&format!("part {part}'s positions are out of order")));
+        }
+        Ok(e)
+    }
+
+    /// A writer for its saved index, if it is to be saved; `side` keeps the
+    /// two genomes' temp files apart.
+    fn writer(&self, side: usize, ver: FastgaVersion) -> Result<Option<saved::Writer>> {
+        let Some((path, hash)) = &self.save else { return Ok(None) };
+        let counts: Vec<u64> = (0..index::PARTS).map(|p| self.parts.len(p) as u64).collect();
+        saved::Writer::create(path, side, *hash, ver, &self.contigs, self.pack, &counts).map(Some)
+    }
+
+    /// The saved index it was read from, as [`Counts::index_files`] has it.
+    fn read_from(&self, genome: usize) -> Option<IndexFile> {
+        match &self.parts {
+            Positions::Saved(s) => Some(IndexFile { genome, path: s.path().to_path_buf(), read: true, bytes: s.bytes() }),
+            Positions::Scan(_) => None,
+        }
     }
 }
 
@@ -549,15 +646,31 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     let share = |g: &Genome| (half as u128 * g.total_len() as u128 / bases.max(1) as u128) as u64;
     let imp_a = opts.soft_mask || opts.implicit_mask[0];
     let imp_b = opts.soft_mask || opts.implicit_mask[1];
-    let sa = Side::new(a, threads, ver, imp_a, &opts.mask_a, share(a), &dir)?;
+    let index_dir = opts.index_dir.as_deref();
+    if let Some(d) = index_dir {
+        std::fs::create_dir_all(d).map_err(|e| Error::io(d, e))?;
+    }
+    let sa = Side::new(a, threads, ver, imp_a, &opts.mask_a, share(a), &dir, index_dir)?;
     let sb = match b {
-        Some(b) => Some(Side::new(b, threads, ver, imp_b, &opts.mask_b, share(b), &dir)?),
+        Some(b) => Some(Side::new(b, threads, ver, imp_b, &opts.mask_b, share(b), &dir, index_dir)?),
         None => None,
     };
     let use_mask = opts.soft_mask || sa.masks.is_some() || sb.as_ref().is_some_and(|s| s.masks.is_some());
     // the scan's blocks are freed, but glibc keeps them
     trim();
+    let mut index_files: Vec<IndexFile> = [sa.read_from(0), sb.as_ref().and_then(|s| s.read_from(1))].into_iter().flatten().collect();
+    if clock.on {
+        for f in &index_files {
+            eprintln!("mmat: genome {}'s index read from {} ({:.2} GB)", f.genome + 1, f.path.display(), f.bytes as f64 / 1e9);
+        }
+    }
     clock.lap("index scan");
+    // the saved indexes to write, each part as it is sorted
+    let wa = sa.writer(0, ver)?;
+    let wb = match &sb {
+        Some(s) => s.writer(1, ver)?,
+        None => None,
+    };
     let other = sb.as_ref().unwrap_or(&sa);
     let frame = Frame { a_max: sa.longest, b_max: other.longest, a: sa.pack, b: other.pack };
 
@@ -614,7 +727,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             mb(by.iter().sum())
         );
     }
-    let mut spent = [Duration::ZERO; 3];
+    let mut spent = [Duration::ZERO; 4];
     par::sized(
         threads,
         sizes,
@@ -628,12 +741,31 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
                 _ => Vec::new(),
             };
             out.spent[0] = t.elapsed();
+            // a part to save is sorted first, then written before table()
+            // drops any 40-mers (FastGA 1.2's -f): table()'s sort of it is
+            // then one pass
+            let t = Instant::now();
+            if wa.is_some() {
+                ka.sort_unstable();
+            }
+            if wb.is_some() {
+                kb.sort_unstable();
+            }
+            let sorting = t.elapsed();
+            let t = Instant::now();
+            if let Some(w) = &wa {
+                w.put(part, &ka)?;
+            }
+            if let Some(w) = &wb {
+                w.put(part, &kb)?;
+            }
+            out.spent[3] = t.elapsed();
             let t = Instant::now();
             let mut seeds = pending[slot].lock().unwrap();
             let mut failed = None;
             let ta = table(part, &mut ka, opts.freq, ver, &mut out.index_a);
             let tb = sb.is_some().then(|| table(part, &mut kb, opts.freq, ver, &mut out.index_b));
-            out.spent[1] = t.elapsed();
+            out.spent[1] = sorting + t.elapsed();
             let t = Instant::now();
             let mut put = |x: u64, y: u64, len: u32| {
                 let (comp, s) = frame.place(x, y, len);
@@ -677,6 +809,17 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         }
     }
     store.flush()?;
+    for (genome, w) in [(0, wa), (1, wb)] {
+        if let Some(w) = w {
+            let path = w.path().to_path_buf();
+            let bytes = w.finish()?;
+            if clock.on {
+                eprintln!("mmat: genome {}'s index saved to {} ({:.2} GB)", genome + 1, path.display(), bytes as f64 / 1e9);
+            }
+            index_files.push(IndexFile { genome, path, read: false, bytes });
+        }
+    }
+    n.index_files = index_files;
     let mut raw = SelfRaw::new();
     for r in raws {
         raw.add(&r.into_inner().unwrap());
@@ -692,12 +835,13 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     });
     trim();
     clock.lap(&format!(
-        "tables and merge ({} index entries spilled, {:.2} GB; thread-seconds: 40-mers {:.1}, sort {:.1}, merge {:.1})",
+        "tables and merge ({} index entries spilled, {:.2} GB; thread-seconds: 40-mers {:.1}, sort {:.1}, merge {:.1}{})",
         diag.entries_spilled,
         entry_bytes as f64 / 1e9,
         spent[0].as_secs_f64(),
         spent[1].as_secs_f64(),
-        spent[2].as_secs_f64()
+        spent[2].as_secs_f64(),
+        if spent[3].is_zero() { String::new() } else { format!(", saving {:.1}", spent[3].as_secs_f64()) }
     ));
     if selfish {
         n.seeds = raw.counts(threads);
@@ -1214,8 +1358,8 @@ struct Part {
     index_a: IndexCounts,
     index_b: IndexCounts,
     counts: SeedCounts,
-    /// time reading the 40-mers, sorting and merging
-    spent: [Duration; 3],
+    /// time reading the 40-mers, sorting, merging and saving
+    spent: [Duration; 4],
 }
 
 /// Up to `n` runs of contigs of about equal length.

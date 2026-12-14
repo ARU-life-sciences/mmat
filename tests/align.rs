@@ -1073,3 +1073,106 @@ fn fastga_align_params_l_i_and_symmetric() {
         assert!(counts(&ga, Some(&gb), &bad).is_err());
     }
 }
+
+/// `--index-dir`: the first run saves each genome's index there and a later
+/// one reads it, and every run writes what a run without it writes, `-v`
+/// counts included: two genomes and one with itself, FastGA 1.5 and 1.2
+/// (with `-f`), and masks (`-M`, BED) on indexes saved without them. Two
+/// genomes and two releases make four files, and no temp files are left.
+/// A saved index cut short, or with bytes overwritten, is refused, by name.
+#[test]
+fn saved_indexes() {
+    let mmat = env!("CARGO_BIN_EXE_mmat");
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = tmp.join(format!("mmat-saved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(data("a.fa.gz"), dir.join("a.fa.gz")).unwrap();
+    std::fs::copy(data("b.fa.gz"), dir.join("b.fa.gz")).unwrap();
+    std::fs::write(dir.join("rep.bed"), "zA\t1000\t25000\n").unwrap();
+    let ix = dir.join("ix");
+    // stdout, the -v counts, and the lines about saved indexes
+    let go = |args: &[&str], saved: bool| -> (String, String, Vec<String>) {
+        let mut c = Command::new(mmat);
+        c.args(["align", "-v", "-t", "2"]).args(args).current_dir(&dir).env("TMPDIR", &dir);
+        if saved {
+            c.arg("--index-dir").arg(&ix);
+        }
+        let out = c.output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{args:?}: {err}");
+        let (files, counts): (Vec<&str>, Vec<&str>) = err.lines().partition(|l| l.starts_with("mmat: "));
+        let counts: String = counts.iter().map(|l| format!("{l}\n")).collect();
+        (String::from_utf8(out.stdout).unwrap(), counts, files.iter().map(|l| l.to_string()).collect())
+    };
+    let did = |files: &[String]| -> Vec<String> { files.iter().map(|l| l.split(' ').nth(1).unwrap().to_string()).collect() };
+    let pair: &[&str] = &["a.fa.gz", "b.fa.gz"];
+    let v12: &[&str] = &["--fastga", "1.2", "-f", "4", "a.fa.gz", "b.fa.gz"];
+    // (arguments, what the run does with saved indexes)
+    let cases: [(&[&str], &[&str]); 8] = [
+        (pair, &["saved", "saved"]),
+        (pair, &["read", "read"]),
+        (&["-M", "a.fa.gz", "b.fa.gz"], &["read", "read"]),
+        (&["--mask-query", "rep.bed", "-F", "pafx", "a.fa.gz", "b.fa.gz"], &["read", "read"]),
+        (&["-M", "a.fa.gz"], &["read"]),
+        (v12, &["saved", "saved"]),
+        (v12, &["read", "read"]),
+        (&["--fastga", "1.2", "b.fa.gz"], &["read"]),
+    ];
+    for (args, want) in cases {
+        let (out, counts, _) = go(args, false);
+        let (out_ix, counts_ix, files) = go(args, true);
+        assert!(!out.is_empty() && !counts.is_empty(), "{args:?}");
+        assert_eq!(out_ix, out, "{args:?}");
+        assert_eq!(counts_ix, counts, "{args:?}");
+        assert_eq!(did(&files), want, "{args:?}: {files:?}");
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&ix).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names.len(), 4, "{names:?}");
+    assert_eq!(names.iter().filter(|n| n.ends_with(".v15.mmai")).count(), 2, "{names:?}");
+    assert_eq!(names.iter().filter(|n| n.ends_with(".v12.mmai")).count(), 2, "{names:?}");
+
+    // a's FastGA 1.5 index, damaged two ways: each run is refused, naming it
+    let (_, _, files) = go(&["a.fa.gz"], true);
+    let f = PathBuf::from(files[0].split(" from ").nth(1).unwrap().split(" (").next().unwrap());
+    let good = std::fs::read(&f).unwrap();
+    let refused = |what: &str| {
+        let out = Command::new(mmat).args(["align", "-t", "2", "--index-dir"]).arg(&ix).arg("a.fa.gz").current_dir(&dir).env("TMPDIR", &dir).output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{what}: {err}");
+        assert!(out.stdout.is_empty(), "{what}");
+        assert!(err.contains(&format!("saved index {}", f.display())) && err.contains("delete it"), "{what}: {err}");
+    };
+    std::fs::write(&f, &good[..good.len() - 1]).unwrap();
+    refused("one byte short");
+    let mut bad = good.clone();
+    let mid = bad.len() / 2;
+    bad[mid..mid + 64].fill(0xab);
+    std::fs::write(&f, &bad).unwrap();
+    refused("64 bytes overwritten");
+    // two positions of a part swapped: valid positions, out of order
+    let mut bad = good.clone();
+    let w = u32::from_le_bytes(good[16..20].try_into().unwrap()) as usize;
+    let head = 44 + 8 * 4097;
+    let off = |p: usize| u64::from_le_bytes(good[44 + 8 * p..52 + 8 * p].try_into().unwrap()) as usize;
+    let p = (0..4096).find(|&p| off(p + 1) - off(p) >= 2).unwrap();
+    let (x, y) = (head + off(p) * w, head + (off(p) + 1) * w);
+    let first: Vec<u8> = bad[x..x + w].to_vec();
+    bad.copy_within(y..y + w, x);
+    bad[y..y + w].copy_from_slice(&first);
+    std::fs::write(&f, &bad).unwrap();
+    refused("two positions swapped");
+    // and two of different parts: each 40-mer then in the wrong part
+    let mut bad = good.clone();
+    let q = (p + 1..4096).find(|&q| off(q + 1) > off(q)).unwrap();
+    let (x, y) = (head + off(p) * w, head + off(q) * w);
+    let first: Vec<u8> = bad[x..x + w].to_vec();
+    bad.copy_within(y..y + w, x);
+    bad[y..y + w].copy_from_slice(&first);
+    std::fs::write(&f, &bad).unwrap();
+    refused("two positions of different parts swapped");
+    std::fs::write(&f, &good).unwrap();
+    assert_eq!(did(&go(&["a.fa.gz"], true).2), ["read"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -228,6 +228,12 @@ struct AlignArgs {
     /// Directory for the temp files [default: $TMPDIR] (FastGA -P)
     #[arg(short = 'P', long, value_name = "DIR")]
     temp_dir: Option<PathBuf>,
+    /// Keep each genome's index in DIR, named after a hash of its bases, and
+    /// read it from there in later runs rather than make it again (off by
+    /// default). About 5 bytes a position: 7 GB for a 2 Gb mammal. Serves
+    /// any masks and -f
+    #[arg(long, value_name = "DIR")]
+    index_dir: Option<PathBuf>,
     /// Output format: paf, pafx, pafm, pafs, pafS, pafxs or psl (FastGA
     /// -paf[mxsS]*, -psl), or sam or cram (see Output below)
     #[arg(short = 'F', long, default_value = "paf", value_name = "FORMAT", value_parser = parse_align_format)]
@@ -668,6 +674,7 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
     opts.threads = a.common.threads;
     opts.memory = a.memory.unwrap_or(0);
     opts.temp_dir = a.temp_dir.clone();
+    opts.index_dir = a.index_dir.clone();
     if let AlignFormat::Paf(cg, cs) = a.format {
         opts.cigar = cg;
         opts.cs = cs;
@@ -687,6 +694,7 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
         match a.counts {
             Some(f) => {
                 let n = mmat::align::counts(q, t, &opts)?;
+                index_files(&n);
                 let text = match f {
                     CountsFormat::Fastga => n.fastga_report(&opts),
                     CountsFormat::Tsv => counts_tsv(&n),
@@ -717,6 +725,7 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
                 if a.verbose {
                     eprint!("{}", n.fastga_report(&opts));
                 }
+                index_files(&n);
             }
         }
         Ok(())
@@ -730,6 +739,16 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
     }
     w.flush()?;
     Ok(())
+}
+
+/// One line on stderr for each saved index a run read or wrote
+/// (`--index-dir`), after any `-v` counts.
+fn index_files(n: &mmat::align::Counts) {
+    for f in &n.index_files {
+        let whose = if f.genome == 0 { "query" } else { "target" };
+        let (did, to) = if f.read { ("read", "from") } else { ("saved", "to") };
+        eprintln!("mmat: {did} the {whose}'s index {to} {} ({:.2} GB)", f.path.display(), f.bytes as f64 / 1e9);
+    }
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {

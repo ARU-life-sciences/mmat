@@ -73,6 +73,7 @@ Examples:
   mmat align genome.fa.gz > self.paf                              # a genome against itself
   mmat align -F pafx A.fa.gz B.fa.gz > out.paf                    # FastGA -pafx: with CIGARs
   mmat align -F psl A.fa.gz B.fa.gz > out.psl                     # FastGA -psl
+  mmat align --index-dir idx REF.fa.gz Q.fa.gz > q.paf            # keep indexes in idx/ for reuse
   mmat align -F sam --eqx A.fa.gz B.fa.gz > a_on_b.sam            # SAM, B the reference
   mmat align -F cram -o a_on_b.cram A.fa.gz B.fa.gz               # the same as CRAM
   mmat align --counts=tsv A.fa.gz B.fa.gz > counts.tsv            # the counts alone, as a table";

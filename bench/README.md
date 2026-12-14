@@ -268,6 +268,19 @@ bq -n 8 -m 8G -t 6h -J mfg -- bash -c 'FG=$PWD/FASTGA bash $PWD/snap/bench/masks
 bq -n 8 -m 8G -t 3h -J mab -- bash $PWD/snap/bench/masks_real.sh ab $PWD/mab $PWD/mmat-base $PWD/mmat-new bats
 ```
 
+## saved_index.sh: `--index-dir` on real genome pairs
+
+`OUT MMAT CASE` times one build without saved indexes, saving them, and reading them (twice each,
+and with `-M`), with the index folder on Lustre, and gives each PAF's md5, which must not change
+within a case. On the bats, reading both indexes saved 15 to 17% of a run; on the butterflies the
+difference was within the runs' noise. Reading costs more 40-mer time than the scan's order does
+(the positions come in 40-mer order, all over the genome), which takes back part of what skipping
+the scan and the sort saves:
+
+```sh
+bq -n 8 -m 8G -t 3h -J six -- bash $PWD/snap/bench/saved_index.sh $PWD/six $PWD/mmat-new bats
+```
+
 ## The baselines
 
 `bench.sh CASE` (in the Lustre directory) made the scoping numbers in `docs/scope.pdf`: FastGA and

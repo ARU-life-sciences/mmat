@@ -28,7 +28,7 @@ use crate::{Genome, Result, par};
 /// FastGA's k-mer length.
 pub(crate) const KMER: u64 = 40;
 /// Syncmer length (GIXmake's `TMER`).
-const TMER: u64 = 12;
+pub(crate) const TMER: u64 = 12;
 /// How far the last s-mer of a syncmer starts from its first
 /// (`SOFF = TMER - SMER`, with s-mers of 8).
 const SOFF: u64 = 4;
@@ -340,16 +340,36 @@ fn scan_index_in(
     parts.flush()
 }
 
+/// Where the positions of an index's parts come from: the scan's store, or
+/// a saved index ([`super::saved::Saved`]).
+pub(crate) trait PartPositions {
+    /// How many positions part `b` has.
+    fn len(&self, b: usize) -> usize;
+    /// Gives part `b`'s positions to `each`, a run of them at a time.
+    fn take_each(&self, b: usize, each: impl FnMut(&[u64])) -> Result<()>;
+}
+
+impl PartPositions for Store<u64> {
+    fn len(&self, b: usize) -> usize {
+        Store::len(self, b)
+    }
+
+    fn take_each(&self, b: usize, each: impl FnMut(&[u64])) -> Result<()> {
+        Store::take_each(self, b, each)
+    }
+}
+
 /// Takes the positions of part `b` from `parts` as index entries: bases
 /// 7..=40 of each position's 40-mer, read from the genome, in the top 68
 /// bits, the packed position in bits `12..60`, and the soft-mask prefix
-/// length `pbg` (`0..=40`) in the low 8 bits.
+/// length `pbg` (`0..=40`) in the low 8 bits. A 40-mer of another part
+/// (from a saved index that is not its genome's) is an error.
 pub(crate) fn entries(
     g: &Genome,
     contigs: &[Contig],
     pack: Packing,
     masks: Option<&ContigMasks>,
-    parts: &Store<u64>,
+    parts: &impl PartPositions,
     b: usize,
 ) -> Result<Vec<u128>> {
     // where a position's 40-mer starts: the reads are far apart in the
@@ -361,6 +381,8 @@ pub(crate) fn entries(
     let first: Vec<u64> = contigs.iter().map(|c| g.packed_start(c.seq as usize) + c.start).collect();
     let at = |p: u64| first[pack.ctg(p) as usize] + pack.start(p) - if pack.rc(p) { KMER - TMER } else { 0 };
     let mut out = Vec::with_capacity(parts.len(b));
+    // 40-mers of another part: none from the scan
+    let mut stray = false;
     if let Some(m) = masks {
         parts.take_each(b, |posts| {
             for (i, &p) in posts.iter().enumerate() {
@@ -375,7 +397,7 @@ pub(crate) fn entries(
                 // FastGA 1.5's setup_thread_with_masks evaluates pbg at `bost`
                 // (the syncmer start `pack.start(p)`) before `if (inv) bost += TMER`.
                 let pbg = m.pbg(pack.ctg(p) as usize, pack.start(p));
-                debug_assert!((k >> 68) as usize == b);
+                stray |= (k >> 68) as usize != b;
                 out.push((k & SUF68) << 60 | (p as u128) << 12 | pbg as u128);
             }
         })?;
@@ -389,10 +411,13 @@ pub(crate) fn entries(
                 }
                 let k = g.kmer40_at(at(p));
                 let k = if pack.rc(p) { rc40(k) } else { k };
-                debug_assert!((k >> 68) as usize == b);
+                stray |= (k >> 68) as usize != b;
                 out.push((k & SUF68) << 60 | (p as u128) << 12);
             }
         })?;
+    }
+    if stray {
+        return Err(crate::Error::invalid(format!("index part {b}: a position whose 40-mer belongs to another part")));
     }
     Ok(out)
 }

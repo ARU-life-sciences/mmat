@@ -35,6 +35,12 @@ Five commands:
   (the same lines on the same pairs). Masks and `cs:Z:` tags are FastGA 1.5's, so `--fastga 1.2`
   refuses them.
   `--counts` gives the counts FastGA's `-v` prints, `--counts=tsv` the same as a table.
+  `--index-dir DIR` (off by default) keeps each genome's index in DIR, named after a hash of its
+  bases, and reads it there in later runs rather than making it again, whatever the masks or `-f`;
+  the output is the same. On the bats, runs reading both indexes took 103 and 117 s at 8 threads
+  against 122 and 138 s without (103 s against 125 s with `-M`), the run saving them 135 s, and
+  the files are 7.2 and 8.0 GB (about 5 bytes per index position); on the butterflies (0.8 and
+  1.0 GB) the gain is within the runs' noise.
 - `mmat compat FastGA ARGS...`: FastGA 1.5.1's command line (`-pafx -T16 A.fa B.fa`, or FastGA
   1.2's with `--fastga=1.2`; `#FILE.bed` takes standard BED masks as an extension where FastGA takes
   `.1ano`), run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb`, `.gix` and

@@ -20,6 +20,12 @@ FastGA 1.5.1's alignments by default, with its masks, `cs:Z:` tags and `-l`, `-i
   chain), where looking up masked bases in each contig's list of intervals took 182 and 194 s.
   A bitmap of masked bases replaced the lists; the bats' peak memory with `-M` is 3.8 GB, 0.1 GB
   more than with the lists and 0.5 GB more than without masks.
+- `--index-dir DIR` (`AlignOptions::index_dir`), off by default: each genome's index is saved
+  in DIR, named after a hash of its bases and contigs, and later runs read it rather than scan
+  and sort again; one file serves any masks and `-f`, and a damaged one is refused, by name. The
+  output is the same. Bats at 8 threads: 103 and 117 s reading both indexes, 122 and 138 s
+  without; the saving run 135 s; files of 7.2 and 8.0 GB. On the butterflies the gain is within
+  the runs' noise. `Counts::index_files` lists the files read and written.
 - `-l`, `-i` and `-S`, as FastGA's (1.5.1 and 1.2): the same lines as FastGA on the same pairs.
   Library: `AlignOptions::align_min`, `identity`, `symmetric`.
 - `mmat compat FastGA` takes FastGA 1.5.1's command line (FastGA 1.2's with `--fastga=1.2`):
