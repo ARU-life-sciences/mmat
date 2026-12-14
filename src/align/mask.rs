@@ -19,14 +19,37 @@ fn c_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
 }
 
-/// Disjoint sorted 0-based half-open mask intervals for each contig of a
-/// genome, in contig coordinates `0..contig.len`.
+/// The soft-masked bases of each contig of a genome (the union of its mask
+/// intervals, in contig coordinates), one bit per base.
+///
+/// A bitmap rather than a list of intervals: [`pbg`](Self::pbg) is asked for
+/// each index entry of a part, in 40-mer order, so at a random contig each
+/// time, and a binary search through a contig's intervals missed the cache
+/// at every step. On the bats (millions of lower-case stretches) it made
+/// building the 40-mers 6 to 7 times slower than without masks (690 against
+/// 105 thread-seconds). The bitmap's word for an entry is one read,
+/// prefetched with the entry's bases ([`prefetch`](Self::prefetch)).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ContigMasks {
-    /// All contig intervals laid end to end.
-    ranges: Vec<Range<u64>>,
-    /// `ranges[off[ci]..off[ci + 1]]` are contig `ci`'s mask intervals.
-    off: Vec<usize>,
+    /// Contig `ci`'s bases are bits `off[ci]..off[ci + 1]`, bit `i % 64` of
+    /// word `i / 64`, set where masked; one spare word at the end.
+    bits: Vec<u64>,
+    /// Where each contig's bits start, and the total after the last.
+    off: Vec<u64>,
+}
+
+/// Sets bits `lo..hi` (`lo < hi`) of `bits`.
+fn set_bits(bits: &mut [u64], lo: u64, hi: u64) {
+    let (first, last) = ((lo >> 6) as usize, ((hi - 1) >> 6) as usize);
+    let head = !0u64 << (lo & 63);
+    let tail = !0u64 >> (63 - ((hi - 1) & 63));
+    if first == last {
+        bits[first] |= head & tail;
+    } else {
+        bits[first] |= head;
+        bits[first + 1..last].fill(!0);
+        bits[last] |= tail;
+    }
 }
 
 impl ContigMasks {
@@ -79,13 +102,16 @@ impl ContigMasks {
         }
 
         // Clip sequence intervals onto each contig (which are ordered by
-        // sequence, then left to right).
-        let mut ranges = Vec::new();
+        // sequence, then left to right), as bits.
         let mut off = Vec::with_capacity(contigs.len() + 1);
+        off.push(0u64);
+        for c in contigs {
+            off.push(off[off.len() - 1] + c.len);
+        }
+        let mut bits = vec![0u64; (off[contigs.len()] as usize).div_ceil(64) + 1];
         let mut cur_seq = usize::MAX;
         let mut cur_idx = 0usize;
-        for c in contigs {
-            off.push(ranges.len());
+        for (ci, c) in contigs.iter().enumerate() {
             let s = c.seq as usize;
             if s != cur_seq {
                 cur_seq = s;
@@ -102,7 +128,7 @@ impl ContigMasks {
                 let beg = ivs[k].start.max(c_start) - c_start;
                 let end = ivs[k].end.min(c_end) - c_start;
                 if beg < end {
-                    ranges.push(beg..end);
+                    set_bits(&mut bits, off[ci] + beg, off[ci] + end);
                 }
                 if ivs[k].end <= c_end {
                     cur_idx = k + 1;
@@ -110,29 +136,52 @@ impl ContigMasks {
                 k += 1;
             }
         }
-        off.push(ranges.len());
-        Ok(Some(ContigMasks { ranges, off }))
+        Ok(Some(ContigMasks { bits, off }))
     }
 
     /// Mask intervals for contig `ci`, sorted and disjoint in `0..contig.len`.
-    #[inline]
-    pub(crate) fn contig(&self, ci: usize) -> &[Range<u64>] {
-        &self.ranges[self.off[ci]..self.off[ci + 1]]
+    #[cfg(test)]
+    pub(crate) fn contig(&self, ci: usize) -> Vec<Range<u64>> {
+        let (lo, hi) = (self.off[ci], self.off[ci + 1]);
+        let set = |i: u64| self.bits[(i >> 6) as usize] >> (i & 63) & 1 == 1;
+        let mut out: Vec<Range<u64>> = Vec::new();
+        for i in lo..hi {
+            if set(i) {
+                match out.last_mut() {
+                    Some(r) if r.end == i - lo => r.end += 1,
+                    _ => out.push(i - lo..i - lo + 1),
+                }
+            }
+        }
+        out
     }
 
     /// FastGA 1.5's `pbg` (0..=40) at syncmer start `pos` in contig `ci`:
     /// how many bases from `pos` lie inside the mask interval containing `pos`
-    /// (capped at `KMER`), or 0 if `pos` is unmasked.
+    /// (capped at `KMER`), or 0 if `pos` is unmasked. The intervals are
+    /// disjoint and never touch (touching ones are merged), so that is the
+    /// run of set bits from `pos`, which stops at the contig's end.
     #[inline]
     pub(crate) fn pbg(&self, ci: usize, pos: u64) -> u8 {
-        let ivs = self.contig(ci);
-        let idx = ivs.partition_point(|r| r.end <= pos);
-        if let Some(r) = ivs.get(idx)
-            && pos >= r.start
-        {
-            (r.end - pos).min(KMER) as u8
-        } else {
-            0
+        let start = self.off[ci];
+        let cap = (self.off[ci + 1] - start).saturating_sub(pos).min(KMER);
+        let x = start + pos;
+        let (w, b) = ((x >> 6) as usize, x & 63);
+        // set bits from bit b of the word, then on into the next (the spare
+        // word at the end keeps w + 1 in bounds)
+        let mut run = u64::from((!(self.bits[w] >> b)).trailing_zeros());
+        if run == 64 - b && run < cap {
+            run += u64::from((!self.bits[w + 1]).trailing_zeros());
+        }
+        run.min(cap) as u8
+    }
+
+    /// Prefetches the word [`pbg`](Self::pbg) reads first for `pos` in
+    /// contig `ci`.
+    #[inline]
+    pub(crate) fn prefetch(&self, ci: usize, pos: u64) {
+        if let Some(w) = self.bits.get(((self.off[ci] + pos) >> 6) as usize) {
+            crate::mem::prefetch(w);
         }
     }
 }
@@ -243,5 +292,70 @@ mod tests {
         assert_eq!(cm.pbg(1, 20), 10);
         assert_eq!(cm.pbg(1, 29), 1);
         assert_eq!(cm.pbg(1, 30), 0);
+    }
+
+    /// The bitmap's `pbg` against a base-by-base count of the masked bases
+    /// from each position of each contig, on random sequences split into
+    /// contigs at N runs, with random lower case and BED intervals (some
+    /// across N runs and sequence ends): runs that cross 64-bit words, reach
+    /// a contig's end, or go past 40 bases; lower case alone, BED alone, both.
+    #[test]
+    fn pbg_matches_a_base_by_base_count() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut seqs = Vec::new();
+        let mut bed = String::new();
+        let mut in_bed = Vec::new();
+        for s in 0..8 {
+            let len = 40 + rnd(900) as usize;
+            let mut v: Vec<u8> = (0..len).map(|_| b"ACGT"[rnd(4) as usize]).collect();
+            for _ in 0..rnd(15) {
+                let most = if rnd(3) == 0 { 200 } else { 30 };
+                let (a, l) = (rnd(len as u64) as usize, 1 + rnd(most) as usize);
+                v[a..(a + l).min(len)].make_ascii_lowercase();
+            }
+            for _ in 0..rnd(4) {
+                let (a, l) = (rnd(len as u64) as usize, 1 + rnd(12) as usize);
+                v[a..(a + l).min(len)].fill(b'N');
+            }
+            let mut m = vec![false; len];
+            for _ in 0..rnd(10) {
+                let most = if rnd(2) == 0 { 120 } else { 15 };
+                let a = rnd(len as u64) as usize;
+                let e = (a + 1 + rnd(most) as usize).min(len);
+                bed.push_str(&format!("s{s}\t{a}\t{e}\n"));
+                m[a..e].fill(true);
+            }
+            in_bed.push(m);
+            seqs.push((format!("s{s} desc"), v));
+        }
+        let g = Genome::from_seqs(seqs.iter().map(|(n, v)| (n.as_str(), v.as_slice())));
+        let c = contigs(&g);
+        let path = std::env::temp_dir().join(format!("mmat-pbg-test-{}.bed", std::process::id()));
+        std::fs::write(&path, &bed).unwrap();
+        let (mut masked_seen, mut long_seen) = (0, 0);
+        for (implicit, beds) in [(true, vec![]), (false, vec![&path]), (true, vec![&path])] {
+            let cm = ContigMasks::build(&g, &c, implicit, &beds).unwrap().unwrap();
+            for (ci, ctg) in c.iter().enumerate() {
+                let (s, v) = (ctg.seq as usize, &seqs[ctg.seq as usize].1);
+                let masked = |i: u64| {
+                    let i = (ctg.start + i) as usize;
+                    (implicit && v[i].is_ascii_lowercase()) || (!beds.is_empty() && in_bed[s][i])
+                };
+                for pos in 0..ctg.len {
+                    let want = (pos..ctg.len).take_while(|&i| masked(i)).count().min(KMER as usize);
+                    assert_eq!(cm.pbg(ci, pos) as usize, want, "contig {ci}, position {pos}, implicit {implicit}, beds {}", beds.len());
+                    masked_seen += usize::from(want > 0);
+                    long_seen += usize::from(want == KMER as usize);
+                }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(masked_seen > 1000 && long_seen > 100, "{masked_seen} masked, {long_seen} of 40: the test tests too little");
     }
 }

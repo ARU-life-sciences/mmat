@@ -15,7 +15,11 @@ FastGA 1.5.1's alignments by default, with its masks, `cs:Z:` tags and `-l`, `-i
 - `-M`, `--mask-query` and `--mask-target` soft-mask seeds in lower-case stretches and BED
   intervals: on two soft-masked pairs the same lines as FastGA 1.5.1 run through indexes made
   with `GIXmake -T1`, except where two FastGA bugs drop masking (`bench/fastga15_paf.sh` lists
-  them). FastGA 1.2 has no masks or `cs:Z:`, so `--fastga 1.2` refuses them.
+  them). FastGA 1.2 has no masks or `cs:Z:`, so `--fastga 1.2` refuses them. Masks cost little:
+  the bats take 124 and 128 s with `-M` at 8 threads (130 and 131 s without, fewer seeds to
+  chain), where looking up masked bases in each contig's list of intervals took 182 and 194 s.
+  A bitmap of masked bases replaced the lists; the bats' peak memory with `-M` is 3.8 GB, 0.1 GB
+  more than with the lists and 0.5 GB more than without masks.
 - `-l`, `-i` and `-S`, as FastGA's (1.5.1 and 1.2): the same lines as FastGA on the same pairs.
   Library: `AlignOptions::align_min`, `identity`, `symmetric`.
 - `mmat compat FastGA` takes FastGA 1.5.1's command line (FastGA 1.2's with `--fastga=1.2`):

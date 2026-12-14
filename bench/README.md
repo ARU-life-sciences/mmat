@@ -251,6 +251,23 @@ bq -n 16 -m 16G -t 4h -J ab -B '-R select[model==EPYC7713]' -- \
 bq -m 3G -t 1h -J counters -- bash $PWD/snap/speed_ab.sh counters $PWD/counters_x.txt chr1.fa mmat-a mmat-b mmat-a mmat-b
 ```
 
+## masks_real.sh: masks and -S, -l, -i on real genome pairs
+
+`fastga OUT MMAT CASE PART` compares mmat with FastGA 1.5.1 (`FG`, a build of tag v1.5.1) on the
+butterflies or the bats, sorted lines and seed totals. FastGA takes masks only through prebuilt
+indexes (`FAtoGDB`, `BEDtoANO`, `GIXmake -T1 '#MASK'`, `FastGA -M a.gix b.gix`). The parts are
+`M` (lower case), `bed` (mmft dust and windows on A), `union` (both, with `-M`), `opts` (`-S`,
+`-l`, `-i`) and `v12` (`--fastga 1.2` against the module's FastGA 1.2). The BED windows avoid N
+runs, and `union` needs a FastGA with its `heapify` fixed: `fastga15_paf.sh` lists the FastGA bugs
+behind both. `ab OUT BASE NEW CASE` runs two mmat builds on the same masks (and on BED windows that
+do cross N runs) and says whether NEW's output is BASE's byte for byte, then times both with
+`MMAT_TIMES=1`:
+
+```sh
+bq -n 8 -m 8G -t 6h -J mfg -- bash -c 'FG=$PWD/FASTGA bash $PWD/snap/bench/masks_real.sh fastga $PWD/mfg $PWD/mmat-new bats M'
+bq -n 8 -m 8G -t 3h -J mab -- bash $PWD/snap/bench/masks_real.sh ab $PWD/mab $PWD/mmat-base $PWD/mmat-new bats
+```
+
 ## The baselines
 
 `bench.sh CASE` (in the Lustre directory) made the scoping numbers in `docs/scope.pdf`: FastGA and

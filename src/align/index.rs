@@ -368,6 +368,7 @@ pub(crate) fn entries(
                     let x = at(q);
                     prefetch(g.packed_word(x));
                     prefetch(g.packed_word(x + KMER - 1));
+                    m.prefetch(pack.ctg(q) as usize, pack.start(q));
                 }
                 let k = g.kmer40_at(at(p));
                 let k = if pack.rc(p) { rc40(k) } else { k };
