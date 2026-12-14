@@ -332,18 +332,9 @@ impl SelfRaw {
 /// other (both strands, seeds of 40); one seen once is matched to the
 /// 40-mers around it that share the most with it, as in [`merge`], and
 /// paired with their positions. `seed(post, other_post, len)` gets each
-/// ordered pair.
-///
-/// FastGA also pairs some positions with themselves, which mmat copies
-/// (they can make chains, so they change the hits and, in stage 3, the
-/// alignments). It holds the positions of a 12-base panel in a ring of
-/// 4,096 (`POST_BUF_LEN`), copying the wrapped part past the end when a
-/// range runs over it, and skips a 40-mer's own position by its address;
-/// when a once-seen 40-mer's position is in the wrapped part of its range,
-/// the copy's address isn't the original's, so the position is paired
-/// with itself (same strand, its seed length), outside the counts.
-/// Self merge dispatcher for FastGA 1.5.1 (`new_self_merge_thread`) and
-/// FastGA 1.2 (`old_self_merge_thread`).
+/// ordered pair. FastGA 1.5.1's merge (`new_self_merge_thread`) is
+/// [`merge_self_v15`], FastGA 1.2's (`old_self_merge_thread`)
+/// [`merge_self_v12`].
 pub(crate) fn merge_self(
     a: &Table,
     freq: u32,
@@ -463,6 +454,16 @@ fn merge_self_v15(
     }
 }
 
+/// FastGA 1.2's `old_self_merge_thread`. FastGA 1.2 also pairs some
+/// positions with themselves, which mmat copies (they can make chains, so
+/// they change the hits and, in stage 3, the alignments). It holds the
+/// positions of a 12-base panel in a ring of 4,096 (`POST_BUF_LEN`),
+/// copying the wrapped part past the end when a range runs over it, and
+/// skips a 40-mer's own position by its address; when a once-seen 40-mer's
+/// position is in the wrapped part of its range, the copy's address isn't
+/// the original's, so the position is paired with itself (same strand, its
+/// seed length), outside the counts. FastGA 1.2 has no soft masks, so
+/// [`run`](super::run) refuses them in 1.2 mode.
 fn merge_self_v12(
     a: &Table,
     freq: u32,

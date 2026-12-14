@@ -381,6 +381,114 @@ fn compat_fastga() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Runs `mmat ARGS` in `dir` with temp files there, and checks a refusal:
+/// exit status 1, nothing on stdout, one `mmat:` line naming `msg`.
+fn refused(dir: &std::path::Path, args: &[&str], msg: &str) {
+    let out = Command::new(env!("CARGO_BIN_EXE_mmat")).args(args).current_dir(dir).env("TMPDIR", dir).output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+    assert!(out.stdout.is_empty(), "{args:?}");
+    assert!(err.starts_with("mmat: ") && err.contains(msg) && err.lines().count() == 1, "{args:?}: {err}");
+}
+
+/// Review of PR 2, R-01: `mmat compat FastGA` ORs the letters of every
+/// `-paf` argument as FastGA does (`OUT_OPT |=`), so `-pafx -pafs` writes
+/// both `cg:Z:` and `cs:Z:`, `-pafx -paf` keeps the CIGAR, and `-pafm
+/// -pafx` and `-pafs -pafS` are refused as FastGA refuses them. Before,
+/// each `-paf` argument cleared the letters of the ones before it.
+#[test]
+fn compat_paf_letters_combine() {
+    let mmat = env!("CARGO_BIN_EXE_mmat");
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let run = |args: &[&str]| {
+        let out = Command::new(mmat).args(["compat", "FastGA", "-T2"]).args(args).args(["a.fa.gz", "b.fa.gz"]).current_dir(data("")).env("TMPDIR", &tmp).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let xs = run(&["-pafxs"]);
+    let first = String::from_utf8_lossy(&xs).lines().next().unwrap_or("").to_string();
+    assert!(first.contains("\tcg:Z:") && first.contains("\tcs:Z:"), "{first}");
+    for args in [&["-pafx", "-pafs"][..], &["-pafs", "-pafx"], &["-paf", "-pafs", "-pafx"]] {
+        assert_eq!(run(args), xs, "{args:?}");
+    }
+    assert_eq!(run(&["-pafx", "-paf"]), run(&["-pafx"]));
+    for (args, msg) in [
+        (&["compat", "FastGA", "-pafm", "-pafx", "a.fa.gz"][..], "Only one of -paf[m] or -paf[x] can be set"),
+        (&["compat", "FastGA", "-pafs", "-pafS", "a.fa.gz"], "Only one of -paf[s] or -paf[S] can be set"),
+    ] {
+        refused(&data(""), args, msg);
+    }
+}
+
+/// Review of PR 2, R-02: in `mmat compat FastGA`, `#ROOT` after a genome
+/// (`a.fa.gz '#a'`, as FastGA names the mask FAtoGDB makes of its lower
+/// case, `a.1ano`) is that genome's lower-case mask, as a bare `#` is;
+/// it was refused as a missing BED file. A directory is not a BED file.
+#[test]
+fn compat_hash_root_is_the_lower_case_mask() {
+    let mmat = env!("CARGO_BIN_EXE_mmat");
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = tmp.join(format!("mmat-hashroot-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("rep")).unwrap();
+    for f in ["a.fa.gz", "b.fa.gz"] {
+        std::fs::copy(data(f), dir.join(f)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = Command::new(mmat).args(["compat", "FastGA", "-T2"]).args(args).current_dir(&dir).env("TMPDIR", &dir).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let bare = run(&["a.fa.gz", "#", "b.fa.gz"]);
+    assert_ne!(bare, run(&["a.fa.gz", "b.fa.gz"]), "the lower-case mask changes nothing: the test tests nothing");
+    let a_full = dir.join("a.fa.gz").to_str().unwrap().to_string();
+    let hash_root = format!("#{}", dir.join("a").display());
+    for args in [
+        ["a.fa.gz", "#a", "b.fa.gz"],
+        ["a", "#a", "b.fa.gz"],
+        [&a_full, "#a", "b.fa.gz"],
+        [&a_full, &hash_root, "b.fa.gz"],
+    ] {
+        assert_eq!(run(&args), bare, "{args:?}");
+    }
+    refused(&dir, &["compat", "FastGA", "a.fa.gz", "#rep", "b.fa.gz"], "Cannot find/open BED mask file rep");
+    std::fs::write(dir.join("rep.bed"), "zA\t1000\t25000\n").unwrap();
+    let rep = Command::new(mmat).args(["align", "-t", "2", "--mask-query", "rep.bed", "a.fa.gz", "b.fa.gz"]).current_dir(&dir).env("TMPDIR", &dir).output().unwrap();
+    assert!(rep.status.success(), "{}", String::from_utf8_lossy(&rep.stderr));
+    assert_eq!(run(&["a.fa.gz", "#rep", "b.fa.gz"]), rep.stdout);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Review of PR 2, R-03: FastGA 1.2 has no soft masks and writes no
+/// `cs:Z:` tags, so `--fastga 1.2` refuses them in one line from every front
+/// end (its self merge also pairs positions with themselves, which the
+/// masked merge does not); before, they were taken and ran an untested mix.
+#[test]
+fn fastga_1_2_refuses_masks_and_cs_tags() {
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = tmp.join(format!("mmat-v12-masks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["a.fa.gz", "b.fa.gz"] {
+        std::fs::copy(data(f), dir.join(f)).unwrap();
+    }
+    std::fs::write(dir.join("rep.bed"), "zA\t1000\t25000\n").unwrap();
+    let masks = "soft masks (-M, --mask-query, --mask-target, #) are FastGA 1.5's";
+    let cs = "cs:Z: tags (-pafs, -pafS) are FastGA 1.5's";
+    for (args, msg) in [
+        (&["align", "--fastga", "1.2", "-M", "a.fa.gz", "b.fa.gz"][..], masks),
+        (&["align", "--fastga", "1.2", "-M", "a.fa.gz"], masks),
+        (&["align", "--fastga", "1.2", "--mask-query", "rep.bed", "a.fa.gz", "b.fa.gz"], masks),
+        (&["align", "--fastga", "1.2", "--counts", "-M", "a.fa.gz", "b.fa.gz"], masks),
+        (&["align", "--fastga", "1.2", "-F", "pafs", "a.fa.gz", "b.fa.gz"], cs),
+        (&["align", "--fastga", "1.2", "-F", "pafxS", "a.fa.gz"], cs),
+        (&["compat", "FastGA", "--fastga=1.2", "-M", "a.fa.gz", "b.fa.gz"], masks),
+        (&["compat", "FastGA", "--fastga=1.2", "a.fa.gz", "#", "b.fa.gz"], masks),
+        (&["compat", "FastGA", "--fastga=1.2", "-pafs", "a.fa.gz", "b.fa.gz"], cs),
+    ] {
+        refused(&dir, args, msg);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// An error from [`align_each`]'s closure stops the run and comes back.
 #[test]
 fn align_each_stops_at_an_error() {

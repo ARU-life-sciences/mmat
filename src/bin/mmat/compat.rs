@@ -1,12 +1,20 @@
 //! `mmat compat FastGA ARGS...`: a FastGA 1.5.1 (or 1.2) command line, run
 //! as `mmat align`: FastGA's options, defaults (8 threads, temp files in
 //! `$TMPDIR` or `.`), `-M` and `#` soft masks (with standard `.bed` files
-//! after `#` as an extension in place of FastGA's `.1ano`), `-L:<logfile>`,
+//! after `#` as an extension in place of FastGA's `.1ano`; `#` or `#ROOT`,
+//! the genome's own root, for its lower-case stretches), `-L:<logfile>`,
 //! `-paf[mxsS]*` / `-psl`, the names it finds its genomes by, and its output
 //! on stdout, sorted the same; messages start `mmat:` rather than `FastGA:`.
 //! What mmat does not do (FastGA's own `.1aln`, `.1gdb`, `.gix` and `.1ano`
 //! files, `-k`, and `-l` at or below 50 where FastGA fails) is refused in
 //! one line.
+//!
+//! Two deliberate differences, both where FastGA 1.5.1 drops masks it was
+//! given: on FASTA input FastGA builds its indexes without masks, so its `-M`
+//! and `#` change nothing there (FastGA.c:4771, 4815: GIXmake's `#` arguments
+//! go to the shell unquoted), while mmat masks as FastGA does through indexes
+//! made with `GIXmake -T1 '#MASK'`; and mmat's masks are FastGA's as meant,
+//! not as two of its bugs make them (see `bench/fastga15_paf.sh`).
 
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
@@ -108,6 +116,15 @@ fn source(name: &str) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
+/// Whether `#<mask>` names the root of `source`, the genome it follows (`a` or
+/// `dir/a` after `dir/a.fa.gz`): in FastGA that is `a.1ano`, the mask FAtoGDB
+/// makes of the FASTA's lower-case stretches, so it means what a bare `#` does.
+fn names_root(mask: &str, source: &str) -> bool {
+    const EXTS: [&str; 7] = [".fasta.gz", ".fna.gz", ".fa.gz", ".fasta", ".fna", ".fa", ".gz"];
+    let root = EXTS.iter().find_map(|e| source.strip_suffix(e)).unwrap_or(source);
+    mask == root || Some(mask) == root.rsplit('/').next()
+}
+
 /// Resolves a `#<mask>` argument to a standard `.bed` (or `.bed.gz`) file,
 /// refusing FastGA's `.1ano` / `.ano` files in one line.
 fn mask_source(name: &str) -> anyhow::Result<PathBuf> {
@@ -117,7 +134,7 @@ fn mask_source(name: &str) -> anyhow::Result<PathBuf> {
     let there = |s: &str| Path::new(s).exists();
     for suffix in ["", ".bed", ".bed.gz", ".bed.bgz"] {
         let candidate = format!("{name}{suffix}");
-        if there(&candidate) {
+        if Path::new(&candidate).is_file() {
             return Ok(PathBuf::from(candidate));
         }
     }
@@ -153,7 +170,7 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
             }
             has_hash_mask = true;
             let side = sources.len() - 1;
-            if m.is_empty() {
+            if m.is_empty() || names_root(m, sources[side]) {
                 opts.implicit_mask[side] = true;
             } else {
                 let p = mask_source(m)?;
@@ -189,8 +206,9 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
             }
             Some(b'l') => opts.align_min = non_negative(a, "minimum alignment length")?,
             Some(b'p') if a.get(1..4) == Some("paf") => {
+                // FastGA ORs the letters of every -paf argument (OUT_OPT |=, FastGA.c:4511-4530),
+                // so -pafx -pafs is -pafxs and -pafm -pafx is refused below
                 out_type = OutType::Paf;
-                (paf_m, paf_x, paf_s, paf_l) = (false, false, false, false);
                 for ch in a[4..].chars() {
                     match ch {
                         'm' => paf_m = true,

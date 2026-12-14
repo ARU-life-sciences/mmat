@@ -521,6 +521,19 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     if b.is_none() && !opts.mask_b.is_empty() {
         return Err(Error::Invalid("mask_b cannot be set when aligning a genome with itself (use mask_a)".into()));
     }
+    // FastGA 1.2 has neither soft masks nor ALNtoPAF's cs:Z: tags (its usage
+    // lists -paf[mx], -psl and no -M or #), so there is nothing to match
+    if opts.fastga == FastgaVersion::V1_2 {
+        let masked = opts.soft_mask || opts.implicit_mask.contains(&true) || !opts.mask_a.is_empty() || !opts.mask_b.is_empty();
+        if masked {
+            return Err(Error::Invalid(
+                "soft masks (-M, --mask-query, --mask-target, #) are FastGA 1.5's: FastGA 1.2 has none".into(),
+            ));
+        }
+        if opts.cs != CsTag::None {
+            return Err(Error::Invalid("cs:Z: tags (-pafs, -pafS) are FastGA 1.5's: FastGA 1.2 writes none".into()));
+        }
+    }
     let ver = opts.fastga;
     let threads = par::resolve(opts.threads);
     let mut clock = Clock::new();

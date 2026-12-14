@@ -139,9 +139,13 @@ FastGA 1.5.1's command line (with .bed files after '#' in place of FastGA's .1an
 As FastGA: 8 threads unless -T, temp files in -P, else $TMPDIR, else '.'; the PAF or PSL on stdout
 and -v's counts on stderr (and/or appended to -L:<log>); a source is NAME, or NAME with the first
 of .fasta.gz, .fna.gz, .fa.gz, .gz, .fasta, .fna, .fa that is there. -M soft-masks using lower-case
-stretches in the FASTAs, '#' soft-masks the preceding genome's lower-case stretches, and '#FILE'
-(an mmat extension where FastGA takes .1ano) soft-masks it with intervals from a standard BED (.bed
-or .bed.gz) file; multiple '#' / '#FILE' masks are unioned. -S seeds adaptamers in both directions
+stretches in the FASTAs, '#' or '#ROOT' (the genome's name less its extension) soft-masks the
+preceding genome's lower-case stretches, and '#FILE' (an mmat extension where FastGA takes .1ano)
+soft-masks it with intervals from a standard BED (.bed or .bed.gz) file; multiple '#' / '#FILE'
+masks are unioned. Quote '#' arguments in a shell, where a word starting # begins a comment. Masks
+are FastGA's through indexes made with GIXmake -T1 '#MASK' (FastGA itself ignores -M and # on FASTA
+input), less two FastGA bugs: a union of three or more masks on a contig loses some, and a BED
+interval running into an N gap is not masked past it. -S seeds adaptamers in both directions
 between two genomes, -l (>= 51) keeps local alignments from l - 50 bases, and -i in [0.55, 1.0) sets
 wave scoring and keeps up to (1 - i) + 0.05 differences per base, matching FastGA. The lines are
 FastGA 1.5.1's once sorted (or FastGA 1.2's with --fastga=1.2), in FastGA's order at one thread.
@@ -154,7 +158,7 @@ with a .gix or .1gdb of its root beside it is refused too, as FastGA would align
 Examples:
   mmat compat FastGA -pafx -T16 A.fa.gz B.fa.gz > out.paf
   mmat compat FastGA -M -pafxs A.fa.gz B.fa.gz > out.paf
-  mmat compat FastGA -paf A.fa.gz # #repeats.bed B.fa.gz #repeats_b.bed > out.paf
+  mmat compat FastGA -paf A.fa.gz '#' '#repeats.bed' B.fa.gz '#repeats_b.bed' > out.paf
   mmat compat FastGA -psl -v genome.fa > self.psl";
 
 pub const INDEX_AFTER: &str = "\
