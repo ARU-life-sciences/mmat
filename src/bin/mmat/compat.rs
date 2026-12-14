@@ -5,8 +5,8 @@
 //! `-paf[mxsS]*` / `-psl`, the names it finds its genomes by, and its output
 //! on stdout, sorted the same; messages start `mmat:` rather than `FastGA:`.
 //! What mmat does not do (FastGA's own `.1aln`, `.1gdb`, `.gix` and `.1ano`
-//! files, `-k`, `-S`, and `-l` and `-i` other than FastGA's defaults) is
-//! refused in one line.
+//! files, `-k`, and `-l` at or below 50 where FastGA fails) is refused in
+//! one line.
 
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
@@ -134,7 +134,6 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     opts.temp_dir = Some(std::env::var_os("TMPDIR").map_or_else(|| PathBuf::from("."), PathBuf::from));
     let mut out_type = OutType::Paf;
     let (mut paf_m, mut paf_x, mut paf_s, mut paf_l) = (false, false, false, false);
-    let (mut align_min, mut identity) = (100, None);
     let mut log_path: Option<&str> = None;
     let mut flags = Vec::new();
     let mut sources = Vec::new();
@@ -186,9 +185,9 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
                 if !(0.55..1.).contains(&x) {
                     bail!("'-i' minimum alignment similarity must be in [0.55,1.0)");
                 }
-                identity = Some((x, a.as_str()));
+                opts.identity = Some(x);
             }
-            Some(b'l') => align_min = non_negative(a, "minimum alignment length")?,
+            Some(b'l') => opts.align_min = non_negative(a, "minimum alignment length")?,
             Some(b'p') if a.get(1..4) == Some("paf") => {
                 out_type = OutType::Paf;
                 (paf_m, paf_x, paf_s, paf_l) = (false, false, false, false);
@@ -245,15 +244,13 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
         bail!("-k (keep FastGA's .1gdb and .gix files) is not supported: mmat makes neither");
     }
     if flags.contains(&'S') {
-        bail!("-S (FastGA's hidden symmetric seeds) is not supported");
+        opts.symmetric = true;
     }
-    if align_min != 100 {
-        bail!("-l{align_min}: mmat keeps the alignments FastGA keeps by default only (-l100)");
-    }
-    // FastGA keeps alignments with up to 1-i+.05 differences per base (FG-05);
-    // without -i that is .3+.05, which -i.7 is not quite (1-.7 is not .3)
-    if let Some((_, arg)) = identity.filter(|&(x, _)| (1. - x) + 0.05 != 0.3 + 0.05) {
-        bail!("{arg}: mmat keeps the alignments FastGA keeps without -i only (even -i.7 differs, as 1-.7 is not .3 in floating point)");
+    if opts.align_min <= 50 {
+        bail!(
+            "-l{}: minimum alignment length must be at least 51 (FastGA keeps alignments of l - 50 bases and fails at l <= 50)",
+            opts.align_min
+        );
     }
     if opts.threads == 0 {
         bail!("-T0: give FastGA at least one thread");

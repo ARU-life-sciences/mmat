@@ -132,8 +132,8 @@ Examples:
 
 pub const COMPAT_AFTER: &str = "\
 FastGA 1.5.1's command line (with .bed files after '#' in place of FastGA's .1ano):
-  mmat compat FastGA [-vM] [-L:<log>] [-T<int(8)>] [-P<dir($TMPDIR)>] [-paf[mxsS]*|-psl]
-                     [-f<int(10)>] [-c<int(85)>] [-s<int(1000)>]
+  mmat compat FastGA [-vMS] [-L:<log>] [-T<int(8)>] [-P<dir($TMPDIR)>] [-paf[mxsS]*|-psl]
+                     [-f<int(10)>] [-c<int(85)>] [-s<int(1000)>] [-l<int(100)>] [-i<float(.7)>]
                      <source1> (#[<mask>[.bed]])* [<source2> (#[<mask>[.bed]])*]
 
 As FastGA: 8 threads unless -T, temp files in -P, else $TMPDIR, else '.'; the PAF or PSL on stdout
@@ -141,14 +141,15 @@ and -v's counts on stderr (and/or appended to -L:<log>); a source is NAME, or NA
 of .fasta.gz, .fna.gz, .fa.gz, .gz, .fasta, .fna, .fa that is there. -M soft-masks using lower-case
 stretches in the FASTAs, '#' soft-masks the preceding genome's lower-case stretches, and '#FILE'
 (an mmat extension where FastGA takes .1ano) soft-masks it with intervals from a standard BED (.bed
-or .bed.gz) file; multiple '#' / '#FILE' masks are unioned. The lines are FastGA 1.5.1's once sorted
-(or FastGA 1.2's with --fastga=1.2), in FastGA's order at one thread. Messages start 'mmat:', exit
-status 1.
+or .bed.gz) file; multiple '#' / '#FILE' masks are unioned. -S seeds adaptamers in both directions
+between two genomes, -l (>= 51) keeps local alignments from l - 50 bases, and -i in [0.55, 1.0) sets
+wave scoring and keeps up to (1 - i) + 0.05 differences per base, matching FastGA. The lines are
+FastGA 1.5.1's once sorted (or FastGA 1.2's with --fastga=1.2), in FastGA's order at one thread.
+Messages start 'mmat:', exit status 1.
 
-Refused, with a one-line error: -1: (FastGA's .1aln), .1ano mask files (give .bed instead), -k, -S,
--l other than 100, -i (even -i.7 differs from FastGA's default, as 1-.7 is not .3 in floating
-point), FastGA's .gix and .1gdb files, and 1-code sequence files. A FASTA with a .gix or .1gdb of
-its root beside it is refused too, as FastGA would align those instead.
+Refused, with a one-line error: -1: (FastGA's .1aln), .1ano mask files (give .bed instead), -k,
+-l <= 50 (where FastGA fails), FastGA's .gix and .1gdb files, and 1-code sequence files. A FASTA
+with a .gix or .1gdb of its root beside it is refused too, as FastGA would align those instead.
 
 Examples:
   mmat compat FastGA -pafx -T16 A.fa.gz B.fa.gz > out.paf

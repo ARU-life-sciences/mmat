@@ -37,21 +37,12 @@ use super::wave::{Path, Seq, Work, local_alignment};
 use crate::Genome;
 use std::io::Write;
 
-/// FastGA's `-l` and `-i` defaults: alignments are kept from 50 bases
-/// with up to 0.35 differences per base (FastGA.c:2205-2206, FG-05).
-const ALIGN_MIN: i32 = 100;
-const ALIGN_RATE: f64 = 0.3;
 /// Anti-diagonals per step (`BUCK_ANTI`).
 const STEP: i64 = 128;
 /// Bytes past a contig's closing 4 that a [`Seq`] carries of what FastGA's
 /// buffer holds there (FG-24); a tube starts at most 64 past the end, and
 /// the waves die out within tens of bases of what does not match.
 const TAIL: i64 = 1024;
-
-/// The similarity FastGA's scoring is set for (`1.-ALIGN_RATE`).
-pub(crate) fn ave_corr() -> f64 {
-    1. - ALIGN_RATE
-}
 
 /// An alignment left once duplicates are removed, as the PAF needs it: its
 /// contigs, strand, end points in them and differences, and where its
@@ -126,6 +117,10 @@ pub(crate) struct Genomes<'g> {
     /// the longest contig of each (`AMXPOS`, `BMXPOS`)
     pub a_max: i64,
     pub b_max: i64,
+    /// FastGA's effective local-alignment cut-offs (`ALIGN_MIN - 50` and
+    /// `ALIGN_RATE + 0.05`, FG-05).
+    pub aln_min: i64,
+    pub aln_rate: f64,
 }
 
 /// One thread's search state, as FastGA keeps it per thread and strand.
@@ -399,8 +394,8 @@ impl<'g> Searcher<'g> {
                 }
             }
             let p = &self.last;
-            let rlen = p.aepos - p.abpos;
-            let keep = rlen >= ALIGN_MIN - 50 && (ALIGN_RATE + 0.05) * rlen as f64 >= p.diffs as f64;
+            let rlen = i64::from(p.aepos) - i64::from(p.abpos);
+            let keep = rlen >= self.g.aln_min && self.g.aln_rate * rlen as f64 >= f64::from(p.diffs);
             if let Some(log) = &mut self.log {
                 let head = format!("C\t{actg}\t{bctg}\t{}\t{dgmin}\t{dgmax}\t{amid}", comp as u8);
                 let _ = if straddle {

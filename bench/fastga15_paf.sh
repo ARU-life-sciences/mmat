@@ -204,6 +204,44 @@ fixtures)
       emit anotobed_a_bed anotobed_a.bed
       emit counts_mask_anotobed manotobed.counts
       emit_sorted mask_anotobed_paf manotobed.paf
+
+      # --- 4. Seeding and alignment parameters (-S, -l, -i, and combined with -M) ---
+      clean_gix
+      "$FG/GIXmake" -T2 -P"$W" a.1gdb
+      "$FG/GIXmake" -T2 -P"$W" b.1gdb
+
+      "$FG/FastGA" -v -T2 -P"$W" -S -1:sym.1aln a.gix b.gix 2> sym.err
+      cat gix_a_T2.err gix_b_T2.err sym.err | extract_counts > sym.counts
+      "$FG/ALNtoPAF" -T1 sym.1aln > sym.paf
+      emit counts_sym_pair sym.counts
+      emit_sorted sym_pair_paf sym.paf
+
+      "$FG/FastGA" -v -T2 -P"$W" -l500 -i.85 -1:li_pair.1aln a.gix b.gix 2> li_pair.err
+      cat gix_a_T2.err gix_b_T2.err li_pair.err | extract_counts > li_pair.counts
+      "$FG/ALNtoPAF" -x -s -T1 li_pair.1aln > li_pair.pafxs
+      emit counts_li_pair li_pair.counts
+      emit_sorted li_pair_pafxs li_pair.pafxs
+
+      "$FG/FastGA" -v -T2 -P"$W" -l51 -i.55 -1:i55_l51.1aln a.gix b.gix 2> i55_l51.err
+      cat gix_a_T2.err gix_b_T2.err i55_l51.err | extract_counts > i55_l51.counts
+      "$FG/ALNtoPAF" -T1 i55_l51.1aln > i55_l51.paf
+      emit counts_i55_l51 i55_l51.counts
+      emit_sorted i55_l51_paf i55_l51.paf
+
+      "$FG/FastGA" -v -T2 -P"$W" -l400 -i.85 -1:li_self.1aln a.gix 2> li_self.err
+      cat gix_a_T2.err li_self.err | extract_counts > li_self.counts
+      "$FG/ALNtoPSL" -T1 li_self.1aln > li_self.psl
+      emit counts_li_self li_self.counts
+      emit_sorted li_self_psl li_self.psl
+
+      clean_gix
+      "$FG/GIXmake" -T1 -P"$W" a.1gdb "#a"
+      "$FG/GIXmake" -T1 -P"$W" b.1gdb
+      "$FG/FastGA" -v -T2 -P"$W" -M -S -l250 -i.8 -1:msym.1aln a.gix b.gix 2> msym.err
+      cat gix_a_T2.err gix_b_T2.err msym.err | extract_counts > msym.counts
+      "$FG/ALNtoPAF" -x -s -T1 msym.1aln > msym.pafxs
+      emit counts_msym msym.counts
+      emit_sorted msym_pafxs msym.pafxs
     fi
   )
 

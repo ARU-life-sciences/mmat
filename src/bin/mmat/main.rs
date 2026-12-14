@@ -190,6 +190,19 @@ struct AlignArgs {
     /// A seed this far past a chain starts a new one (FastGA -s)
     #[arg(short = 's', long, default_value_t = 1000, value_name = "BASES")]
     chain_break: u32,
+    /// Minimum alignment length setting, at least 51: as FastGA -l, local
+    /// alignments of at least BASES - 50 on the query are kept
+    #[arg(short = 'l', long, default_value_t = 100, value_name = "BASES")]
+    align_min: u32,
+    /// Minimum alignment similarity in [0.55, 1.0): sets FastGA's wave
+    /// scoring and keeps local alignments up to (1 - FRAC) + 0.05
+    /// differences per base [default: 0.7] (FastGA -i)
+    #[arg(short = 'i', long, value_name = "FRAC")]
+    identity: Option<f64>,
+    /// Seed adaptamers from the target genome back to the query as well
+    /// (FastGA -S; no effect on self-alignment)
+    #[arg(short = 'S', long)]
+    symmetric: bool,
     /// Soft-mask seeds in lower-case stretches of the input sequences
     /// (FastGA 1.5 -M); unioned with any --mask-query / --mask-target BED
     /// intervals
@@ -645,6 +658,9 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
     opts.freq = a.freq;
     opts.chain_min = a.chain_min;
     opts.chain_break = a.chain_break;
+    opts.align_min = a.align_min;
+    opts.identity = a.identity;
+    opts.symmetric = a.symmetric;
     opts.soft_mask = a.soft_mask;
     opts.mask_a = a.mask_query.clone();
     opts.mask_b = a.mask_target.clone();

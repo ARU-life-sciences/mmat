@@ -68,6 +68,7 @@ pub(crate) fn merge(
 ) {
     let nb = b.len();
     let v12 = ver == FastgaVersion::V1_2;
+    let freq = u64::from(freq);
     let mut p = 0;
     for ai in 0..a.len() {
         let x = a.head(ai) & !META;
@@ -83,15 +84,15 @@ pub(crate) fn merge(
         // the 40-mers of b sharing len bases with x lie around p; stop
         // counting at freq
         let shared = first_bases(len);
-        let mut total = 0;
+        let mut total = 0u64;
         let mut lo = p;
         while lo > 0 && (x ^ b.head(lo - 1)) & shared == 0 && total < freq {
             lo -= 1;
-            total += b.count(lo);
+            total += u64::from(b.count(lo));
         }
         let mut hi = p;
         while hi < nb && (x ^ b.head(hi)) & shared == 0 && total < freq {
-            total += b.count(hi);
+            total += u64::from(b.count(hi));
             hi += 1;
         }
         if total >= freq {
@@ -105,8 +106,8 @@ pub(crate) fn merge(
                     // a reverse position
                     continue;
                 }
-                n.seeds += total as u64;
-                n.length += total as u64 * len as u64;
+                n.seeds += total;
+                n.length += total * u64::from(len);
                 if v12 {
                     n.positions += 1;
                 }
@@ -135,6 +136,94 @@ pub(crate) fn merge(
         }
     }
     debug_assert!(MIN_SEED <= KMER as u32);
+}
+
+/// Symmetric second pass (`FastGA -S`, `flip = 1` in `new_merge_thread` and
+/// `old_merge_thread`): matches every 40-mer of `b` (both strands) back to
+/// `a`, and where the longest shared prefix (`>= 12` bases) occurs fewer than
+/// `freq` times in `a`, pairs each matching forward position of `a` with `b`'s
+/// position (`seed(a_post, b_post, len)`), keeping `a` first as FastGA does.
+///
+/// In FastGA 1.2 (`old_merge_thread`, `FastGA.c:897-902, 1687`), each forward
+/// position of `b` whose match passes `< freq` also adds 1 to `-v`'s
+/// denominator (`g1len`); in FastGA 1.5.1 the denominator stays `gdb1->seqtot`.
+pub(crate) fn merge_symmetric(
+    b: &Table,
+    a: &Table,
+    freq: u32,
+    soft_mask: bool,
+    ver: FastgaVersion,
+    n: &mut SeedCounts,
+    mut seed: impl FnMut(u64, u64, u32),
+) {
+    let na = a.len();
+    let v12 = ver == FastgaVersion::V1_2;
+    let freq = u64::from(freq);
+    let mut p = 0;
+    for bi in 0..b.len() {
+        let y = b.head(bi) & !META;
+        while p < na && a.head(p) < y {
+            p += 1;
+        }
+        let below = if p > 0 { lcp_entries(y, a.head(p - 1)) } else { 0 };
+        let above = if p < na { lcp_entries(y, a.head(p)) } else { 0 };
+        let len = below.max(above);
+        if len < MIN_SEED {
+            continue;
+        }
+        let shared = first_bases(len);
+        let mut total = 0u64;
+        let mut lo = p;
+        while lo > 0 && (y ^ a.head(lo - 1)) & shared == 0 && total < freq {
+            lo -= 1;
+            total += u64::from(a.count(lo));
+        }
+        let mut hi = p;
+        while hi < na && (y ^ a.head(hi)) & shared == 0 && total < freq {
+            total += u64::from(a.count(hi));
+            hi += 1;
+        }
+        if total >= freq {
+            continue;
+        }
+        let a_entries = a.entries(lo..hi);
+        if !soft_mask {
+            for &be in b.entries(bi..bi + 1) {
+                let bp = post(be);
+                if v12 && bp & 1 == 0 {
+                    n.positions += 1;
+                }
+                for &ae in a_entries {
+                    let ap = post(ae);
+                    if ap & 1 != 0 {
+                        continue;
+                    }
+                    n.seeds += 1;
+                    n.length += len as u64;
+                    seed(ap, bp, len);
+                }
+            }
+        } else {
+            for &be in b.entries(bi..bi + 1) {
+                if mask_len(be) >= len {
+                    continue;
+                }
+                let bp = post(be);
+                if v12 && bp & 1 == 0 {
+                    n.positions += 1;
+                }
+                for &ae in a_entries {
+                    let ap = post(ae);
+                    if ap & 1 != 0 || mask_len(ae) >= len {
+                        continue;
+                    }
+                    n.seeds += 1;
+                    n.length += len as u64;
+                    seed(ap, bp, len);
+                }
+            }
+        }
+    }
 }
 
 /// [`merge`] as it was written first, comparing 40-mers, for the tests.
@@ -332,23 +421,24 @@ fn merge_self_v15(
             continue;
         }
         let shared = first_bases(len);
-        let mut total = 1;
+        let freq64 = u64::from(freq);
+        let mut total = 1u64;
         let mut lo = xi;
-        while lo > 0 && (x ^ a.head(lo - 1)) & shared == 0 && total < freq {
+        while lo > 0 && (x ^ a.head(lo - 1)) & shared == 0 && total < freq64 {
             lo -= 1;
-            total += a.count(lo);
+            total += u64::from(a.count(lo));
         }
         let mut hi = xi + 1;
-        while hi < nk && (x ^ a.head(hi)) & shared == 0 && total < freq {
-            total += a.count(hi);
+        while hi < nk && (x ^ a.head(hi)) & shared == 0 && total < freq64 {
+            total += u64::from(a.count(hi));
             hi += 1;
         }
-        if total >= freq {
+        if total >= freq64 {
             continue;
         }
         if !soft_mask {
-            n.seeds[pfx] += total as u64 - 1;
-            n.length[pfx] += (total as u64 - 1) * len as u64;
+            n.seeds[pfx] += total - 1;
+            n.length[pfx] += (total - 1) * u64::from(len);
             let p = post(own[0]);
             for &q in a.entries(lo..hi) {
                 if post(q) != p {
@@ -677,5 +767,31 @@ mod tests {
             masked_seeds += c1.seeds;
         }
         assert!(unmasked_seeds > masked_seeds && masked_seeds > 0, "{unmasked_seeds} vs {masked_seeds}");
+    }
+
+    #[test]
+    fn symmetric_merge_emits_only_forward_a_and_counts_v12_forward_b() {
+        for s in 0..20 {
+            let (mut ka, mut kb) = (sample_entries(s + 50, 1500), sample_entries(s + 550, 1500));
+            kb.extend(ka.iter().step_by(4).map(|&e| e ^ (0x20 << 12)));
+            let mut na = IndexCounts::default();
+            let (ta, tb) = (
+                table(0x3c3, &mut ka, 10, FastgaVersion::V1_2, &mut na),
+                table(0x3c3, &mut kb, 10, FastgaVersion::V1_2, &mut na),
+            );
+            let mut c12 = SeedCounts::default();
+            let mut c15 = SeedCounts::default();
+            let (mut s12, mut s15) = (Vec::new(), Vec::new());
+            merge_symmetric(&tb, &ta, 10, false, FastgaVersion::V1_2, &mut c12, |ap, bp, l| {
+                assert_eq!(ap & 1, 0, "query position must stay on forward strand");
+                s12.push((ap, bp, l));
+            });
+            merge_symmetric(&tb, &ta, 10, false, FastgaVersion::V1_5, &mut c15, |ap, bp, l| {
+                s15.push((ap, bp, l));
+            });
+            assert!(!s12.is_empty() && s12 == s15);
+            assert_eq!((c12.seeds, c12.length, c15.positions), (s12.len() as u64, c15.length, 0));
+            assert!(c12.positions > 0);
+        }
     }
 }

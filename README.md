@@ -27,9 +27,10 @@ Five commands:
   `-F sam` and `-F cram` write the same alignments as SAM or CRAM records, with the second genome
   as the reference (PAF's target) and the -pafx paths as CIGARs (`--eqx` for = and X), primary,
   supplementary and secondary as minimap2 marks them (FastGA writes no SAM).
-  `-M` soft-masks adaptive seeds in lower-case FASTA stretches, and `--mask-query` / `--mask-target`
+  `-M` soft-masks adaptive seeds in lower-case FASTA stretches, `--mask-query` / `--mask-target`
   apply `.bed` (or `.bed.gz`) interval masks (unioned, as FastGA 1.5.1's `GIXmake` + `FastGA -M` do
-  on prebuilt masked indexes).
+  on prebuilt masked indexes), and `-f`, `-c`, `-s`, `-l`, `-i` and `-S` match FastGA's seeding,
+  chaining and wave-alignment parameters.
   `--counts` gives the counts FastGA's `-v` prints, `--counts=tsv` the same as a table.
 - `mmat compat FastGA ARGS...`: FastGA 1.5.1's command line (`-pafx -T16 A.fa B.fa`, or FastGA
   1.2's with `--fastga=1.2`; `#FILE.bed` takes standard BED masks as an extension where FastGA takes

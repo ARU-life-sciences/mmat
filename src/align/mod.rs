@@ -25,16 +25,19 @@
 //!    longest prefix it shares with the second genome's 40-mers (at least
 //!    12 bases); if that prefix is seen fewer than `freq` times, every pair
 //!    of positions is a seed (or, when soft-masking is on, every pair where
-//!    neither position's `pbg` covers the seed's length).
+//!    neither position's `pbg` covers the seed's length). With `-S`
+//!    (`symmetric`), the second genome's 40-mers are also matched back to
+//!    the first genome's forward 40-mers in the same way.
 //! 4. **Chains.** Seeds are put in bands of 64 diagonals and chained along
 //!    each pair of neighbouring bands, a chain ending where the next seed
 //!    starts 1,000 bases (`-s`) past it; a chain covering 85 bases (`-c`)
 //!    is a hit, where FastGA then looks for an alignment.
 //! 5. **Alignments.** Along each hit, a local alignment from every 128
 //!    anti-diagonals not yet passed (FastGA's waves, with its scoring for
-//!    the first genome's base composition); those of 50 bases or more with
-//!    at most 0.35 differences per base are kept (FastGA's real cut-offs,
-//!    not its documented 100 and 0.7).
+//!    the first genome's base composition and `-i`); those of `align_min - 50`
+//!    bases or more (50 by default for `-l 100`) with at most `(1 - i) + 0.05`
+//!    differences per base (0.35 by default) are kept (FastGA's real
+//!    cut-offs, FG-05).
 //! 6. **Duplicates.** Of the alignments of a contig pair and strand, those
 //!    with the same start or end as another, fused with another where both
 //!    pass the same point on a multiple of 100 bases of A, or boxed in by
@@ -120,6 +123,23 @@ pub struct AlignOptions {
     pub chain_min: u32,
     /// A seed this many bases past a chain starts a new chain (`-s`).
     pub chain_break: u32,
+    /// Minimum alignment length setting (`-l`, at least 51; 100 by default).
+    /// As in FastGA (FG-05), local alignments of at least `align_min - 50`
+    /// bases on the first genome are kept (`align_min <= 50` is refused, as
+    /// `align_min - 50 <= 0` accepts empty alignments and crashes FastGA).
+    pub align_min: u32,
+    /// Minimum alignment similarity (`-i`, in `0.55..1.0`; `None` for
+    /// FastGA's default without `-i`, where `ALIGN_RATE = 0.3`). Sets
+    /// FastGA's wave scoring for `1 - (1 - i)` and keeps local alignments
+    /// with up to `(1 - i) + 0.05` differences per base (FG-05). Even
+    /// `Some(0.7)` differs by 1 ULP from `None`, matching C FastGA's
+    /// `1.0 - 0.7` vs `0.3`.
+    pub identity: Option<f64>,
+    /// Seed adaptamers in both directions between two genomes (`-S`): after
+    /// matching the first genome's 40-mers to the second's, match the
+    /// second's back to the first's forward 40-mers as well (no effect when
+    /// aligning a genome with itself).
+    pub symmetric: bool,
     /// Threads; 0 for [`default_threads`](crate::default_threads) (`-T`).
     pub threads: usize,
     /// Bytes of the index and seeds to hold in memory before the rest go
@@ -171,6 +191,9 @@ impl Default for AlignOptions {
             freq: 10,
             chain_min: 85,
             chain_break: 1000,
+            align_min: 100,
+            identity: None,
+            symmetric: false,
             threads: 0,
             memory: 0,
             temp_dir: None,
@@ -480,6 +503,21 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         }
         _ => {}
     }
+    if opts.align_min <= 50 {
+        return Err(Error::Invalid(format!(
+            "the minimum alignment length (-l) must be at least 51, not {} (FastGA keeps alignments of l - 50 bases and fails at l <= 50)",
+            opts.align_min
+        )));
+    }
+    let align_rate = match opts.identity {
+        None => 0.3,
+        Some(x) if (0.55..1.0).contains(&x) => 1.0 - x,
+        Some(x) => {
+            return Err(Error::Invalid(format!(
+                "'-i' minimum alignment similarity must be in [0.55,1.0), not {x}"
+            )));
+        }
+    };
     if b.is_none() && !opts.mask_b.is_empty() {
         return Err(Error::Invalid("mask_b cannot be set when aligning a genome with itself (use mask_a)".into()));
     }
@@ -596,6 +634,9 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             };
             if let Some(tb) = &tb {
                 seeds::merge(&ta, tb, opts.freq, use_mask, ver, &mut out.counts, &mut put);
+                if opts.symmetric {
+                    seeds::merge_symmetric(tb, &ta, opts.freq, use_mask, ver, &mut out.counts, &mut put);
+                }
             } else {
                 seeds::merge_self(&ta, opts.freq, use_mask, ver, &mut raws[slot].lock().unwrap(), &mut put);
             }
@@ -668,8 +709,10 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         selfish,
         a_max,
         b_max,
+        aln_min: i64::from(opts.align_min) - 50,
+        aln_rate: align_rate + 0.05,
     };
-    let spec = Spec::new(hits::ave_corr(), spec::base_freq(a, &ca));
+    let spec = Spec::new(1.0 - align_rate, spec::base_freq(a, &ca));
     let (rank_a, rank_b) = (hits::ranks(g.ca), hits::ranks(g.cb));
     let calls_to = opts.calls.clone().or_else(|| std::env::var_os("MMAT_CALLS").map(PathBuf::from));
     let mut calls = match &calls_to {
