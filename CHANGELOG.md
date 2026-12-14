@@ -32,7 +32,8 @@ FastGA 1.5.1's alignments by default, with its masks, `cs:Z:` tags and `-l`, `-i
   `-paf` letters combine across arguments as FastGA's do, and `#`, `#ROOT` and `#FILE.bed` masks
   (BED in place of FastGA's `.1ano`) apply to FASTA input, where FastGA's own front end drops them.
 - `bench/fastga15_paf.sh` makes the FastGA 1.5.1 reference outputs the tests read.
-- mmft 0.8 (FASTA reading; brings mm-io 0.2.1). Output is unchanged.
+- mmft 0.8 (FASTA reading) and mmst 0.2.6 (CRAM writing), now on one mm-io (0.2.1). Output is
+  unchanged: CRAM and SAM byte for byte from `align`, `search` and `place`.
 
 ## 0.2.1 (Alexfloydia)
 
