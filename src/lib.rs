@@ -19,8 +19,11 @@
 //!
 //! Both jobs work:
 //!
-//! - [`align::align`] writes FastGA 1.2's PAF, with or without CIGARs
-//!   (`-pafx`, `-pafm` or `-paf`, as [`align::AlignOptions::cigar`] says),
+//! - [`align::align`] writes FastGA 1.5.1's PAF (or FastGA 1.2's with
+//!   [`align::FastgaVersion::V1_2`]), with or without CIGARs (`-pafx`, `-pafm`
+//!   or `-paf`, as [`align::AlignOptions::cigar`] says), `cs:Z:` tags (`-pafs`,
+//!   `-pafS`, [`align::AlignOptions::cs`]), and soft-masking from FASTA
+//!   lower-case stretches and/or standard `.bed` files,
 //!   and [`align::align_psl`] its PSL (`-psl`), the same lines as FastGA's
 //!   once sorted; [`align::align_each`] gives the same alignments as values,
 //!   [`align::align_sam`] (and `align::align_cram`) writes them as SAM (and

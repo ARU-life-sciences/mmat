@@ -1,6 +1,7 @@
 //! FastGA's PAF and PSL lines, as ALNtoPAF and ALNtoPSL write them from
 //! FastGA's alignments (ALNtoPAF.c:143-172 and 401-415 for the default
-//! `-paf`, 166-399 for `-pafx` and `-pafm`; ALNtoPSL.c:155-327).
+//! `-paf`, 166-399 for `-pafx`, `-pafm`, `-pafs` and `-pafS`; ALNtoPSL.c:
+//! 155-327).
 //!
 //! Positions are the contigs' moved to their sequences; on the reverse
 //! strand B's are on its reverse complement, so they are taken from B's
@@ -14,14 +15,15 @@
 //! With the path through the bases ([`realign`](super::realign)), the
 //! differences are the path's, the block is A's length and the bases of B
 //! facing gaps, the matches the block less the differences, and the path
-//! follows as `cg:Z:`, read along B's forward strand (reversed on the
-//! reverse strand). The PSL line comes from the same path, less any gaps it
-//! ends with.
+//! follows as `cg:Z:` and/or `cs:Z:`, read along B's forward strand
+//! (reversed on the reverse strand). The PSL line comes from the same path,
+//! less any gaps it ends with.
 
+use super::FastgaVersion;
 use super::contig::Contig;
 use super::hits::Aln;
-use crate::paf::CigarTag;
-use crate::{Cigar, Genome};
+use crate::paf::{CigarTag, CsTag};
+use crate::{Cigar, Genome, Op};
 use std::io::Write;
 
 /// A genome as FastGA's PAF names it: its sequences' names and lengths,
@@ -44,36 +46,33 @@ impl<'g> Side<'g> {
     }
 }
 
+/// Writes `\tdv:f:...`: rounded float in FastGA 1.2, truncated 4-digit
+/// integer quotient in FastGA 1.5.1 (`ALNtoPAF.c:612-617`).
+#[inline]
+fn write_dv(out: &mut Vec<u8>, la: i32, matches: i32, ver: FastgaVersion) {
+    match ver {
+        FastgaVersion::V1_2 => {
+            let _ = write!(out, "\tdv:f:{:.4}", (la - matches) as f64 / la as f64);
+        }
+        FastgaVersion::V1_5 => {
+            let x = 10000 + (10000 * (la as i64 - matches as i64)) / la as i64;
+            let d = |k: i64| b'0' + ((x / k) % 10).unsigned_abs() as u8;
+            out.extend_from_slice(b"\tdv:f:0.");
+            out.extend_from_slice(&[d(1000), d(100), d(10), d(1)]);
+        }
+    }
+}
+
 /// Appends the PAF line of an alignment of `a` with `b`.
-pub(crate) fn line(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln) {
-    let comp = r.comp;
-    let (ca, cb) = (a.contigs[r.actg as usize], b.contigs[r.bctg as usize]);
-    let (sa, sb) = (ca.seq as usize, cb.seq as usize);
-    let (ab, ae, bb, be) = (r.abpos as i64, r.aepos as i64, r.bbpos as i64, r.bepos as i64);
-    let a0 = ca.start as i64;
-    let (b1, b2) = if comp {
-        let end = (cb.start + cb.len) as i64;
-        (end - be, end - bb)
-    } else {
-        (cb.start as i64 + bb, cb.start as i64 + be)
-    };
+#[inline]
+pub(crate) fn line(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, ver: FastgaVersion) {
+    ends(out, a, b, r);
     let la = r.aepos - r.abpos;
     let block = la + (r.bepos - r.bbpos);
     let matches = (block - r.diffs) / 2;
-    let _ = writeln!(
-        out,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{b1}\t{b2}\t{matches}\t{}\t255\tdv:f:{:.4}\tdf:i:{}",
-        a.names[sa],
-        a.g.seq_len(sa),
-        a0 + ab,
-        a0 + ae,
-        if comp { '-' } else { '+' },
-        b.names[sb],
-        b.g.seq_len(sb),
-        block / 2,
-        (la - matches) as f64 / la as f64,
-        r.diffs
-    );
+    let _ = write!(out, "\t{matches}\t{}\t255", block / 2);
+    write_dv(out, la, matches, ver);
+    let _ = writeln!(out, "\tdf:i:{}", r.diffs);
 }
 
 /// Columns 1 to 9 of a PAF line: names, lengths, ends and strand.
@@ -107,19 +106,96 @@ fn b_ends(cb: Contig, comp: bool, bb: i32, be: i32) -> (i64, i64) {
 }
 
 /// Appends the PAF line of an alignment with its path (`-pafx` with
-/// [`CigarTag::Eqx`], `-pafm` with [`CigarTag::M`]): `diffs` its
-/// differences and `cigar` the path read along B's forward strand.
-pub(crate) fn line_path(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, diffs: i32, cigar: &Cigar, tag: CigarTag) {
+/// [`CigarTag::Eqx`], `-pafm` with [`CigarTag::M`], `-pafs` / `-pafS` with
+/// [`CsTag::Short`] / [`CsTag::Long`]): `diffs` its differences and `cigar`
+/// the path read along B's forward strand.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn line_path(
+    out: &mut Vec<u8>,
+    a: &Side,
+    b: &Side,
+    r: &Aln,
+    diffs: i32,
+    cigar: &Cigar,
+    tag: CigarTag,
+    cs: CsTag,
+    ver: FastgaVersion,
+    q_buf: &mut Vec<u8>,
+    t_buf: &mut Vec<u8>,
+) {
     ends(out, a, b, r);
     let la = r.aepos - r.abpos;
     // ALNtoPAF's del: the bases of B facing gaps
     let block = la + cigar.counts().deletions as i32;
     let matches = block - diffs;
-    let _ = write!(out, "\t{matches}\t{block}\t255\tdv:f:{:.4}\tdf:i:{diffs}\tcg:Z:", (la - matches) as f64 / la as f64);
+    let _ = write!(out, "\t{matches}\t{block}\t255");
+    write_dv(out, la, matches, ver);
+    let _ = write!(out, "\tdf:i:{diffs}");
     match tag {
-        CigarTag::M => out.extend_from_slice(cigar.to_m_string().as_bytes()),
-        _ => {
-            let _ = write!(out, "{cigar}");
+        CigarTag::None => {}
+        CigarTag::M => {
+            out.extend_from_slice(b"\tcg:Z:");
+            out.extend_from_slice(cigar.to_m_string().as_bytes());
+        }
+        CigarTag::Eqx => {
+            let _ = write!(out, "\tcg:Z:{cigar}");
+        }
+    }
+    if cs != CsTag::None {
+        let (ca, cb) = (a.contigs[r.actg as usize], b.contigs[r.bctg as usize]);
+        let (q_start, q_end) = (ca.start + r.abpos as u64, ca.start + r.aepos as u64);
+        let (b1, b2) = b_ends(cb, r.comp, r.bbpos, r.bepos);
+        q_buf.clear();
+        if r.comp {
+            a.g.codes_rc(ca.seq as usize, q_start, q_end, q_buf);
+        } else {
+            a.g.codes(ca.seq as usize, q_start, q_end, q_buf);
+        }
+        t_buf.clear();
+        b.g.codes(cb.seq as usize, b1 as u64, b2 as u64, t_buf);
+        out.extend_from_slice(b"\tcs:Z:");
+        let long = cs == CsTag::Long;
+        let (mut qi, mut ti) = (0usize, 0usize);
+        for (op, n) in cigar.iter() {
+            let n = n as usize;
+            match op {
+                Op::Match => {
+                    if long {
+                        out.push(b'=');
+                        for &c in &q_buf[qi..qi + n] {
+                            out.push(b"ACGT"[c as usize]);
+                        }
+                    } else {
+                        let _ = write!(out, ":{n}");
+                    }
+                    qi += n;
+                    ti += n;
+                }
+                Op::Mismatch => {
+                    for k in 0..n {
+                        out.push(b'*');
+                        out.push(b"acgt"[t_buf[ti + k] as usize]);
+                        out.push(b"acgt"[q_buf[qi + k] as usize]);
+                    }
+                    qi += n;
+                    ti += n;
+                }
+                Op::Insertion => {
+                    out.push(b'+');
+                    for &c in &q_buf[qi..qi + n] {
+                        out.push(b"acgt"[c as usize]);
+                    }
+                    qi += n;
+                }
+                Op::Deletion => {
+                    out.push(b'-');
+                    for &c in &t_buf[ti..ti + n] {
+                        out.push(b"acgt"[c as usize]);
+                    }
+                    ti += n;
+                }
+            }
         }
     }
     out.push(b'\n');
@@ -270,7 +346,7 @@ mod tests {
             at: 0,
         };
         let mut out = Vec::new();
-        line(&mut out, a, b, &r);
+        line(&mut out, a, b, &r, FastgaVersion::V1_2);
         let got = String::from_utf8(out).unwrap();
         assert_eq!(got.trim_end(), f[8], "{line_}");
         true

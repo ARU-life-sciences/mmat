@@ -15,8 +15,8 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 
-use mmat::align::{AlignOptions, GenomeAlignment, align, align_each, align_psl, counts};
-use mmat::paf::CigarTag;
+use mmat::align::{AlignOptions, FastgaVersion, GenomeAlignment, align, align_each, align_psl, counts};
+use mmat::paf::{CigarTag, CsTag};
 use mmat::{Genome, Op};
 
 fn data(f: &str) -> PathBuf {
@@ -25,7 +25,7 @@ fn data(f: &str) -> PathBuf {
 
 /// FastGA's lines for each case.
 fn fastga() -> HashMap<String, String> {
-    let t = std::fs::read_to_string(data("fastga.txt")).unwrap();
+    let t = std::fs::read_to_string(data("fastga.txt")).unwrap().replace("\r\n", "\n");
     let mut out = HashMap::new();
     for block in t.split('>').skip(1) {
         let (name, lines) = block.split_once('\n').unwrap();
@@ -46,8 +46,13 @@ fn check(case: &str, a: &str, b: Option<&str>, opts: AlignOptions) {
 /// so it cannot be written out).
 fn opts(set: impl FnOnce(&mut AlignOptions)) -> AlignOptions {
     let mut o = AlignOptions::default();
+    o.fastga = FastgaVersion::V1_2;
     set(&mut o);
     o
+}
+
+fn v12_default() -> AlignOptions {
+    opts(|_| {})
 }
 
 fn threads(t: usize) -> AlignOptions {
@@ -125,10 +130,10 @@ fn paf_matches_fastga() {
     let gb = Genome::open(data("b.fa.gz")).unwrap();
     let opts = opts(fastga_opts);
     for (case, a, b, o) in [
-        ("pair", &ga, Some(&gb), AlignOptions::default()),
-        ("swap", &gb, Some(&ga), AlignOptions::default()),
-        ("selfa", &ga, None, AlignOptions::default()),
-        ("selfb", &gb, None, AlignOptions::default()),
+        ("pair", &ga, Some(&gb), v12_default()),
+        ("swap", &gb, Some(&ga), v12_default()),
+        ("selfa", &ga, None, v12_default()),
+        ("selfb", &gb, None, v12_default()),
         ("pairopts", &ga, Some(&gb), opts.clone()),
         ("selfopts", &ga, None, opts.clone()),
     ] {
@@ -190,10 +195,10 @@ fn paths_match_fastga() {
     let opts = opts(fastga_opts);
     let mut extras = 0;
     for (case, a, b, o) in [
-        ("pair", &ga, Some(&gb), AlignOptions::default()),
-        ("swap", &gb, Some(&ga), AlignOptions::default()),
-        ("selfa", &ga, None, AlignOptions::default()),
-        ("selfb", &gb, None, AlignOptions::default()),
+        ("pair", &ga, Some(&gb), v12_default()),
+        ("swap", &gb, Some(&ga), v12_default()),
+        ("selfa", &ga, None, v12_default()),
+        ("selfb", &gb, None, v12_default()),
         ("pairopts", &ga, Some(&gb), opts.clone()),
         ("selfopts", &ga, None, opts.clone()),
     ] {
@@ -263,7 +268,7 @@ fn no_alignments_no_lines() {
     let n = align(&g1, Some(&g2), &threads(2), &mut out).unwrap();
     assert!(out.is_empty());
     assert_eq!((n.alignments, n.non_redundant), (0, 0));
-    assert!(n.fastga_report(&AlignOptions::default()).ends_with("0 non-redundant aln's of ave len 0\n"));
+    assert!(n.fastga_report(&v12_default()).ends_with("0 non-redundant aln's of ave len 0\n"));
 }
 
 #[test]
@@ -282,12 +287,12 @@ fn options_match_fastga() {
 fn command_line_paf() {
     let mmat = env!("CARGO_BIN_EXE_mmat");
     let (a, b) = (data("a.fa.gz"), data("b.fa.gz"));
-    let out = Command::new(mmat).args(["align", "-t", "2", "-v"]).arg(&a).arg(&b).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--fastga", "1.2", "-t", "2", "-v"]).arg(&a).arg(&b).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga_paf()["pair"]);
     assert_eq!(String::from_utf8(out.stderr).unwrap(), fastga()["pairT2"]);
     let f = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mmat-align-{}.paf", std::process::id()));
-    let out = Command::new(mmat).args(["align", "-t", "1", "-o"]).arg(&f).arg(&a).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--fastga", "1.2", "-t", "1", "-o"]).arg(&f).arg(&a).output().unwrap();
     assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
     assert_eq!(std::fs::read_to_string(&f).unwrap(), fastga_paf()["selfa"]);
     std::fs::remove_file(&f).unwrap();
@@ -300,7 +305,7 @@ fn command_line_paths() {
     let mmat = env!("CARGO_BIN_EXE_mmat");
     let want = fastga_paths();
     for (k, f) in ["pafx", "pafm", "psl"].iter().enumerate() {
-        let out = Command::new(mmat).args(["align", "-t", "2", "-F", f]).arg(data("a.fa.gz")).arg(data("b.fa.gz")).output().unwrap();
+        let out = Command::new(mmat).args(["align", "--fastga", "1.2", "-t", "2", "-F", f]).arg(data("a.fa.gz")).arg(data("b.fa.gz")).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8(out.stdout).unwrap(), want["pair"][k], "-F {f}");
     }
@@ -322,7 +327,7 @@ fn compat_fastga() {
     let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let (paf, paths, v) = (fastga_paf(), fastga_paths(), fastga());
     let fg = |args: &str| {
-        Command::new(mmat).args(["compat", "FastGA"]).args(args.split(' ')).current_dir(data("")).env("TMPDIR", &tmp).output().unwrap()
+        Command::new(mmat).args(["compat", "FastGA", "--fastga=1.2"]).args(args.split(' ')).current_dir(data("")).env("TMPDIR", &tmp).output().unwrap()
     };
     for (args, want, counts) in [
         ("-v -T1 a.fa.gz b.fa.gz", &paf["pair"], Some("pairT1")),
@@ -333,6 +338,8 @@ fn compat_fastga() {
         ("-paf -pafx -v -T2 b", &paths["selfb"][0], Some("selfbT2")),
         ("-f4 -c60 -s400 -T1 -v -pafx a.fa.gz b.fa.gz", &paths["pairopts"][0], Some("pairopts")),
         ("-psl -P. -f4 -c60 -s400 a.fa", &paths["selfopts"][2], None),
+        ("-S -psl a.fa.gz", &paths["selfa"][2], None),
+        ("-i.7 -T1 a.fa.gz b.fa.gz", &paf["pair"], None),
     ] {
         let out = fg(args);
         assert!(out.status.success(), "{args}: {}", String::from_utf8_lossy(&out.stderr));
@@ -353,10 +360,10 @@ fn compat_fastga() {
         (x.to_string(), "x.gix is there, which FastGA would align"),
         (y.to_string(), "FastGA's genome databases (.1gdb) are not read by mmat"),
         ("-k a.fa.gz".into(), "-k (keep FastGA's .1gdb and .gix files) is not supported"),
-        ("-S a.fa.gz".into(), "-S (FastGA's hidden symmetric seeds) is not supported"),
-        ("-l50 a.fa.gz".into(), "-l50: mmat keeps the alignments FastGA keeps by default only"),
-        ("-i.7 a.fa.gz".into(), "-i.7: mmat keeps the alignments FastGA keeps without -i only"),
+        ("-l50 a.fa.gz".into(), "-l50: minimum alignment length must be at least 51"),
+        ("-l0 a.fa.gz".into(), "-l0: minimum alignment length must be at least 51"),
         ("-i.5 a.fa.gz".into(), "'-i' minimum alignment similarity must be in [0.55,1.0)"),
+        ("-i1.0 a.fa.gz".into(), "'-i' minimum alignment similarity must be in [0.55,1.0)"),
         ("-pafz a.fa.gz".into(), "Do not recognize option -pafz"),
         ("-f300 a.fa.gz".into(), "The maximum allowable frequency cutoff is 255"),
         ("-c-1 a.fa.gz".into(), "minimum seed cover must be non-negative (-1)"),
@@ -392,11 +399,11 @@ fn command_line_counts() {
     let mmat = env!("CARGO_BIN_EXE_mmat");
     let a = data("a.fa.gz");
     let b = data("b.fa.gz");
-    let out = Command::new(mmat).args(["align", "--counts", "-t", "4"]).arg(&a).arg(&b).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--fastga", "1.2", "--counts", "-t", "4"]).arg(&a).arg(&b).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga()["pairT4"]);
     let out = Command::new(mmat)
-        .args(["align", "--counts", "-t", "1", "-f4", "-c60", "-s400", "--memory", "1K"])
+        .args(["align", "--fastga", "1.2", "--counts", "-t", "1", "-f4", "-c60", "-s400", "--memory", "1K"])
         .arg(&a)
         .output()
         .unwrap();
@@ -404,7 +411,7 @@ fn command_line_counts() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga()["selfopts"]);
     // a temp directory that isn't there is an error once seeds spill
     let out = Command::new(mmat)
-        .args(["align", "--counts", "--memory", "1K", "-P", "/nonexistent/mmat-test"])
+        .args(["align", "--fastga", "1.2", "--counts", "--memory", "1K", "-P", "/nonexistent/mmat-test"])
         .arg(&a)
         .arg(&b)
         .output()
@@ -412,11 +419,11 @@ fn command_line_counts() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("/nonexistent/mmat-test"));
     // sizes are checked
-    let out = Command::new(mmat).args(["align", "--counts", "--memory", "lots"]).arg(&a).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--fastga", "1.2", "--counts", "--memory", "lots"]).arg(&a).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a size"));
     // --counts takes a format only after '=', so a genome after it is a genome
-    let out = Command::new(mmat).args(["align", "--counts", "-t", "1"]).arg(&a).arg(&b).output().unwrap();
+    let out = Command::new(mmat).args(["align", "--fastga", "1.2", "--counts", "-t", "1"]).arg(&a).arg(&b).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), fastga()["pairT1"]);
 }
@@ -429,7 +436,7 @@ fn command_line_counts_tsv() {
     let (ga, gb) = (Genome::open(&a).unwrap(), Genome::open(&b).unwrap());
     for (target, gt) in [(Some(&b), Some(&gb)), (None, None)] {
         let mut cmd = Command::new(mmat);
-        cmd.args(["align", "--counts=tsv", "-t", "2"]).arg(&a);
+        cmd.args(["align", "--fastga", "1.2", "--counts=tsv", "-t", "2"]).arg(&a);
         if let Some(t) = target {
             cmd.arg(t);
         }
@@ -471,7 +478,7 @@ fn command_line_call_log() {
     let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mmat-align-calls-{}", std::process::id()));
     let out = Command::new(mmat)
         .env("MMAT_CALLS", &log)
-        .args(["align", "--counts", "-t", "2"])
+        .args(["align", "--fastga", "1.2", "--counts", "-t", "2"])
         .arg(data("a.fa.gz"))
         .arg(data("b.fa.gz"))
         .output()
@@ -481,4 +488,480 @@ fn command_line_call_log() {
     std::fs::remove_file(&log).unwrap();
     let kinds: std::collections::BTreeSet<&str> = text.lines().map(|l| l.split('\t').next().unwrap()).collect();
     assert!(kinds.contains("C") && kinds.contains("L") && kinds.contains("D"), "{kinds:?}");
+}
+
+/// Reference counts and sorted lines written by C FastGA 1.5.1
+/// (`bench/fastga15_paf.sh fixtures`).
+fn fastga15() -> HashMap<String, String> {
+    let mut gz = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(data("fastga15.txt.gz")).unwrap())
+        .read_to_string(&mut gz)
+        .unwrap();
+    let mut out = HashMap::new();
+    for block in gz.split('>').skip(1) {
+        let (name, lines) = block.split_once('\n').unwrap();
+        out.insert(name.to_string(), lines.to_string());
+    }
+    out
+}
+
+/// FastGA 1.5.1 parity (the default): TMap syncmer sampling, deferred
+/// frequency filtering, truncated `dv:f:`, `-pafx` / `-pafm` / `-pafs` /
+/// `-pafS` (`cs:Z:` tags) / `-psl`, self-alignment without ring wrap, and
+/// thread-count determinism, against C FastGA 1.5.1 (`bench/fastga15_paf.sh`).
+#[test]
+fn fastga_v15_paf_psl_and_counts() {
+    let want = fastga15();
+    let ga = Genome::open(data("a.fa.gz")).unwrap();
+    let gb = Genome::open(data("b.fa.gz")).unwrap();
+
+    for (cigar, cs, key) in [
+        (CigarTag::None, CsTag::None, "pair_paf"),
+        (CigarTag::Eqx, CsTag::None, "pair_pafx"),
+        (CigarTag::M, CsTag::None, "pair_pafm"),
+        (CigarTag::None, CsTag::Short, "pair_pafs"),
+        (CigarTag::None, CsTag::Long, "pair_pafS"),
+        (CigarTag::Eqx, CsTag::Short, "pair_pafxs"),
+        (CigarTag::M, CsTag::Long, "pair_pafmS"),
+    ] {
+        let mut ref_out = None;
+        for t in [1, 2, 4] {
+            let mut o = AlignOptions::default();
+            o.threads = t;
+            o.cigar = cigar;
+            o.cs = cs;
+            let mut out = Vec::new();
+            let n = align(&ga, Some(&gb), &o, &mut out).unwrap();
+            let got = String::from_utf8(out).unwrap();
+            assert_eq!(sorted(&got), sorted(&want[key]), "{key} T{t}");
+            assert_eq!(n.non_redundant as usize, want[key].lines().count());
+            if t == 2 && cigar == CigarTag::None && cs == CsTag::None {
+                assert_eq!(n.fastga_report(&o), want["counts_pairT2"]);
+            }
+            if let Some(prev) = &ref_out {
+                assert_eq!(&got, prev, "deterministic order across -t");
+            } else {
+                ref_out = Some(got);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut o = AlignOptions::default();
+    o.threads = 2;
+    align_psl(&ga, Some(&gb), &o, &mut out).unwrap();
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["pair_psl"]));
+
+    out.clear();
+    align(&gb, Some(&ga), &o, &mut out).unwrap();
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["swap_paf"]));
+
+    out.clear();
+    o.cigar = CigarTag::Eqx;
+    o.cs = CsTag::Short;
+    align(&gb, Some(&ga), &o, &mut out).unwrap();
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["swap_pafxs"]));
+
+    out.clear();
+    let mut o_opts = AlignOptions::default();
+    fastga_opts(&mut o_opts);
+    o_opts.threads = 1;
+    align(&ga, Some(&gb), &o_opts, &mut out).unwrap();
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["pairopts_paf"]));
+
+    for (g, paf_key, counts_key, psl_key, pafxs_key) in [
+        (&ga, "selfa_paf", "counts_selfaT2", Some("selfa_psl"), Some("selfa_pafxs")),
+        (&gb, "selfb_paf", "counts_selfbT2", None, None),
+    ] {
+        let mut o = AlignOptions::default();
+        o.threads = 2;
+        out.clear();
+        let n = align(g, None, &o, &mut out).unwrap();
+        assert_eq!(n.fastga_report(&o), want[counts_key]);
+        assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want[paf_key]));
+        if let Some(pk) = psl_key {
+            o.threads = 1;
+            out.clear();
+            align_psl(g, None, &o, &mut out).unwrap();
+            assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want[pk]));
+        }
+        if let Some(xk) = pafxs_key {
+            o.threads = 2;
+            o.cigar = CigarTag::Eqx;
+            o.cs = CsTag::Short;
+            out.clear();
+            align(g, None, &o, &mut out).unwrap();
+            assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want[xk]));
+        }
+    }
+
+    let mmat = env!("CARGO_BIN_EXE_mmat");
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let cli = Command::new(mmat)
+        .args(["align", "-t", "2", "-F", "pafxs"])
+        .arg(data("a.fa.gz"))
+        .arg(data("b.fa.gz"))
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+    assert_eq!(sorted(&String::from_utf8(cli.stdout.clone()).unwrap()), sorted(&want["pair_pafxs"]));
+
+    let compat = Command::new(mmat)
+        .args(["compat", "FastGA", "-T2", "-pafxs", "a.fa.gz", "b.fa.gz"])
+        .current_dir(data(""))
+        .env("TMPDIR", &tmp)
+        .output()
+        .unwrap();
+    assert!(compat.status.success(), "{}", String::from_utf8_lossy(&compat.stderr));
+    assert_eq!(compat.stdout, cli.stdout);
+}
+
+/// FastGA 1.5.1 soft-masking (`-M` lower-case stretches, `.bed` / `.bed.gz`
+/// interval masks, their union, and `mmat compat FastGA` `#` / `#FILE.bed`),
+/// checked line for line and count for count against C FastGA 1.5.1's
+/// prebuilt masked-index route (`FAtoGDB`, `BEDtoANO`, `GIXmake -T1`,
+/// `FastGA -M`) generated by `bench/fastga15_paf.sh fixtures`.
+///
+/// Note on C FastGA 1.5.1 (178afcb) quirks documented in
+/// `bench/fastga15_paf.sh`:
+/// - Masked `GIXmake` must run at `-T1`: at `-T > 1`,
+///   `setup_thread_with_masks` (`GIXmake.c:1087-1088, 1181`) mutates the
+///   shared `MASK_ANO->masks[moff[ncntg]]` sentinel in place across threads
+///   without restoring it at the end of each part, leaving boundary contigs
+///   partially unmasked (`-T1` gives the deterministic 71 lines / 27,351
+///   seeds on `a.fa.gz` vs `b.fa.gz`).
+/// - `ANOtoBED` (`ANO.c:487-488`, `ANOtoBED.c:138`) prints scaffold names
+///   with contig-relative coordinates without adding `contig[c].sbeg` back
+///   after `N`/`n` gaps (and its `# Provenance` header and empty 4th-column
+///   label field must be stripped to 3-column BED for `BEDtoANO`); `GIXmake '#a'`
+///   reads `a.1ano` directly with true contig offsets (71 lines / 27,351 seeds
+///   vs 75 lines / 28,170 seeds on the shifted 3-column BED).
+#[test]
+fn fastga_v15_soft_masking_and_bed_union() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write as _;
+
+    let want = fastga15();
+    let mmat = env!("CARGO_BIN_EXE_mmat");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mmat-v15-mask-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a_path = dir.join("a.fa.gz");
+    let b_path = dir.join("b.fa.gz");
+    std::fs::copy(data("a.fa.gz"), &a_path).unwrap();
+    std::fs::copy(data("b.fa.gz"), &b_path).unwrap();
+
+    let ga = Genome::open(&a_path).unwrap();
+    let gb = Genome::open(&b_path).unwrap();
+    let (a0, a1, b0) = (ga.name(0), ga.name(1), gb.name(0));
+    let bed_a1 = dir.join("mask_a1.bed");
+    let bed_a2_gz = dir.join("mask_a2.bed.gz");
+    let bed_b1 = dir.join("mask_b1.bed");
+    std::fs::write(&bed_a1, format!("# comment\n{a0}\t1000\t25000\n{a0}\t24000\t40000\n")).unwrap();
+    {
+        let mut enc = GzEncoder::new(std::fs::File::create(&bed_a2_gz).unwrap(), Compression::fast());
+        write!(enc, "track name=repeats\n{a0}\t39500\t55000\n{a1}\t500\t30000\n").unwrap();
+        enc.finish().unwrap();
+    }
+    std::fs::write(&bed_b1, format!("{b0}\t2000\t35000\n")).unwrap();
+
+    // 1. Single BED on query only (overlapping intervals 1000..25000 and 24000..40000: 93 lines, 33,908 seeds)
+    let mut o_bed1 = AlignOptions::default();
+    o_bed1.threads = 2;
+    o_bed1.mask_a = vec![bed_a1.clone()];
+    let mut out = Vec::new();
+    let n = align(&ga, Some(&gb), &o_bed1, &mut out).unwrap();
+    assert_eq!(n.fastga_report(&o_bed1), want["counts_mask_bed_a"]);
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["mask_bed_a_paf"]));
+
+    // 2. Implicit FASTA lower-case soft-masking (-M: 71 lines, 27,351 seeds)
+    let mut o = AlignOptions::default();
+    o.threads = 2;
+    o.soft_mask = true;
+    out.clear();
+    let n = align(&ga, Some(&gb), &o, &mut out).unwrap();
+    assert_eq!(n.fastga_report(&o), want["counts_mask_implicit"]);
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["mask_implicit_paf"]));
+
+    o.cigar = CigarTag::Eqx;
+    o.cs = CsTag::Short;
+    out.clear();
+    align(&ga, Some(&gb), &o, &mut out).unwrap();
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["mask_implicit_pafxs"]));
+
+    // 2b. ANOtoBED's contig-relative 3-column BED export (missing contig[c].sbeg after N/n gaps:
+    //     1,107 intervals, 60,851 bp, including zA 36873 36874 -> 75 lines, 28,170 seeds)
+    let mut fasta_a = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(&a_path).unwrap()).read_to_string(&mut fasta_a).unwrap();
+    let mut shifted_bed = String::new();
+    let mut span_bp = 0usize;
+    let mut cur_name = String::new();
+    let mut cur_seq = Vec::<u8>::new();
+    let flush_seq = |name: &str, seq: &[u8], bed: &mut String, span: &mut usize| {
+        for contig in seq.split(|&b| b == b'N' || b == b'n').filter(|c| !c.is_empty()) {
+            let mut i = 0;
+            while i < contig.len() {
+                if contig[i].is_ascii_lowercase() {
+                    let beg = i;
+                    while i < contig.len() && contig[i].is_ascii_lowercase() {
+                        i += 1;
+                    }
+                    *span += i - beg;
+                    bed.push_str(&format!("{name}\t{beg}\t{i}\n"));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    };
+    for line in fasta_a.lines() {
+        if let Some(rest) = line.strip_prefix('>') {
+            if !cur_name.is_empty() {
+                flush_seq(&cur_name, &cur_seq, &mut shifted_bed, &mut span_bp);
+                cur_seq.clear();
+            }
+            cur_name = rest.split_ascii_whitespace().next().unwrap_or("").to_string();
+        } else {
+            cur_seq.extend_from_slice(line.trim().as_bytes());
+        }
+    }
+    if !cur_name.is_empty() {
+        flush_seq(&cur_name, &cur_seq, &mut shifted_bed, &mut span_bp);
+    }
+    assert_eq!(shifted_bed.lines().count(), 1107);
+    assert_eq!(span_bp, 60_851);
+    assert!(shifted_bed.lines().any(|l| l == "zA\t36873\t36874"));
+    assert_eq!(shifted_bed, want["anotobed_a_bed"]);
+
+    let anotobed_path = dir.join("anotobed_a.bed");
+    std::fs::write(&anotobed_path, &want["anotobed_a_bed"]).unwrap();
+    let mut o_anotobed = AlignOptions::default();
+    o_anotobed.threads = 2;
+    o_anotobed.mask_a = vec![anotobed_path];
+    out.clear();
+    let n_ano = align(&ga, Some(&gb), &o_anotobed, &mut out).unwrap();
+    assert_eq!((n_ano.seeds.seeds, n_ano.non_redundant), (28_170, 75));
+    assert_eq!(n_ano.fastga_report(&o_anotobed), want["counts_mask_anotobed"]);
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["mask_anotobed_paf"]));
+
+    // 3. Multiple BED (.bed and .bed.gz) on query and target without implicit lower-case (63 lines)
+    let mut o_bed = AlignOptions::default();
+    o_bed.threads = 2;
+    o_bed.mask_a = vec![bed_a1.clone(), bed_a2_gz.clone()];
+    o_bed.mask_b = vec![bed_b1.clone()];
+    out.clear();
+    align(&ga, Some(&gb), &o_bed, &mut out).unwrap();
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["mask_beds_paf"]));
+
+    // 4. Union of FASTA lower-case (-M) + multiple BED(.gz) files (51 lines, 21,479 seeds)
+    o_bed.soft_mask = true;
+    out.clear();
+    let n = align(&ga, Some(&gb), &o_bed, &mut out).unwrap();
+    assert_eq!(n.fastga_report(&o_bed), want["counts_mask_union"]);
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["mask_union_paf"]));
+
+    // 5. Self-alignment with union of FASTA lower-case + multiple BED(.gz) files (160 lines, 32,349 seeds)
+    let mut o_self = AlignOptions::default();
+    o_self.threads = 2;
+    o_self.soft_mask = true;
+    o_self.mask_a = vec![bed_a1.clone(), bed_a2_gz.clone()];
+    out.clear();
+    let n_self = align(&ga, None, &o_self, &mut out).unwrap();
+    assert_eq!(n_self.fastga_report(&o_self), want["counts_mask_self_union"]);
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["mask_self_union_paf"]));
+
+    // 6. CLI `mmat align` and `mmat compat FastGA` with #, #mask.bed(.gz), -L:, -pafxs, -f300, and .1ano refusal
+    let cli_out = Command::new(mmat)
+        .args(["align", "-M", "--mask-query"])
+        .arg(&bed_a1)
+        .arg("--mask-query")
+        .arg(&bed_a2_gz)
+        .arg("--mask-target")
+        .arg(&bed_b1)
+        .args(["-t", "2", "-F", "pafxs"])
+        .arg(&a_path)
+        .arg(&b_path)
+        .output()
+        .unwrap();
+    assert!(cli_out.status.success(), "{}", String::from_utf8_lossy(&cli_out.stderr));
+    assert_eq!(sorted(&String::from_utf8(cli_out.stdout.clone()).unwrap()), sorted(&want["mask_union_pafxs"]));
+
+    let compat_out = Command::new(mmat)
+        .args([
+            "compat",
+            "FastGA",
+            "-T2",
+            "-L:compat.log",
+            "-pafxs",
+            "a.fa.gz",
+            "#",
+            "#mask_a1.bed",
+            "#mask_a2.bed.gz",
+            "b.fa.gz",
+            "#mask_b1",
+        ])
+        .current_dir(&dir)
+        .env("TMPDIR", &dir)
+        .output()
+        .unwrap();
+    assert!(compat_out.status.success(), "{}", String::from_utf8_lossy(&compat_out.stderr));
+    assert_eq!(compat_out.stdout, cli_out.stdout);
+    let log_text = std::fs::read_to_string(dir.join("compat.log")).unwrap();
+    assert!(log_text.contains(&want["counts_mask_union"]), "{log_text}");
+
+    let hi_f = Command::new(mmat)
+        .args(["compat", "FastGA", "-T1", "-f300", "a.fa.gz", "b.fa.gz"])
+        .current_dir(&dir)
+        .env("TMPDIR", &dir)
+        .output()
+        .unwrap();
+    assert!(hi_f.status.success(), "{}", String::from_utf8_lossy(&hi_f.stderr));
+
+    let ano_err = Command::new(mmat)
+        .args(["compat", "FastGA", "a.fa.gz", "#rep.1ano", "b.fa.gz"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!ano_err.status.success());
+    assert!(String::from_utf8_lossy(&ano_err.stderr).contains(".1ano mask files are not read by mmat"));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// FastGA's `-S` (symmetric adaptive seed merge), `-l` (`align_min >= 51`,
+/// applied as `l - 50`, FG-05), and `-i` (`identity` in `[0.55, 1.0)`,
+/// setting both `New_Align_Spec` wave scoring and `(1 - i) + 0.05` filtering),
+/// checked against C FastGA 1.5.1 and 1.2 on counts and sorted lines.
+#[test]
+fn fastga_align_params_l_i_and_symmetric() {
+    let want = fastga15();
+    let ga = Genome::open(data("a.fa.gz")).unwrap();
+    let gb = Genome::open(data("b.fa.gz")).unwrap();
+
+    // 1. Symmetric seeding (-S) on pairwise alignment (165 lines, 76,158 seeds) and deterministic across -t
+    let mut ref_sym = None;
+    for t in [1, 4] {
+        let mut o = AlignOptions::default();
+        o.threads = t;
+        o.symmetric = true;
+        let mut out = Vec::new();
+        let n = align(&ga, Some(&gb), &o, &mut out).unwrap();
+        let got = String::from_utf8(out).unwrap();
+        assert_eq!(n.fastga_report(&o), want["counts_sym_pair"]);
+        assert_eq!(sorted(&got), sorted(&want["sym_pair_paf"]));
+        if let Some(prev) = &ref_sym {
+            assert_eq!(&got, prev);
+        } else {
+            ref_sym = Some(got);
+        }
+    }
+
+    // 2. Symmetric seeding (-S) on self-alignment is a no-op, matching C FastGA
+    let mut o_self_sym = AlignOptions::default();
+    o_self_sym.threads = 2;
+    o_self_sym.symmetric = true;
+    let mut out = Vec::new();
+    let n_self = align(&ga, None, &o_self_sym, &mut out).unwrap();
+    assert_eq!(n_self.fastga_report(&o_self_sym), want["counts_selfaT2"]);
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["selfa_paf"]));
+
+    // 3. -l 500 -i 0.85 pairwise (-pafxs: 36 lines) and -l 51 -i 0.55 boundary (71 lines)
+    let mut o_li = AlignOptions::default();
+    o_li.threads = 2;
+    o_li.align_min = 500;
+    o_li.identity = Some(0.85);
+    o_li.cigar = CigarTag::Eqx;
+    o_li.cs = CsTag::Short;
+    out.clear();
+    let n_li = align(&ga, Some(&gb), &o_li, &mut out).unwrap();
+    assert_eq!(n_li.fastga_report(&o_li), want["counts_li_pair"]);
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["li_pair_pafxs"]));
+
+    let mut o_lo = AlignOptions::default();
+    o_lo.threads = 2;
+    o_lo.align_min = 51;
+    o_lo.identity = Some(0.55);
+    out.clear();
+    let n_lo = align(&ga, Some(&gb), &o_lo, &mut out).unwrap();
+    assert_eq!(n_lo.fastga_report(&o_lo), want["counts_i55_l51"]);
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["i55_l51_paf"]));
+
+    // 4. -l 400 -i 0.85 self-alignment PSL (241 lines)
+    let mut o_sli = AlignOptions::default();
+    o_sli.threads = 2;
+    o_sli.align_min = 400;
+    o_sli.identity = Some(0.85);
+    out.clear();
+    let n_sli = align_psl(&ga, None, &o_sli, &mut out).unwrap();
+    assert_eq!(n_sli.fastga_report(&o_sli), want["counts_li_self"]);
+    assert_eq!(sorted(&String::from_utf8(out.clone()).unwrap()), sorted(&want["li_self_psl"]));
+
+    // 5. Combined -M -S -l 250 -i 0.8 via library, `mmat align`, and `mmat compat FastGA` (60 lines)
+    let mmat = env!("CARGO_BIN_EXE_mmat");
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let cli = Command::new(mmat)
+        .args(["align", "-v", "-t", "2", "-M", "-S", "-l", "250", "-i", "0.8", "-F", "pafxs"])
+        .arg(data("a.fa.gz"))
+        .arg(data("b.fa.gz"))
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+    assert_eq!(String::from_utf8(cli.stderr).unwrap(), want["counts_msym"]);
+    assert_eq!(sorted(&String::from_utf8(cli.stdout.clone()).unwrap()), sorted(&want["msym_pafxs"]));
+
+    let compat = Command::new(mmat)
+        .args(["compat", "FastGA", "-v", "-T2", "-M", "-S", "-l250", "-i.8", "-pafxs", "a.fa.gz", "b.fa.gz"])
+        .current_dir(data(""))
+        .env("TMPDIR", &tmp)
+        .output()
+        .unwrap();
+    assert!(compat.status.success(), "{}", String::from_utf8_lossy(&compat.stderr));
+    assert_eq!(compat.stdout, cli.stdout);
+    assert_eq!(String::from_utf8(compat.stderr).unwrap(), want["counts_msym"]);
+
+    // 6. FastGA 1.2 (-S -l 300 -i 0.8), including old_merge_thread's forward-B position denominator
+    let mut o_v12 = AlignOptions::default();
+    o_v12.fastga = FastgaVersion::V1_2;
+    o_v12.threads = 2;
+    o_v12.symmetric = true;
+    o_v12.align_min = 300;
+    o_v12.identity = Some(0.8);
+    out.clear();
+    let n_v12 = align(&ga, Some(&gb), &o_v12, &mut out).unwrap();
+    assert_eq!((n_v12.seeds.seeds, n_v12.hits, n_v12.alignments, n_v12.non_redundant), (67_330, 166, 134, 85));
+    assert!(
+        n_v12
+            .fastga_report(&o_v12)
+            .ends_with("  Total seeds = 67330, ave. len = 24.8, seeds per genome position = 1.3\n  Total hits over 85bp = 166, 134 aln's, 85 non-redundant aln's of ave len 2232\n")
+    );
+
+    // 7. Invalid -l and -i values are rejected cleanly; huge u32 -l values (> i32::MAX, u32::MAX)
+    //    do not overflow or wrap negative into 0-length alignments
+    for bad_l in [0, 50] {
+        let mut bad = AlignOptions::default();
+        bad.align_min = bad_l;
+        assert!(counts(&ga, Some(&gb), &bad).is_err());
+    }
+    for huge_l in [i32::MAX as u32 + 1, u32::MAX] {
+        let mut huge = AlignOptions::default();
+        huge.threads = 2;
+        huge.align_min = huge_l;
+        out.clear();
+        let n_huge = align(&ga, Some(&gb), &huge, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!((n_huge.alignments, n_huge.non_redundant), (0, 0));
+
+        let cli_huge = Command::new(mmat)
+            .args(["align", "-t", "2", "-l", &huge_l.to_string()])
+            .arg(data("a.fa.gz"))
+            .arg(data("b.fa.gz"))
+            .output()
+            .unwrap();
+        assert!(cli_huge.status.success(), "{}", String::from_utf8_lossy(&cli_huge.stderr));
+        assert!(cli_huge.stdout.is_empty());
+    }
+    for bad_i in [0.54, 1.0, -0.1, f64::NAN] {
+        let mut bad = AlignOptions::default();
+        bad.identity = Some(bad_i);
+        assert!(counts(&ga, Some(&gb), &bad).is_err());
+    }
 }

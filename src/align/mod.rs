@@ -1,5 +1,5 @@
 //! Genome alignment as [FastGA](https://github.com/thegenemyers/FASTGA)
-//! 1.2 makes it.
+//! 1.5.1 (or 1.2, with [`FastgaVersion::V1_2`]) makes it.
 //!
 //! [`align`] writes FastGA's PAF, with or without CIGARs (`-pafx`, `-pafm`,
 //! `-paf`), and [`align_psl`] its PSL (`-psl`): the same lines once sorted
@@ -14,29 +14,37 @@
 //!
 //! 1. **Contigs.** Each sequence is split at every N; other letters that
 //!    are not a, c, g or t count as a.
-//! 2. **Index.** The 40-mers that start at a (12,8) closed syncmer, on
-//!    each strand, sorted; those seen `freq` (`-f`, 10) or more times are
-//!    dropped.
+//! 2. **Index.** The 40-mers that start or end at a (12,8) closed syncmer
+//!    (ordered by GIXmake 1.5's `TMap` table, or 1.2's hash), on each
+//!    strand, sorted. FastGA 1.5 keeps every sampled 40-mer in the index;
+//!    FastGA 1.2 drops 40-mers seen `freq` (`-f`, 10) or more times here.
+//!    With soft-masking (`-M` and/or BED interval masks), each sampled
+//!    position also records how many bases from its syncmer start lie inside
+//!    a mask interval (`pbg`, up to 40).
 //! 3. **Adaptive seeds.** Each forward 40-mer of the first genome takes the
 //!    longest prefix it shares with the second genome's 40-mers (at least
 //!    12 bases); if that prefix is seen fewer than `freq` times, every pair
-//!    of positions is a seed.
+//!    of positions is a seed (or, when soft-masking is on, every pair where
+//!    neither position's `pbg` covers the seed's length). With `-S`
+//!    (`symmetric`), the second genome's 40-mers are also matched back to
+//!    the first genome's forward 40-mers in the same way.
 //! 4. **Chains.** Seeds are put in bands of 64 diagonals and chained along
 //!    each pair of neighbouring bands, a chain ending where the next seed
 //!    starts 1,000 bases (`-s`) past it; a chain covering 85 bases (`-c`)
 //!    is a hit, where FastGA then looks for an alignment.
 //! 5. **Alignments.** Along each hit, a local alignment from every 128
 //!    anti-diagonals not yet passed (FastGA's waves, with its scoring for
-//!    the first genome's base composition); those of 50 bases or more with
-//!    at most 0.35 differences per base are kept (FastGA's real cut-offs,
-//!    not its documented 100 and 0.7).
+//!    the first genome's base composition and `-i`); those of `align_min - 50`
+//!    bases or more (50 by default for `-l 100`) with at most `(1 - i) + 0.05`
+//!    differences per base (0.35 by default) are kept (FastGA's real
+//!    cut-offs, FG-05).
 //! 6. **Duplicates.** Of the alignments of a contig pair and strand, those
 //!    with the same start or end as another, fused with another where both
 //!    pass the same point on a multiple of 100 bases of A, or boxed in by
 //!    another, are dropped.
-//! 7. **Paths**, for CIGARs and PSL. Each alignment keeps its trace (the
-//!    differences and B's bases in each 100 bases of A, two bytes each),
-//!    from which its path through the bases is found again between the
+//! 7. **Paths**, for CIGARs, `cs:Z:` tags and PSL. Each alignment keeps its
+//!    trace (the differences and B's bases in each 100 bases of A, two bytes
+//!    each), from which its path through the bases is found again between the
 //!    trace points and improved where gaps can move, as FastGA's ALNtoPAF
 //!    and ALNtoPSL find it.
 
@@ -45,6 +53,7 @@ mod contig;
 mod dedup;
 mod hits;
 mod index;
+mod mask;
 mod paf;
 mod realign;
 mod seeds;
@@ -67,14 +76,32 @@ pub use seeds::SeedCounts;
 pub use to_sam::align_cram;
 pub use to_sam::align_sam;
 
-use crate::paf::CigarTag;
+use crate::paf::{CigarTag, CsTag};
 use crate::{Cigar, Error, Genome, Result, Span, par};
 use chain::{ChainParams, Frame, Placed};
 use contig::{Contig, contigs};
-use index::{Packing, scan_index, table};
+use index::{Packing, gixmake_ktot, scan_index, table};
+use mask::ContigMasks;
 use seeds::SelfRaw;
 use spec::Spec;
 use store::{Block, Store};
+
+/// Which FastGA release [`align`] matches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FastgaVersion {
+    /// FastGA 1.2: `(12,8)` syncmers under GIXmake 1.2's hash, 40-mers seen
+    /// `freq` or more times dropped from each genome's index before merging,
+    /// and rounded `dv:f:` values.
+    V1_2,
+    /// FastGA 1.5.1 (the default): GIXmake 1.5's `TMap` syncmers, all syncmer
+    /// 40-mers kept in the index and filtered by `freq` during the adaptive
+    /// seed merge, optional soft-masking (`-M` and/or BED interval masks),
+    /// and ALNtoPAF 1.5's truncated `dv:f:` and `cs:Z:` tags (`-pafs` /
+    /// `-pafS`).
+    #[default]
+    V1_5,
+}
 
 /// Settings for aligning two genomes. Each is the FastGA option named.
 /// Start from the defaults, FastGA's, and set what differs (more settings
@@ -88,13 +115,31 @@ use store::{Block, Store};
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct AlignOptions {
-    /// Drop 40-mers seen this many times or more in a genome, and seeds
-    /// whose match is seen this many times or more (`-f`, 1 to 255).
+    /// Drop seeds whose match is seen this many times or more (`-f`; 1 or
+    /// more in FastGA 1.5, 1 to 255 in FastGA 1.2, where 40-mers seen this
+    /// many times or more in one genome are also dropped from its index).
     pub freq: u32,
     /// A chain of seeds must cover this many bases of both genomes (`-c`).
     pub chain_min: u32,
     /// A seed this many bases past a chain starts a new chain (`-s`).
     pub chain_break: u32,
+    /// Minimum alignment length setting (`-l`, at least 51; 100 by default).
+    /// As in FastGA (FG-05), local alignments of at least `align_min - 50`
+    /// bases on the first genome are kept (`align_min <= 50` is refused, as
+    /// `align_min - 50 <= 0` accepts empty alignments and crashes FastGA).
+    pub align_min: u32,
+    /// Minimum alignment similarity (`-i`, in `0.55..1.0`; `None` for
+    /// FastGA's default without `-i`, where `ALIGN_RATE = 0.3`). Sets
+    /// FastGA's wave scoring for `1 - (1 - i)` and keeps local alignments
+    /// with up to `(1 - i) + 0.05` differences per base (FG-05). Even
+    /// `Some(0.7)` differs by 1 ULP from `None`, matching C FastGA's
+    /// `1.0 - 0.7` vs `0.3`.
+    pub identity: Option<f64>,
+    /// Seed adaptamers in both directions between two genomes (`-S`): after
+    /// matching the first genome's 40-mers to the second's, match the
+    /// second's back to the first's forward 40-mers as well (no effect when
+    /// aligning a genome with itself).
+    pub symmetric: bool,
     /// Threads; 0 for [`default_threads`](crate::default_threads) (`-T`).
     pub threads: usize,
     /// Bytes of the index and seeds to hold in memory before the rest go
@@ -112,6 +157,28 @@ pub struct AlignOptions {
     /// it as [`GenomeAlignment::cigar`]. [`CigarTag::None`], the default,
     /// leaves it out (`-paf`). [`align_psl`] finds it whatever this says.
     pub cigar: CigarTag,
+    /// Whether [`align`] writes a `cs:Z:` base-difference tag on each PAF
+    /// line ([`CsTag::Short`] for FastGA 1.5's `-pafs`, [`CsTag::Long`] for
+    /// `-pafS`).
+    pub cs: CsTag,
+    /// Soft-mask adaptive seeds using lower-case stretches in the input
+    /// sequences (FastGA 1.5's `-M` with implicit FASTA masks). When combined
+    /// with [`mask_a`](Self::mask_a) or [`mask_b`](Self::mask_b), the union
+    /// of lower-case stretches and BED intervals is masked.
+    pub soft_mask: bool,
+    /// External `.bed` (or `.bed.gz`) mask files for the first (query)
+    /// genome; intervals across multiple files (and lower-case stretches when
+    /// [`soft_mask`](Self::soft_mask) is set) are unioned.
+    pub mask_a: Vec<PathBuf>,
+    /// External `.bed` (or `.bed.gz`) mask files for the second (target)
+    /// genome.
+    pub mask_b: Vec<PathBuf>,
+    /// Which FastGA release to match (`FastgaVersion::V1_5` by default).
+    pub fastga: FastgaVersion,
+    /// Per-genome implicit FASTA lower-case mask flags used by `mmat compat
+    /// FastGA` when `#` is given for only one genome.
+    #[doc(hidden)]
+    pub implicit_mask: [bool; 2],
     /// For testing: a file for a line per hit and per local alignment, as
     /// the instrumented FastGA of `bench/fastga_calls.sh` writes them
     /// (`MMAT_CALLS` in the environment names one for the command).
@@ -124,10 +191,19 @@ impl Default for AlignOptions {
             freq: 10,
             chain_min: 85,
             chain_break: 1000,
+            align_min: 100,
+            identity: None,
+            symmetric: false,
             threads: 0,
             memory: 0,
             temp_dir: None,
             cigar: CigarTag::None,
+            cs: CsTag::None,
+            soft_mask: false,
+            mask_a: Vec::new(),
+            mask_b: Vec::new(),
+            fastga: FastgaVersion::V1_5,
+            implicit_mask: [false; 2],
             calls: None,
         }
     }
@@ -255,11 +331,18 @@ impl Counts {
         if self.index_b.is_none() {
             seeds = seeds.replace("per genome position", "per G1 position");
         }
+        let (ia, ib) = match opts.fastga {
+            FastgaVersion::V1_2 => (
+                self.index_a.fastga_lines(),
+                self.index_b.map(|b| b.fastga_lines()).unwrap_or_default(),
+            ),
+            FastgaVersion::V1_5 => (
+                self.index_a.fastga_lines_v15(),
+                self.index_b.map(|b| b.fastga_lines_v15()).unwrap_or_default(),
+            ),
+        };
         format!(
-            "{}{}{}  Total hits over {}bp = {}, {} aln's, {} non-redundant aln's of ave len {}\n",
-            self.index_a.fastga_lines(),
-            self.index_b.map(|b| b.fastga_lines()).unwrap_or_default(),
-            seeds,
+            "{ia}{ib}{seeds}  Total hits over {}bp = {}, {} aln's, {} non-redundant aln's of ave len {}\n",
             opts.chain_min,
             self.hits,
             self.alignments,
@@ -274,26 +357,36 @@ struct Side {
     contigs: Vec<Contig>,
     pack: Packing,
     longest: u64,
+    masks: Option<ContigMasks>,
     /// the positions of its index entries, by part
     parts: Store<u64>,
 }
 
 impl Side {
     /// Scans `g` for its index, keeping `limit` bytes of it in memory.
-    fn new(g: &Genome, threads: usize, limit: u64, dir: &std::path::Path) -> Result<Side> {
+    fn new(
+        g: &Genome,
+        threads: usize,
+        ver: FastgaVersion,
+        implicit_mask: bool,
+        mask_beds: &[PathBuf],
+        limit: u64,
+        dir: &std::path::Path,
+    ) -> Result<Side> {
         let contigs = contigs(g);
         let pack = Packing::new(&contigs)
             .filter(|_| contigs.len() < 1 << 28 && contigs.iter().all(|c| c.len < 1 << 32))
             .ok_or_else(|| Error::Invalid("too many contigs (2^28), or one of 4 Gb or more".into()))?;
+        let masks = ContigMasks::build(g, &contigs, implicit_mask, mask_beds)?;
         let longest = contigs.iter().map(|c| c.len).max().unwrap_or(0);
         let parts = Store::new("index", index::PARTS, limit, dir);
-        scan_index(g, &contigs, pack, threads, &parts)?;
-        Ok(Side { contigs, pack, longest, parts })
+        scan_index(g, &contigs, pack, threads, ver, &parts)?;
+        Ok(Side { contigs, pack, longest, masks, parts })
     }
 
     /// The index entries of a part, unsorted.
     fn part(&self, g: &Genome, part: usize) -> Result<Vec<u128>> {
-        index::entries(g, &self.contigs, self.pack, &self.parts, part)
+        index::entries(g, &self.contigs, self.pack, self.masks.as_ref(), &self.parts, part)
     }
 }
 
@@ -401,9 +494,34 @@ pub(crate) enum Out<'o> {
 
 /// The counts, and the alignments as `out` asks.
 pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out) -> Result<(Counts, Diag)> {
-    if !(1..=255).contains(&opts.freq) {
-        return Err(Error::Invalid(format!("the seed frequency cutoff must be 1 to 255, not {}", opts.freq)));
+    match opts.fastga {
+        FastgaVersion::V1_2 if !(1..=255).contains(&opts.freq) => {
+            return Err(Error::Invalid(format!("the seed frequency cutoff must be 1 to 255, not {}", opts.freq)));
+        }
+        FastgaVersion::V1_5 if opts.freq == 0 => {
+            return Err(Error::Invalid("the seed frequency cutoff must be at least 1, not 0".into()));
+        }
+        _ => {}
     }
+    if opts.align_min <= 50 {
+        return Err(Error::Invalid(format!(
+            "the minimum alignment length (-l) must be at least 51, not {} (FastGA keeps alignments of l - 50 bases and fails at l <= 50)",
+            opts.align_min
+        )));
+    }
+    let align_rate = match opts.identity {
+        None => 0.3,
+        Some(x) if (0.55..1.0).contains(&x) => 1.0 - x,
+        Some(x) => {
+            return Err(Error::Invalid(format!(
+                "'-i' minimum alignment similarity must be in [0.55,1.0), not {x}"
+            )));
+        }
+    };
+    if b.is_none() && !opts.mask_b.is_empty() {
+        return Err(Error::Invalid("mask_b cannot be set when aligning a genome with itself (use mask_a)".into()));
+    }
+    let ver = opts.fastga;
     let threads = par::resolve(opts.threads);
     let mut clock = Clock::new();
     let bases = a.total_len() + b.map_or(0, |b| b.total_len());
@@ -416,11 +534,14 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     let dir = opts.temp_dir.clone().unwrap_or_else(std::env::temp_dir);
     // each genome's share of the index's half, by size
     let share = |g: &Genome| (half as u128 * g.total_len() as u128 / bases.max(1) as u128) as u64;
-    let sa = Side::new(a, threads, share(a), &dir)?;
+    let imp_a = opts.soft_mask || opts.implicit_mask[0];
+    let imp_b = opts.soft_mask || opts.implicit_mask[1];
+    let sa = Side::new(a, threads, ver, imp_a, &opts.mask_a, share(a), &dir)?;
     let sb = match b {
-        Some(b) => Some(Side::new(b, threads, share(b), &dir)?),
+        Some(b) => Some(Side::new(b, threads, ver, imp_b, &opts.mask_b, share(b), &dir)?),
         None => None,
     };
+    let use_mask = opts.soft_mask || sa.masks.is_some() || sb.as_ref().is_some_and(|s| s.masks.is_some());
     // the scan's blocks are freed, but glibc keeps them
     trim();
     clock.lap("index scan");
@@ -497,8 +618,8 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let t = Instant::now();
             let mut seeds = pending[slot].lock().unwrap();
             let mut failed = None;
-            let ta = table(&mut ka, opts.freq, &mut out.index_a);
-            let tb = sb.is_some().then(|| table(&mut kb, opts.freq, &mut out.index_b));
+            let ta = table(part, &mut ka, opts.freq, ver, &mut out.index_a);
+            let tb = sb.is_some().then(|| table(part, &mut kb, opts.freq, ver, &mut out.index_b));
             out.spent[1] = t.elapsed();
             let t = Instant::now();
             let mut put = |x: u64, y: u64, len: u32| {
@@ -512,9 +633,12 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
                 }
             };
             if let Some(tb) = &tb {
-                seeds::merge(&ta, tb, opts.freq, &mut out.counts, &mut put);
+                seeds::merge(&ta, tb, opts.freq, use_mask, ver, &mut out.counts, &mut put);
+                if opts.symmetric {
+                    seeds::merge_symmetric(tb, &ta, opts.freq, use_mask, ver, &mut out.counts, &mut put);
+                }
             } else {
-                seeds::merge_self(&ta, opts.freq, &mut raws[slot].lock().unwrap(), &mut put);
+                seeds::merge_self(&ta, opts.freq, use_mask, ver, &mut raws[slot].lock().unwrap(), &mut put);
             }
             if let Some(e) = failed {
                 return Err(e);
@@ -565,6 +689,13 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     if selfish {
         n.seeds = raw.counts(threads);
     }
+    n.index_a.ktot = gixmake_ktot(&ca, threads);
+    if let (Some(ib), Some(cb)) = (&mut n.index_b, &cb) {
+        ib.ktot = gixmake_ktot(cb, threads);
+    }
+    if ver == FastgaVersion::V1_5 {
+        n.seeds.positions = ca.iter().map(|c| c.len).sum();
+    }
     diag.seeds_spilled = store.spilled();
 
     // the buckets, as many at once as the budget holds: the index is gone
@@ -578,8 +709,10 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         selfish,
         a_max,
         b_max,
+        aln_min: i64::from(opts.align_min) - 50,
+        aln_rate: align_rate + 0.05,
     };
-    let spec = Spec::new(hits::ave_corr(), spec::base_freq(a, &ca));
+    let spec = Spec::new(1.0 - align_rate, spec::base_freq(a, &ca));
     let (rank_a, rank_b) = (hits::ranks(g.ca), hits::ranks(g.cb));
     let calls_to = opts.calls.clone().or_else(|| std::env::var_os("MMAT_CALLS").map(PathBuf::from));
     let mut calls = match &calls_to {
@@ -589,7 +722,12 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     let logging = calls.is_some();
     let mut events = dedup::Events::default();
     let mut found: Vec<hits::Aln> = Vec::new();
-    let paths = matches!(out, Out::Psl(_)) || (opts.cigar != CigarTag::None && !matches!(out, Out::Counts));
+    let paths = match out {
+        Out::Counts => false,
+        Out::Psl(_) => true,
+        Out::Paf(_) => opts.cigar != CigarTag::None || opts.cs != CsTag::None,
+        Out::Each(_) => opts.cigar != CigarTag::None,
+    };
     let keep = match out {
         Out::Counts => hits::Keep::Count,
         _ if paths => hits::Keep::Traces,
@@ -754,7 +892,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     // contig, start, B contig, strand, then the order written, which within
     // a pair (no two share the first four) is the order its alignments are
     // left in; a stable sort keeps that
-    found.sort_by_key(|x| (x.actg, x.abpos, x.bctg, x.comp));
+    par::sort_by_key(&mut found, threads, |x| (x.actg, x.abpos, x.bctg, x.comp));
     let cbs = cb.as_deref().unwrap_or(&ca);
     let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists);
     match out {
@@ -764,13 +902,14 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
             let sb = sb.as_ref().unwrap_or(&sa);
             let tag = opts.cigar;
+            let cs = opts.cs;
             let misses = with_paths(&found, threads, |w, x, buf: &mut Vec<u8>| {
                 let diffs = found_paths.find(w, x).map_err(|e| no_path(x, e))?;
                 let mut c = found_paths.cigar(w, x).map_err(|e| no_path(x, e))?;
                 if x.comp {
                     c.reverse();
                 }
-                paf::line_path(buf, &sa, sb, x, diffs, &c, tag);
+                paf::line_path(buf, &sa, sb, x, diffs, &c, tag, cs, ver, &mut w.q_buf, &mut w.t_buf);
                 Ok(())
             }, |buf: Vec<u8>| Ok(out.write_all(&buf)?))?;
             diag.path_misses = misses;
@@ -810,7 +949,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let sb = sb.as_ref().unwrap_or(&sa);
             let mut buf = Vec::with_capacity(1 << 20);
             for x in &found {
-                paf::line(&mut buf, &sa, sb, x);
+                paf::line(&mut buf, &sa, sb, x, ver);
                 if buf.len() >= 1 << 20 {
                     out.write_all(&buf)?;
                     buf.clear();

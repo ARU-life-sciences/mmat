@@ -3,7 +3,7 @@
 //! much of the index and seeds went to the temp files. The rest are in
 //! tests/align.rs, on the same genomes (tests/data/align).
 
-use super::{AlignOptions, Out, run};
+use super::{AlignOptions, FastgaVersion, Out, run};
 use crate::Genome;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -15,7 +15,7 @@ fn data(f: &str) -> PathBuf {
 
 /// FastGA's `-v` lines for each case.
 fn fastga() -> HashMap<String, String> {
-    let t = std::fs::read_to_string(data("fastga.txt")).unwrap();
+    let t = std::fs::read_to_string(data("fastga.txt")).unwrap().replace("\r\n", "\n");
     let mut out = HashMap::new();
     for block in t.split('>').skip(1) {
         let (name, lines) = block.split_once('\n').unwrap();
@@ -35,7 +35,13 @@ fn spilled_seeds_count_the_same() {
     // 4 kB: every part over the memory limit, so each runs alone; 128 kB:
     // parts of every size against it, run beside each other as they fit
     for (t, memory) in [(2, 4096), (4, 4096), (4, 128 << 10)] {
-        let opts = AlignOptions { threads: t, memory, temp_dir: Some(dir.clone()), ..Default::default() };
+        let opts = AlignOptions {
+            threads: t,
+            memory,
+            temp_dir: Some(dir.clone()),
+            fastga: FastgaVersion::V1_2,
+            ..Default::default()
+        };
         let (n, d) = run(&ga, Some(&gb), &opts, Out::Counts).unwrap();
         assert!(d.seeds_spilled > 10_000, "{} seeds spilled", d.seeds_spilled);
         assert!(d.entries_spilled > 100_000, "{} entries spilled", d.entries_spilled);
@@ -99,7 +105,12 @@ fn calls_match_fastga() {
         let gb = b.map(|b| Genome::open(data(b)).unwrap());
         for t in [1, 4] {
             let log = dir.join(format!("mmat-calls-{case}-{t}-{}", std::process::id()));
-            let opts = AlignOptions { threads: t, calls: Some(log.clone()), ..Default::default() };
+            let opts = AlignOptions {
+                threads: t,
+                calls: Some(log.clone()),
+                fastga: FastgaVersion::V1_2,
+                ..Default::default()
+            };
             let (_, d) = run(&ga, gb.as_ref(), &opts, Out::Counts).unwrap();
             assert_eq!(d.searched_again, (case == "fg08") as u64, "{case}: pairs searched again");
             let got = std::fs::read_to_string(&log).unwrap();
