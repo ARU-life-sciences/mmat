@@ -9,6 +9,8 @@
 #       reads. FastGA works in a folder made in WORK (default $TMPDIR), whose path FastGA's -P
 #       needs under 75 characters (FG-21).
 #
+# FastGA 1.5.1 must be on PATH as well when run by hand: FastGA calls its own GIXmake and ALNtoPAF.
+#
 # Three FastGA 1.5.1 (178afcb) command-line / GIXmake quirks that this script works around so the
 # reference outputs reflect FastGA's actual index and merge algorithms:
 #   1. FastGA's own front end ignores masks when given FASTA inputs: `FastGA -M a.fa.gz b.fa.gz`
@@ -27,6 +29,22 @@
 #      seeds), whereas feeding `ANOtoBED`'s 3-column intervals back through `BEDtoANO` gives the
 #      shifted mask result (75 lines, 28,170 seeds; raw 6-column `ANOtoBED` output fails in
 #      `BEDtoANO` on `# Provenance` headers and empty 4th-column label fields).
+#
+# Three more, found on real soft-masked genomes (rapae v napi, and V. murinus v P. auritus, with
+# mmft dust plus windows as BED masks), where mmat keeps FastGA's intended masks rather than
+# copying the bugs (each confirmed by mmat matching FastGA line for line once the bug is avoided):
+#   4. `ANO_Union`'s `heapify` (ANO.c:661) promotes the larger child (`if (hl->beg > hr->beg)`
+#      takes hl), so a union of three or more masks on one contig can take intervals out of order
+#      and drop masking. With `<` there, FastGA's -M + dust + windows union = mmat's on rapae v
+#      napi (251,258 lines, 118,735,162 seeds; stock FastGA 253,910 lines, 120,420,922 seeds).
+#      The union fixtures below happen to be unaffected.
+#   5. `Read_ANO` places each BED interval in the contig holding its start and never clips or
+#      splits it (ANO.c:470-490), so the part of an interval past an N gap is not masked; mmat
+#      clips intervals to every contig they cover. With the gaps cut out of the BED (bedtools
+#      subtract), stock FastGA = mmat on the bats (1,108,116 lines; stock FastGA with the 38
+#      windows that cross gaps: 1,108,380).
+#   6. A `.1ano` made by `BEDtoANO` fails `GIXmake`'s check ("GDB structures not equivalent") when
+#      the FASTA headers have descriptions after the name; give FastGA ID-only headers (mmft seq -i).
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)

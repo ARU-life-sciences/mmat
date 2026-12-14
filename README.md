@@ -28,14 +28,19 @@ Five commands:
   as the reference (PAF's target) and the -pafx paths as CIGARs (`--eqx` for = and X), primary,
   supplementary and secondary as minimap2 marks them (FastGA writes no SAM).
   `-M` soft-masks adaptive seeds in lower-case FASTA stretches, `--mask-query` / `--mask-target`
-  apply `.bed` (or `.bed.gz`) interval masks (unioned, as FastGA 1.5.1's `GIXmake` + `FastGA -M` do
-  on prebuilt masked indexes), and `-f`, `-c`, `-s`, `-l`, `-i` and `-S` match FastGA's seeding,
-  chaining and wave-alignment parameters.
+  apply `.bed` (or `.bed.gz`) interval masks (unioned, as FastGA 1.5.1's `GIXmake -T1` + `FastGA
+  -M` do on prebuilt masked indexes: the same lines once sorted on two soft-masked genome pairs up
+  to the bats, less two FastGA bugs that drop masking, listed in `bench/fastga15_paf.sh`), and `-f`,
+  `-c`, `-s`, `-l`, `-i` and `-S` match FastGA's seeding, chaining and wave-alignment parameters
+  (the same lines on the same pairs). Masks and `cs:Z:` tags are FastGA 1.5's, so `--fastga 1.2`
+  refuses them.
   `--counts` gives the counts FastGA's `-v` prints, `--counts=tsv` the same as a table.
 - `mmat compat FastGA ARGS...`: FastGA 1.5.1's command line (`-pafx -T16 A.fa B.fa`, or FastGA
   1.2's with `--fastga=1.2`; `#FILE.bed` takes standard BED masks as an extension where FastGA takes
   `.1ano`), run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb`, `.gix` and
-  `.1ano` files) is refused in one line.
+  `.1ano` files) is refused in one line. Unlike FastGA, it applies `-M` and `#` masks to FASTA
+  input, where FastGA's own front end builds its indexes without them (it passes `#` to the shell
+  unquoted).
 - `mmat index GENOME`: saves the genome, packed, with the places of its seed words, as
   `GENOME.mmat` (1.4 GB for the 319 Mb genome, built in 13 s). `search` and `place` use it when it
   is there, with the same output: they read no FASTA, and look a few queries' words up rather than

@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+FastGA 1.5.1's alignments by default, with its masks, `cs:Z:` tags and `-l`, `-i` and `-S`
+(pull request #2, xiekunwhy). The default output changes; `--fastga 1.2` keeps 0.2.1's.
+
+- `mmat align` writes FastGA 1.5.1's alignments: on four genome pairs, up to two bats, the same
+  lines as FastGA 1.5.1's once sorted (301,629 to 1,365,573 lines), 2.6 to 4.1 times faster than
+  it at 8 threads. 13.5 to 26% of them are not among FastGA 1.2's, leaving `dv:f:` aside.
+  `--fastga 1.2` (`AlignOptions::fastga`) gives 0.2.1's output byte for byte, `-v` counts
+  included, at about 0.2.1's speed (bats 198 and 202 s at 8 threads, 0.2.1 187 and 208 s).
+- `-F pafs` and `-F pafS` (with `x` or `m` too, as `pafxs`) add FastGA 1.5's `cs:Z:` tags
+  (`-pafs`, `-pafS`). Library: `AlignOptions::cs`, `paf::CsTag`.
+- `-M`, `--mask-query` and `--mask-target` soft-mask seeds in lower-case stretches and BED
+  intervals: on two soft-masked pairs the same lines as FastGA 1.5.1 run through indexes made
+  with `GIXmake -T1`, except where two FastGA bugs drop masking (`bench/fastga15_paf.sh` lists
+  them). FastGA 1.2 has no masks or `cs:Z:`, so `--fastga 1.2` refuses them.
+- `-l`, `-i` and `-S`, as FastGA's (1.5.1 and 1.2): the same lines as FastGA on the same pairs.
+  Library: `AlignOptions::align_min`, `identity`, `symmetric`.
+- `mmat compat FastGA` takes FastGA 1.5.1's command line (FastGA 1.2's with `--fastga=1.2`):
+  `-paf` letters combine across arguments as FastGA's do, and `#`, `#ROOT` and `#FILE.bed` masks
+  (BED in place of FastGA's `.1ano`) apply to FASTA input, where FastGA's own front end drops them.
+- `bench/fastga15_paf.sh` makes the FastGA 1.5.1 reference outputs the tests read.
+
 ## 0.2.1 (Alexfloydia)
 
 Two fixes (no stalls from huge pages; a quicker alignment of a genome with itself) and mmft 0.7.
