@@ -15,7 +15,9 @@ a run (exact, or -NN: the default with fix NN off) and the default into one kind
   new region      none of these
 
 Lines only in the run are 'lost' by the fix, those only in the default 'gained'. Each line takes the
-first kind that fits, in the order above.
+first kind that fits, in the order above. Of the same-ended pairs, rows 'same ends: fewer' and 'same
+ends: more' count those where the default's line has fewer or more differences (df:i:) than the
+run's (the rest have as many).
 
   fixes_diffs.py OUT CASE PAIR [-l 100] [-i 0.7] [--examples 2]
 prints a TSV (run, side, kind, lines) and, with --examples, a few lines of each kind.
@@ -85,14 +87,21 @@ def mirror(r):
 def classify(mine, theirs, theirs_all, self_pair, lmin, rate):
     """Kinds of the lines `mine` (only on one side) against `theirs` (only on the other) and
     `theirs_all` (the other side's whole PAF)."""
-    kinds = collections.OrderedDict((k, []) for k in ('same ends', 'ends moved', 'inside', 'mirror', 'cut-offs', 'new region'))
+    kinds = collections.OrderedDict((k, []) for k in ('same ends', 'same ends: fewer', 'same ends: more', 'ends moved',
+                                                      'inside', 'mirror', 'cut-offs', 'new region'))
     # each line paired at most once with one of the other side: same ends first
     same = collections.Counter(r[:7] for r in mine) & collections.Counter(r[:7] for r in theirs)
     left, mc = [], collections.Counter(same)
+    pick = collections.defaultdict(list)
+    for y in theirs:
+        pick[y[:7]].append(y)
     for r in mine:
         if mc[r[:7]] > 0:
             mc[r[:7]] -= 1
             kinds['same ends'].append(r)
+            o = pick[r[:7]].pop()
+            if r[7] is not None and o[7] is not None and r[7] != o[7]:
+                kinds['same ends: ' + ('fewer' if r[7] < o[7] else 'more')].append(r)
         else:
             left.append(r)
     free, tc = [], collections.Counter(same)
@@ -162,7 +171,7 @@ def main():
         for side, mine, theirs, theirs_all in (('lost', r_only, f_only, fixed), ('gained', f_only, r_only, run_all)):
             kinds = classify(mine, theirs, theirs_all, self_pair, a.l, 1 - a.i)
             for k, v in kinds.items():
-                if v:
+                if v and not (side == 'lost' and k.startswith('same ends:')):
                     print(f'{run}\t{side}\t{k}\t{len(v)}')
                     for r in v[:a.examples]:
                         print(f'#\t{run}\t{side}\t{k}\t' + ' '.join(map(str, r)))

@@ -50,3 +50,44 @@ Exact mode: the fixtures (`bench/fastga15_paf.sh`) and the real pairs (`bench/ma
 line for line against FastGA 1.5.2. Each fix: a regression test, and the lines it changes on the
 fixtures and the real pairs counted (fixed with and without it, `MMAT_UNFIX`), each kind
 explained.
+
+## What each fix changes (2026-12-16)
+
+Measured with `bench/fixes_effect.sh` (`DIFFS=1`) on the final build, at 8 threads with `-v`, and
+sorted into kinds with `bench/fixes_diffs.py`: lines only without the fix ("lost" by it) and only
+with it ("gained"), each with a line of the other side at the same ends, overlapping it on the same
+diagonal (ends moved), inside another alignment, the mirror of one, below the documented cut-offs,
+or in a region the other side has nothing in. Pairs: rapae against napi (288,103 lines by default),
+napi against itself (1,380,315) and the two bats (1,169,508).
+
+FG-05 (the documented cut-offs) only removes lines: 13,608, 111,145 and 18,677, of which all but 5,
+20 and 152 fail the cut-offs themselves; the others lie inside an alignment that is kept. FG-06
+(bands from fixed offsets) reshuffles rather than improves: on each side about as many lines are
+lost as gained (15,227 and 15,204 on the butterflies, 28,883 and 29,120 on the bats), half with the
+same ends and other differences, as many of those with fewer differences as with more (3,521 and
+3,557), since a band boundary that moves changes which seed starts each wave; a quarter of the lines
+are in regions the other banding finds nothing in, chains that reach 85 bases with one banding and
+not the other. FG-09 (the alignment with fewer differences kept) swaps 9,246, 3,591 and 53,527 lines
+for lines with the same ends and fewer differences (all but one on the butterflies), and adds 240,
+96 and 207 alignments that FastGA's removal dropped through the one it kept. FG-10 adds 4 lines on
+the bats (none elsewhere), alignments FastGA compared with one it had already boxed in; FG-11 drops
+37 on the bats, 35 of them inside another alignment, fused or boxed in once the partial intervals
+are measured by their true length.
+
+FG-14 (a genome against itself searched once per pair of positions, with mirror images; FG-07 and
+FG-08 with it) changes napi against itself most: 49,970 lines lost and 161,352 gained. 32,909 on
+each side have the same ends and 13,354 moved ends (the wave runs from another seed); of the gained,
+59,014 are the mirror images of lines both have, and 55,406 lie where FastGA finds nothing in either
+orientation. Those are short and weak (median 251 bases and 0.171 differences per base, against 313
+and 0.089 for all lines; 35,116 under 300 bases): with each pair of positions seeded once, a contig
+pair's seeds are those of both directions of the adaptive seeding, which can differ in length, so a
+weak chain reaches the 85 bases of `-c` where neither direction's seeds alone do, as FastGA's `-S`
+does for two genomes. FastGA's own output against itself has 3,428 regions the default lacks.
+
+FG-02 changes only the self seed count `-v` reports (211,916,132 to 211,916,133 on napi). FG-04 and
+FG-19 change nothing on these pairs (no other letters; both genomes' base composition in the same
+scoring bin), and change lines on the test genomes (FG-04: 14 lost, 18 gained with `a.fa.gz`
+against itself; FG-19: 6 moved ends with `b.fa.gz` against `a.fa.gz`). FG-15, FG-16 and FG-24 change
+nothing on any of them; their tests build the cases (`src/align/dedup.rs`, `src/align/wave.rs`,
+`tests/fixes.rs`). FastGA 1.5.2 itself against the default: 35,868 and 22,342 lines on the
+butterflies, 154,004 and 168,746 on napi, 96,475 and 77,895 on the bats, the sums of the above.
