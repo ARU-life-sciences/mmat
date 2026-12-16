@@ -881,6 +881,7 @@ mod tests {
                 diffs: n(7),
                 list: 0,
                 at,
+                mirror: false,
             });
             want.push((f[..9].join("\t"), f[9..24].join("\t"), f[24..39].join("\t"), f[39..].join("\t")));
         }

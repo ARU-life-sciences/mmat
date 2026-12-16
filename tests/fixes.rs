@@ -7,8 +7,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 
-use mmat::Genome;
-use mmat::align::{AlignOptions, FastgaVersion, align};
+use mmat::align::{AlignOptions, FastgaVersion, align, align_each, align_psl};
+use mmat::paf::CigarTag;
+use mmat::{Cigar, Genome, Op};
 
 fn data(f: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/align").join(f)
@@ -36,6 +37,15 @@ fn paf(a: &Genome, b: Option<&Genome>, o: &AlignOptions) -> String {
 fn span_df(line: &str) -> (i64, i64) {
     let f: Vec<&str> = line.split('\t').collect();
     let span = f[3].parse::<i64>().unwrap() - f[2].parse::<i64>().unwrap();
+    let df = f.iter().find_map(|t| t.strip_prefix("df:i:")).unwrap().parse().unwrap();
+    (span, df)
+}
+
+/// A PAF line's two spans added, and `df:i:`.
+fn spans_df(line: &str) -> (i64, i64) {
+    let f: Vec<&str> = line.split('\t').collect();
+    let n = |i: usize| f[i].parse::<i64>().unwrap();
+    let span = n(3) - n(2) + n(8) - n(7);
     let df = f.iter().find_map(|t| t.strip_prefix("df:i:")).unwrap().parse().unwrap();
     (span, df)
 }
@@ -82,9 +92,10 @@ fn fg02_self_seed_count_ignores_the_thread_count() {
     }
 }
 
-/// FG-05 fixed: the documented cut-offs, `-l` bases of the first genome
-/// and at most `1 - i` differences per base; FastGA keeps alignments from
-/// 50 bases shorter and with 0.05 more differences per base.
+/// FG-05 fixed: the documented cut-offs, `-l` bases and at most `1 - i`
+/// differences per base, on the mean of the two spans (PAF's column 11);
+/// FastGA keeps alignments from 50 bases shorter on the first genome, and
+/// with 0.05 more differences per base of it.
 #[test]
 fn fg05_the_documented_cut_offs() {
     let g = Genome::open(data("a.fa.gz")).unwrap();
@@ -100,8 +111,8 @@ fn fg05_the_documented_cut_offs() {
         let fixed = paf(&g, None, &set(fixed(2)));
         assert!(fixed.lines().count() > 20);
         for line in fixed.lines() {
-            let (span, df) = span_df(line);
-            assert!(span >= min && df as f64 <= rate * span as f64, "{line}");
+            let (both, df) = spans_df(line);
+            assert!(both >= 2 * min && 2.0 * df as f64 <= rate * both as f64, "{line}");
         }
         let exact = paf(&g, None, &set(exact(2)));
         let slack = exact
@@ -155,6 +166,148 @@ fn fg04_other_letters_do_not_align() {
         let (s, e): (u64, u64) = (f[2].parse().unwrap(), f[3].parse().unwrap());
         assert!(e <= 2850 || s >= 3150, "{line}");
     }
+}
+
+/// An alignment as a comparable key: query and target spans, strand,
+/// differences, CIGAR.
+type Key = ((usize, u64, u64), (usize, u64, u64), bool, u64, String);
+
+/// The alignments of a genome with itself, each checked against the bases.
+fn self_alignments(g: &Genome, o: &AlignOptions) -> Vec<Key> {
+    let mut o = o.clone();
+    o.cigar = CigarTag::Eqx;
+    let mut v = Vec::new();
+    align_each(g, None, &o, |x| {
+        x.alignment().unwrap().verify(g, g).unwrap();
+        let c = x.cigar.clone().unwrap();
+        v.push(((x.query.seq, x.query.start, x.query.end), (x.target.seq, x.target.start, x.target.end), x.reverse, x.diffs, c.to_string()));
+        Ok(())
+    })
+    .unwrap();
+    v
+}
+
+/// The mirror image of an alignment: query and target swapped, so the
+/// CIGAR's I and D are; on the reverse strand read the other way.
+fn mirror(k: &Key) -> Key {
+    let c: Cigar = k.4.parse().unwrap();
+    let mut m = Cigar::new();
+    let ops: Vec<(Op, u64)> = c.iter().collect();
+    let ops: Vec<(Op, u64)> = if k.2 { ops.into_iter().rev().collect() } else { ops };
+    for (op, n) in ops {
+        m.push(match op { Op::Insertion => Op::Deletion, Op::Deletion => Op::Insertion, op => op }, n);
+    }
+    (k.1, k.0, k.2, k.3, m.to_string())
+}
+
+/// FG-14 fixed (with FG-07 and FG-08): a genome against itself gives each
+/// alignment with its mirror image, paths and all; FastGA finds the two
+/// apart, and they differ.
+#[test]
+fn fg14_self_alignments_come_with_their_mirror_images() {
+    for f in ["a.fa.gz", "b.fa.gz"] {
+        let g = Genome::open(data(f)).unwrap();
+        let fixed: Vec<Key> = self_alignments(&g, &fixed(3));
+        let set: HashSet<&Key> = fixed.iter().collect();
+        assert!(fixed.len() > 100 && fixed.iter().any(|k| k.2) && fixed.iter().any(|k| k.0 .0 == k.1 .0 && !k.2));
+        // one of a stretch with its own reverse complement is its own
+        // mirror image (its path need not be a palindrome)
+        let own = |k: &Key| k.0 == k.1;
+        assert!(fixed.iter().filter(|k| !own(k)).count() > 100);
+        for k in fixed.iter().filter(|k| !own(k)) {
+            assert!(set.contains(&mirror(k)), "{f}: {k:?} has no mirror image");
+        }
+        let exact = self_alignments(&g, &exact(3));
+        let set: HashSet<&Key> = exact.iter().collect();
+        assert!(exact.iter().any(|k| !own(k) && !set.contains(&mirror(k))), "{f}: FastGA's are symmetric");
+    }
+}
+
+/// A PSL line's mirror image: query and target swapped; on the reverse
+/// strand the blocks listed along the new target.
+fn psl_mirror(line: &str) -> String {
+    let f: Vec<&str> = line.split('\t').collect();
+    let list = |s: &str| -> Vec<u64> { s.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect() };
+    let (sizes, qs, ts) = (list(f[18]), list(f[19]), list(f[20]));
+    let (qsize, tsize): (u64, u64) = (f[10].parse().unwrap(), f[14].parse().unwrap());
+    let n = sizes.len();
+    let (sizes, qs, ts): (Vec<u64>, Vec<u64>, Vec<u64>) = if f[8] == "-" {
+        let idx: Vec<usize> = (0..n).rev().collect();
+        (idx.iter().map(|&i| sizes[i]).collect(), idx.iter().map(|&i| tsize - ts[i] - sizes[i]).collect(), idx.iter().map(|&i| qsize - qs[i] - sizes[i]).collect())
+    } else {
+        (sizes, ts, qs)
+    };
+    let join = |v: &[u64]| v.iter().map(|x| format!("{x},")).collect::<String>();
+    let mut g: Vec<String> = [0, 1, 2, 3, 6, 7, 4, 5, 8, 13, 14, 15, 16, 9, 10, 11, 12, 17].iter().map(|&i| f[i].to_string()).collect();
+    g.extend([join(&sizes), join(&qs), join(&ts)]);
+    g.join("\t")
+}
+
+/// FG-14 fixed in PSL: each line's mirror image is there, and every line's
+/// blocks lie in its spans, the query's on its reverse strand for '-'.
+#[test]
+fn fg14_psl_lines_come_with_their_mirror_images() {
+    let g = Genome::open(data("b.fa.gz")).unwrap();
+    let mut out = Vec::new();
+    align_psl(&g, None, &fixed(2), &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let lines: HashSet<&str> = out.lines().collect();
+    assert!(lines.len() > 100);
+    for l in out.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        // one of a stretch with its own reverse complement is its own mirror
+        if f[9..13] != f[13..17] {
+            assert!(lines.contains(psl_mirror(l).as_str()), "{l}");
+        }
+        let n = |i: usize| f[i].parse::<u64>().unwrap();
+        let list = |s: &str| -> Vec<u64> { s.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect() };
+        let (sizes, qs, ts) = (list(f[18]), list(f[19]), list(f[20]));
+        let last = sizes.len() - 1;
+        let (q0, q1) = if f[8] == "-" { (n(10) - n(12), n(10) - n(11)) } else { (n(11), n(12)) };
+        assert_eq!((qs[0], qs[last] + sizes[last], ts[0], ts[last] + sizes[last]), (q0, q1, n(15), n(16)), "{l}");
+        assert_eq!(sizes.iter().sum::<u64>(), n(0) + n(1) + n(2) + n(3), "{l}");
+    }
+}
+
+/// FG-07 fixed: a tandem repeat near a contig's main diagonal is aligned
+/// with itself one unit along, whatever the longest contig (FastGA leaves
+/// out a chain that crosses the diagonal, as one of period 30 can when
+/// the longest contig is 32 more than a multiple of 64).
+#[test]
+fn fg07_tandem_repeats_near_the_main_diagonal() {
+    let unit = random(30, 77);
+    let s = format!("{}{}{}", random(3000, 5), unit.repeat(8), random(3000, 6));
+    for long in [20_000, 20_016, 20_032, 20_048] {
+        let g = Genome::from_seqs([("tr", s.clone()), ("long", random(long, 9))]);
+        let v = self_alignments(&g, &fixed(2));
+        let tr: Vec<&Key> = v.iter().filter(|k| k.0 .0 == 0 && k.1 .0 == 0 && !k.2).collect();
+        for d in [30i64, -30] {
+            assert!(tr.iter().any(|k| k.0 .1 as i64 - k.1 .1 as i64 == d && k.0 .2 - k.0 .1 >= 200), "{long}: diagonal {d}: {tr:?}");
+        }
+    }
+}
+
+/// FG-24 fixed: a tube that reaches past a contig's end reads nothing
+/// there. B is A's first 200 bases with 3 changed, after a longer contig;
+/// FastGA's answer can depend on what that one left in its buffer. (The
+/// waves past a contig's end are checked in `wave.rs`.)
+#[test]
+fn fg24_alignments_stay_inside_both_contigs() {
+    let a = random(5000, 24);
+    let mut b: Vec<u8> = a.as_bytes()[..200].to_vec();
+    for i in [45, 110, 160] {
+        b[i] = if b[i] == b'A' { b'C' } else { b'A' };
+    }
+    let gb = Genome::from_seqs([("long", random(8000, 25)), ("b", String::from_utf8(b).unwrap())]);
+    let ga = Genome::from_seqs([("a", a)]);
+    let mut out = Vec::new();
+    align(&ga, Some(&gb), &fixed(1), &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    for l in out.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        assert!(f[8].parse::<u64>().unwrap() <= f[6].parse().unwrap(), "{l}");
+    }
+    assert!(out.lines().any(|l| l.split('\t').nth(5) == Some("b")), "{out}");
 }
 
 /// `mmat align` is fixed by default; `--fastga 1.5.2` is FastGA 1.5.2's

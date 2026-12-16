@@ -43,7 +43,8 @@
 //!    pass the same point on a multiple of 100 bases of A, or boxed in by
 //!    another, are dropped. Then, unless [`AlignOptions::fastga`] names a
 //!    release to copy, those under `align_min` bases or with more than
-//!    `1 - i` differences per base go too (the documented cut-offs, FG-05).
+//!    `1 - i` differences per base go too (the documented cut-offs, on the
+//!    mean of the two spans, FG-05).
 //! 7. **Paths**, for CIGARs, `cs:Z:` tags and PSL. Each alignment keeps its
 //!    trace (the differences and B's bases in each 100 bases of A, two bytes
 //!    each), from which its path through the bases is found again between the
@@ -142,7 +143,8 @@ pub struct AlignOptions {
     /// A seed this many bases past a chain starts a new chain (`-s`).
     pub chain_break: u32,
     /// Minimum alignment length (`-l`, at least 51; 100 by default): local
-    /// alignments of at least this many bases on the first genome are kept.
+    /// alignments of at least this many bases are kept, on the mean of the
+    /// two genomes' spans (so that A x B keeps what B x A does).
     /// FastGA itself keeps them from `align_min - 50` (FG-05), as
     /// [`fastga`](Self::fastga) set does (`align_min <= 50` is refused, as
     /// `align_min - 50 <= 0` accepts empty alignments and crashes FastGA).
@@ -150,9 +152,10 @@ pub struct AlignOptions {
     /// Minimum alignment similarity (`-i`, in `0.55..1.0`; `None` for
     /// FastGA's default without `-i`, where `ALIGN_RATE = 0.3`). Sets
     /// FastGA's wave scoring for `1 - (1 - i)` and keeps local alignments
-    /// with up to `1 - i` differences per base of the first genome (FastGA
-    /// itself, and [`fastga`](Self::fastga) set, keep up to
-    /// `(1 - i) + 0.05`: FG-05). Even
+    /// with up to `1 - i` differences per base of the mean span (FastGA
+    /// itself, and [`fastga`](Self::fastga) set, keep up to `(1 - i) + 0.05`
+    /// per base of the first genome's, from `align_min - 50` bases of it:
+    /// FG-05). Even
     /// `Some(0.7)` differs by 1 ULP from `None`, matching C FastGA's
     /// `1.0 - 0.7` vs `0.3`.
     pub identity: Option<f64>,
@@ -619,6 +622,35 @@ pub(crate) enum Out<'o> {
     Each(&'o mut dyn FnMut(GenomeAlignment) -> Result<()>),
 }
 
+/// The differences and CIGAR (read along B's forward strand) of an
+/// alignment found, or of a mirror image from its original's: A and B
+/// swapped, so I and D are, and read along the other genome.
+fn path_of(found: &realign::Paths, w: &mut realign::Worker, x: &hits::Aln, ca: &[Contig], cb: &[Contig]) -> Result<(i32, Cigar)> {
+    let y = if x.mirror { x.mirrored(ca[x.actg as usize].len as i32, cb[x.bctg as usize].len as i32) } else { *x };
+    let diffs = found.find(w, &y).map_err(|e| no_path(&y, e))?;
+    let mut c = found.cigar(w, &y).map_err(|e| no_path(&y, e))?;
+    // read along A, and on the reverse strand along B's reverse
+    // complement: the original's along B's forward strand; a mirror's B is
+    // the original's A, along which it is read already
+    if y.comp && !x.mirror {
+        c.reverse();
+    }
+    if x.mirror {
+        c = c.iter().fold(Cigar::new(), |mut m, (op, n)| {
+            m.push(
+                match op {
+                    crate::Op::Insertion => crate::Op::Deletion,
+                    crate::Op::Deletion => crate::Op::Insertion,
+                    op => op,
+                },
+                n,
+            );
+            m
+        });
+    }
+    Ok((diffs, c))
+}
+
 /// The counts, and the alignments as `out` asks.
 pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out) -> Result<(Counts, Diag)> {
     let ver = opts.base();
@@ -731,6 +763,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             + if comp { nb } else { 0 }
     };
     let store = Store::<Placed>::new("seeds", 2 * nb, half, &dir);
+    let once = sb.is_none() && fix.fg14;
     // each thread's seeds on their way to the store, by bucket
     let pending: Vec<Mutex<Vec<Block<Placed>>>> =
         (0..threads).map(|_| Mutex::new((0..2 * nb).map(|_| Block::with_capacity(0)).collect())).collect();
@@ -804,6 +837,12 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             out.spent[1] = sorting + t.elapsed();
             let t = Instant::now();
             let mut put = |x: u64, y: u64, len: u32| {
+                // a genome against itself: each pair of positions once, the
+                // lower as A (FG-07, FG-14); FastGA seeds both orders
+                let (x, y) = if once && x > y { (y, x) } else { (x, y) };
+                if once && x == y {
+                    return;
+                }
                 let (comp, s) = frame.place(x, y, len);
                 let bi = bucket(comp, s);
                 seeds[bi].push(s);
@@ -926,6 +965,9 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     let logging = calls.is_some();
     let mut events = dedup::Events::default();
     let mut found: Vec<hits::Aln> = Vec::new();
+    // a genome against itself is searched pair by pair in any order, as
+    // FastGA's order only matters through FG-08 and FG-24
+    let speculative = selfish && !(fix.fg14 && fix.fg24);
     let paths = match out {
         Out::Counts => false,
         Out::Psl(_) => true,
@@ -962,6 +1004,9 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let mut s = store.take(bi)?;
             let take = t0.elapsed();
             s.sort_unstable();
+            if once {
+                s.dedup();
+            }
             let sort = t0.elapsed() - take;
             // the pairs in FastGA's order: A's contigs longest first, and
             // for each, B's
@@ -972,7 +1017,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             };
             pairs.sort_by_key(key);
             let mem = std::mem::take(&mut *spare[thread].lock().unwrap());
-            let mut w = hits::Searcher::new(&g, &spec, keep, logging, selfish).with_spare(mem);
+            let mut w = hits::Searcher::new(&g, &spec, keep, logging, speculative).with_spare(mem);
             let comp = bi >= nb;
             let mut times = Vec::new();
             let npairs = pairs.len();
@@ -1035,7 +1080,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     // with itself: each search's pairs in FastGA's order, those that
     // stopped searched again with what the pairs before them left
     let mut again = 0;
-    if selfish {
+    if speculative {
         let t = Instant::now();
         outs.sort_by_key(|x| (x.comp, group_a[x.actg as usize], rank_a[x.actg as usize], rank_b[x.bctg as usize]));
         let mut streams: Vec<Mutex<Vec<hits::PairOut>>> = Vec::new();
@@ -1096,7 +1141,12 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     // contig, start, B contig, strand, then the order written, which within
     // a pair (no two share the first four) is the order its alignments are
     // left in; a stable sort keeps that
-    par::sort_by_key(&mut found, threads, |x| (x.actg, x.abpos, x.bctg, x.comp));
+    if fix.fg14 {
+        // mirrors can tie with each other on FastGA's key
+        par::sort_by_key(&mut found, threads, |x| (x.actg, x.abpos, x.bctg, x.comp, x.aepos, x.bbpos, x.bepos, x.diffs));
+    } else {
+        par::sort_by_key(&mut found, threads, |x| (x.actg, x.abpos, x.bctg, x.comp));
+    }
     let cbs = cb.as_deref().unwrap_or(&ca);
     let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists, ver == FastgaVersion::V1_5_2);
     match out {
@@ -1108,11 +1158,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let tag = opts.cigar;
             let cs = opts.cs;
             let misses = with_paths(&found, threads, |w, x, buf: &mut Vec<u8>| {
-                let diffs = found_paths.find(w, x).map_err(|e| no_path(x, e))?;
-                let mut c = found_paths.cigar(w, x).map_err(|e| no_path(x, e))?;
-                if x.comp {
-                    c.reverse();
-                }
+                let (diffs, c) = path_of(&found_paths, w, x, &ca, cbs)?;
                 paf::line_path(buf, &sa, sb, x, diffs, &c, tag, cs, ver, &mut w.q_buf, &mut w.t_buf);
                 Ok(())
             }, |buf: Vec<u8>| Ok(out.write_all(&buf)?))?;
@@ -1124,6 +1170,14 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let sb = cb.as_ref().map(|cb| paf::Side::new(g.b, cb));
             let sb = sb.as_ref().unwrap_or(&sa);
             let misses = with_paths(&found, threads, |w, x, buf: &mut Vec<u8>| {
+                if x.mirror {
+                    let y = x.mirrored(ca[x.actg as usize].len as i32, cbs[x.bctg as usize].len as i32);
+                    let diffs = found_paths.find(w, &y).map_err(|e| no_path(&y, e))?;
+                    let mut line = Vec::new();
+                    paf::psl(&mut line, &sa, sb, &y, &w.re.path, diffs);
+                    paf::psl_mirror(buf, &line);
+                    return Ok(());
+                }
                 let diffs = found_paths.find(w, x).map_err(|e| no_path(x, e))?;
                 paf::psl(buf, &sa, sb, x, &w.re.path, diffs);
                 Ok(())
@@ -1133,11 +1187,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         }
         Out::Each(each) if paths => {
             let misses = with_paths(&found, threads, |w, x, v: &mut Vec<GenomeAlignment>| {
-                let diffs = found_paths.find(w, x).map_err(|e| no_path(x, e))?;
-                let mut c = found_paths.cigar(w, x).map_err(|e| no_path(x, e))?;
-                if x.comp {
-                    c.reverse();
-                }
+                let (diffs, c) = path_of(&found_paths, w, x, &ca, cbs)?;
                 let mut y = GenomeAlignment::of(x, &ca, cbs);
                 y.diffs = diffs as u64;
                 y.cigar = Some(c);

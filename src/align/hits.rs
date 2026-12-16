@@ -17,6 +17,14 @@
 //! what contigs loaded earlier left there. A [`Searcher`] keeps the history
 //! of its buffers (`Buffer`), so that it reads the same.
 //!
+//! With the fixes (the default, [`Fixes`]) none of this is so: a genome
+//! against itself has each pair of positions seeded once, the lower
+//! packed position as A, so that a contig's tubes with itself lie below
+//! its main diagonal (FG-07), each alignment written with its mirror image
+//! (FG-14); and a tube is clipped to both contigs at each step, with 4s
+//! past a contig's closing 4 (FG-22, FG-24). No pair then depends on those
+//! before it.
+//!
 //! So a search's answers depend on the pairs before it only through those
 //! two, and rarely: a pair needs the path before it only if a tube on the
 //! main diagonal comes before its first alignment, and the buffers only if
@@ -63,6 +71,24 @@ pub(crate) struct Aln {
     /// on), and where in it ([`trace`])
     pub list: u32,
     pub at: u32,
+    /// the mirror image of the alignment found ([`Aln::mirrored`]), whose
+    /// trace it has
+    pub mirror: bool,
+}
+
+impl Aln {
+    /// Its mirror image, with a genome against itself (FG-14 fixed): B's
+    /// interval as A's and A's as B's, on the same strand; `alen` and
+    /// `blen` its contigs' lengths. On the reverse strand B's positions are
+    /// on B's reverse complement, so the mirror's are on A's.
+    pub(crate) fn mirrored(&self, alen: i32, blen: i32) -> Aln {
+        let (abpos, aepos, bbpos, bepos) = if self.comp {
+            (blen - self.bepos, blen - self.bbpos, alen - self.aepos, alen - self.abpos)
+        } else {
+            (self.bbpos, self.bepos, self.abpos, self.aepos)
+        };
+        Aln { actg: self.bctg, bctg: self.actg, abpos, aepos, bbpos, bepos, mirror: !self.mirror, ..*self }
+    }
 }
 
 /// What a search keeps of the alignments left.
@@ -127,8 +153,8 @@ pub(crate) struct Genomes<'g> {
     /// `ALIGN_RATE + 0.05`, FG-05).
     pub aln_min: i64,
     pub aln_rate: f64,
-    /// the documented cut-offs (`-l` and `1 - i`), applied once duplicates
-    /// are gone when FG-05 is fixed
+    /// the documented cut-offs (`-l` and `1 - i`), applied to the mean of
+    /// the two spans once duplicates are gone when FG-05 is fixed
     pub min_len: i64,
     pub max_rate: f64,
     /// the FastGA bugs fixed
@@ -296,13 +322,28 @@ impl<'g> Searcher<'g> {
         let mut left = dedup(found, &mut ev, self.g.fix);
         if self.g.fix.fg05 {
             let (min_len, max_rate) = (self.g.min_len, self.g.max_rate);
+            // on the mean of the two spans, so that an alignment and its
+            // mirror image are kept alike (FG-14), and A x B as B x A
             left.retain(|r| {
-                let rlen = i64::from(r.aepos) - i64::from(r.abpos);
-                rlen >= min_len && max_rate * rlen as f64 >= f64::from(r.diffs)
+                let both = i64::from(r.aepos - r.abpos) + i64::from(r.bepos - r.bbpos);
+                both >= 2 * min_len && max_rate * both as f64 >= 2.0 * f64::from(r.diffs)
             });
         }
-        self.live += left.len() as u64;
-        self.cover += left.iter().map(|r| (r.aepos - r.abpos) as u64).sum::<u64>();
+        // a genome against itself searched once per pair of positions:
+        // each alignment and its mirror image (FG-14), which is the same
+        // for an inverted repeat that is its own reverse complement
+        let mirrors = self.g.selfish && self.g.fix.fg14;
+        let (alen32, blen32) = (alen as i32, blen as i32);
+        let mirror_of = |r: &Rec| {
+            let x = Aln { actg, bctg, comp, abpos: r.abpos, aepos: r.aepos, bbpos: r.bbpos, bepos: r.bepos, diffs: r.diffs, list: 0, at: 0, mirror: false };
+            let m = x.mirrored(alen32, blen32);
+            (m.actg, m.abpos, m.aepos, m.bbpos, m.bepos) != (actg, r.abpos, r.aepos, r.bbpos, r.bepos)
+        };
+        for r in &left {
+            let n = 1 + (mirrors && mirror_of(r)) as u64;
+            self.live += n;
+            self.cover += n * (r.aepos - r.abpos) as u64;
+        }
         self.events.add(&ev);
         if let Some(log) = &mut self.log {
             log_left(log, (actg, bctg, comp), nlas, &left, &ev);
@@ -321,7 +362,12 @@ impl<'g> Searcher<'g> {
                     diffs: r.diffs,
                     list: 0,
                     at,
+                    mirror: false,
                 });
+                if mirrors && mirror_of(r) {
+                    let x = *self.alns.last().unwrap();
+                    self.alns.push(x.mirrored(alen32, blen32));
+                }
             }
         }
     }
@@ -375,12 +421,31 @@ impl<'g> Searcher<'g> {
                     }
                 }
             }
+            let (mut lo, mut hi) = (dgmin, dgmax);
+            if self.g.fix.fg24 {
+                // the tube on this anti-diagonal within both contigs, where
+                // FastGA's can start past either's end (FG-24)
+                lo = lo.max(-amid).max(amid - 2 * blen);
+                hi = hi.min(amid).min(2 * alen - amid);
+            }
+            if self.g.fix.fg14 && selfish && hi >= 0 {
+                // a contig with itself is searched below its main diagonal,
+                // where all its seeds are (FG-07)
+                hi = hi.min(-1);
+            }
+            if lo > hi {
+                alow = amid;
+                if alow >= ahgh {
+                    break;
+                }
+                continue;
+            }
             // a self tube on or across the main diagonal: no alignment,
             // and the last one's path stays (FG-07, FG-08)
-            let straddle = selfish && dgmin <= 0 && dgmax >= 0;
-            let (lb, hb) = match (selfish, dgmin > 0, dgmax < 0) {
-                (true, true, _) => (dgmin as i32 - 1, -1),
-                (true, false, true) => (-1, -(dgmax as i32 + 1)),
+            let straddle = selfish && lo <= 0 && hi >= 0;
+            let (lb, hb) = match (selfish, lo > 0, hi < 0) {
+                (true, true, _) => (lo as i32 - 1, -1),
+                (true, false, true) => (-1, -(hi as i32 + 1)),
                 _ => (-1, -1),
             };
             if straddle {
@@ -400,13 +465,13 @@ impl<'g> Searcher<'g> {
                     a,
                     b,
                     comp,
-                    dgmin as i32,
-                    dgmax as i32,
+                    lo as i32,
+                    hi as i32,
                     amid as i32,
                     lb,
                     hb,
                 );
-                if self.speculative && (a.read_past() || b.read_past()) {
+                if self.speculative && !self.g.fix.fg24 && (a.read_past() || b.read_past()) {
                     // what the buffers hold past a contig's end is needed
                     self.stopped = true;
                     return;
@@ -416,7 +481,7 @@ impl<'g> Searcher<'g> {
             let rlen = i64::from(p.aepos) - i64::from(p.abpos);
             let keep = rlen >= self.g.aln_min && self.g.aln_rate * rlen as f64 >= f64::from(p.diffs);
             if let Some(log) = &mut self.log {
-                let head = format!("C\t{actg}\t{bctg}\t{}\t{dgmin}\t{dgmax}\t{amid}", comp as u8);
+                let head = format!("C\t{actg}\t{bctg}\t{}\t{lo}\t{hi}\t{amid}", comp as u8);
                 let _ = if straddle {
                     writeln!(
                         log,
@@ -461,13 +526,13 @@ impl<'g> Searcher<'g> {
         let g = self.g;
         self.loaded = true;
         if self.a.as_ref().is_none_or(|x| x.0 != (actg, comp)) {
-            let tail = if self.speculative { Vec::new() } else { a_tail(g, &mut self.abuf, actg, comp) };
+            let tail = if self.speculative || g.fix.fg24 { Vec::new() } else { a_tail(g, &mut self.abuf, actg, comp) };
             let mem = self.a.take().map(|x| x.1.into_buf()).or_else(|| self.spare.pop()).unwrap_or_default();
             self.a = Some(((actg, comp), a_seq(g, actg, comp, &tail, mem)));
             self.unpacked += g.ca[actg as usize].len;
         }
         if self.b.as_ref().is_none_or(|x| x.0 != bctg) {
-            let tail = if self.speculative { Vec::new() } else { b_tail(g, &mut self.bbuf, bctg) };
+            let tail = if self.speculative || g.fix.fg24 { Vec::new() } else { b_tail(g, &mut self.bbuf, bctg) };
             let mem = self.b.take().map(|x| x.1.into_buf()).or_else(|| self.spare.pop()).unwrap_or_default();
             self.b = Some((bctg, b_seq(g, bctg, &tail, mem)));
             self.unpacked += g.cb[bctg as usize].len;

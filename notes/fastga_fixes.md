@@ -25,7 +25,7 @@ modes go once the fixed version is shown to be faster (than them and than FastGA
 | 09 | of two alignments with the same ends keep the one with fewer differences (first found on a tie) |
 | 10 | an alignment boxed in by BOX_ELIM stops being compared |
 | 11 | entwine interpolates each partial trace interval by its true length |
-| 05 | the documented cut-offs: after duplicates go, keep A-spans of `-l` or more with differences at most `1 - i` of the A-span (FastGA's search keeps its 50-base, +5% slack) |
+| 05 | the documented cut-offs: after duplicates go, keep alignments whose mean span (of A's and B's) is `-l` or more, with differences at most `1 - i` of it; the mean keeps an alignment and its mirror image alike (FG-14), and A x B as B x A. FastGA's search keeps its 50-base, +5% slack, on A's span |
 | 19 | the scoring's base frequencies from both genomes |
 | 04 | letters other than a, c, g, t (and n) split contigs as N does |
 | 02 | the self seed count halved once, not per thread |

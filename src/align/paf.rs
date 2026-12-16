@@ -201,6 +201,32 @@ pub(crate) fn line_path(
     out.push(b'\n');
 }
 
+/// Appends the mirror image of a PSL line (FG-14 fixed): query and target
+/// swapped, and on the reverse strand the blocks listed along the new
+/// target, the new query's starts on its reverse strand.
+pub(crate) fn psl_mirror(out: &mut Vec<u8>, line: &[u8]) {
+    let line = std::str::from_utf8(line).expect("PSL is ASCII");
+    let f: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
+    let list = |s: &str| -> Vec<i64> { s.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect() };
+    let (sizes, qs, ts) = (list(f[18]), list(f[19]), list(f[20]));
+    let (qsize, tsize): (i64, i64) = (f[10].parse().unwrap(), f[14].parse().unwrap());
+    let (sizes, qs, ts): (Vec<i64>, Vec<i64>, Vec<i64>) = if f[8] == "-" {
+        let n = sizes.len();
+        (
+            (0..n).rev().map(|i| sizes[i]).collect(),
+            (0..n).rev().map(|i| tsize - ts[i] - sizes[i]).collect(),
+            (0..n).rev().map(|i| qsize - qs[i] - sizes[i]).collect(),
+        )
+    } else {
+        (sizes, ts, qs)
+    };
+    let join = |v: &[i64]| v.iter().map(|x| format!("{x},")).collect::<String>();
+    let g = [
+        f[0], f[1], f[2], f[3], f[6], f[7], f[4], f[5], f[8], f[13], f[14], f[15], f[16], f[9], f[10], f[11], f[12], f[17],
+    ];
+    let _ = writeln!(out, "{}\t{}\t{}\t{}", g.join("\t"), join(&sizes), join(&qs), join(&ts));
+}
+
 /// Appends the PSL line of an alignment with its path (`path` as
 /// [`realign`](super::realign) gives it, `diffs` its differences).
 pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i32], diffs: i32) {
@@ -344,6 +370,7 @@ mod tests {
             diffs: n(7),
             list: 0,
             at: 0,
+            mirror: false,
         };
         let mut out = Vec::new();
         line(&mut out, a, b, &r, FastgaVersion::V1_2);
