@@ -980,7 +980,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         _ => hits::Keep::Ends,
     };
     // the searches' lists of traces, which the alignments point into
-    let mut lists: Vec<Vec<u8>> = Vec::new();
+    let mut lists: Vec<Vec<u16>> = Vec::new();
     let sizes = (0..2 * nb).map(|bi| (bi, store.len(bi) as u64 * std::mem::size_of::<Placed>() as u64)).collect();
     let timing = clock.on;
     let mut buckets: Vec<BucketTime> = Vec::new();
@@ -1223,7 +1223,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
 }
 
 /// Moves a search's alignments to `found`, and its traces to `lists`.
-fn take_alns(found: &mut Vec<hits::Aln>, lists: &mut Vec<Vec<u8>>, w: &mut hits::Searcher) {
+fn take_alns(found: &mut Vec<hits::Aln>, lists: &mut Vec<Vec<u16>>, w: &mut hits::Searcher) {
     let list = lists.len() as u32;
     if !w.traces.is_empty() {
         lists.push(std::mem::take(&mut w.traces));

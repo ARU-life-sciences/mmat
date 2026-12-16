@@ -17,8 +17,8 @@
 //!    each end (`BOX_ELIM`). An alignment dropped this way still goes on
 //!    to be compared with the later ones (FG-10).
 //!
-//! Traces are FastGA's bytes (`Compress_TraceTo8`): values over 255 would
-//! wrap (FG-15).
+//! Traces are kept as FastGA keeps them, in bytes (`Compress_TraceTo8`),
+//! where values over 255 would wrap (FG-15), or with the fixes whole.
 //!
 //! With the fixes ([`Fixes`]), of two with the same ends the one with fewer
 //! differences is kept (FG-09; the first found on a tie), an alignment
@@ -40,20 +40,21 @@ pub(crate) struct Rec {
     pub bbpos: i32,
     pub bepos: i32,
     pub diffs: i32,
-    /// differences and B bases per 100-base A interval, as bytes
-    pub trace: Vec<u8>,
+    /// differences and B bases per 100-base A interval
+    pub trace: Vec<u16>,
 }
 
 impl Rec {
-    /// FastGA's record of a local alignment's path: its trace to bytes.
-    pub(crate) fn new(p: &super::wave::Path) -> Rec {
+    /// The record of a local alignment's path: its trace whole if `whole`
+    /// (FG-15 fixed), else to bytes as FastGA's, wrapping past 255.
+    pub(crate) fn new(p: &super::wave::Path, whole: bool) -> Rec {
         Rec {
             abpos: p.abpos,
             aepos: p.aepos,
             bbpos: p.bbpos,
             bepos: p.bepos,
             diffs: p.diffs,
-            trace: p.trace.iter().map(|&x| x as u8).collect(),
+            trace: if whole { p.trace.clone() } else { p.trace.iter().map(|&x| x as u8 as u16).collect() },
         }
     }
 }
@@ -236,7 +237,7 @@ fn entwine(j: &Rec, k: &Rec, fg11: bool) -> (i32, Option<i32>) {
     let (jt, kt) = (&j.trace, &k.trace);
     // the indices stay inside both traces (FastGA would read the next
     // record's bytes); 0 rather than a panic if one ever does not
-    let at = |t: &[u8], i: i32| {
+    let at = |t: &[u16], i: i32| {
         debug_assert!((i as usize) < t.len(), "entwine reads past a trace");
         t.get(i as usize).map_or(0, |&x| x as i32)
     };
@@ -255,7 +256,7 @@ fn entwine(j: &Rec, k: &Rec, fg11: bool) -> (i32, Option<i32>) {
     }
     // B's bases over part of an interval of r's from `s` to `e` on A: from
     // its start to `x`
-    let part = |t: &[u8], i: i32, r: &Rec, s: i32, x: i32| {
+    let part = |t: &[u16], i: i32, r: &Rec, s: i32, x: i32| {
         let (s, e) = (s.max(r.abpos), (s + TSPACE).min(r.aepos));
         if e > s { (at(t, i) * (x - s)) / (e - s) } else { 0 }
     };
@@ -321,7 +322,7 @@ mod tests {
     use super::*;
     use std::io::Read;
 
-    fn rec(abpos: i32, aepos: i32, bbpos: i32, bepos: i32, diffs: i32, trace: &[u8]) -> Rec {
+    fn rec(abpos: i32, aepos: i32, bbpos: i32, bepos: i32, diffs: i32, trace: &[u16]) -> Rec {
         Rec { abpos, aepos, bbpos, bepos, diffs, trace: trace.to_vec() }
     }
 
@@ -336,6 +337,22 @@ mod tests {
         assert_eq!(ev, Events { same: 1, fg09: 1, ..Default::default() });
         let mut ev = Events::default();
         assert_eq!(dedup(vec![b.clone(), rec(0, 150, 0, 150, 9, &[5, 100, 4, 50])], &mut ev, Fixes::NONE), vec![b]);
+    }
+
+    /// FG-15 fixed: a trace value over 255 is kept whole; FastGA keeps a
+    /// byte of it. Fused, the differences add up the true values.
+    #[test]
+    fn fg15_trace_values_kept_whole() {
+        let p = super::super::wave::Path { abpos: 0, aepos: 200, bbpos: 0, bepos: 400, diffs: 210, trace: vec![10, 300, 200, 100] };
+        assert_eq!(Rec::new(&p, true).trace, [10, 300, 200, 100]);
+        assert_eq!(Rec::new(&p, false).trace, [10, 44, 200, 100]);
+        // o's first interval and w's second, fused at A 100, B 300
+        let o = rec(0, 150, 0, 350, 260, &[10, 300, 250, 50]);
+        let w = rec(50, 200, 150, 400, 250, &[200, 150, 50, 100]);
+        let mut ev = Events::default();
+        let left = dedup(vec![o, w], &mut ev, Fixes::ALL);
+        assert_eq!(ev.fused, 1);
+        assert_eq!((left.len(), left[0].diffs, &left[0].trace[..]), (1, 60, &[10, 300, 50, 100][..]));
     }
 
     /// FG-09 fixed: of two alignments with the same ends the one with fewer

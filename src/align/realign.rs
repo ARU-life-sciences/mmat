@@ -184,13 +184,13 @@ impl Realign {
     /// differences.
     /// `v152`: FastGA 1.5.2's `Gap_Improver`, not 1.5.1's.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn find(&mut self, a: Bases, alen: i32, b: Bases, blen: i32, e: Ends, trace: &[u8], v152: bool) -> Result<i32, Fail> {
+    pub(crate) fn find(&mut self, a: Bases, alen: i32, b: Bases, blen: i32, e: Ends, trace: &[u16], v152: bool) -> Result<i32, Fail> {
         let d = self.trace_pts(a, alen, b, blen, e, trace)?;
         Ok(d + self.gap_improver(a, alen, b, blen, e, v152))
     }
 
     /// `Compute_Trace_PTS`: the path between each two trace points.
-    fn trace_pts(&mut self, a: Bases, alen: i32, b: Bases, blen: i32, e: Ends, points: &[u8]) -> Result<i32, Fail> {
+    fn trace_pts(&mut self, a: Bases, alen: i32, b: Bases, blen: i32, e: Ends, points: &[u16]) -> Result<i32, Fail> {
         let tlen = points.len();
         let (mut nmax, mut dmax) = (0i32, 0i32);
         let mut i = 1;
@@ -731,7 +731,7 @@ pub(crate) struct Paths<'g> {
     b: &'g Genome,
     cb: &'g [Contig],
     /// the lists of traces the alignments' `list` and `at` point into
-    lists: &'g [Vec<u8>],
+    lists: &'g [Vec<u16>],
     /// per-contig slot so threads on distinct A contigs never block each other
     loaded: Vec<Mutex<Weak<Vec<u8>>>>,
     /// FastGA 1.5.2's `Gap_Improver` (1.5.1's and 1.2's otherwise)
@@ -772,7 +772,7 @@ impl<'g> Paths<'g> {
         ca: &'g [Contig],
         b: &'g Genome,
         cb: &'g [Contig],
-        lists: &'g [Vec<u8>],
+        lists: &'g [Vec<u16>],
         v152: bool,
     ) -> Paths<'g> {
         let loaded = (0..ca.len()).map(|_| Mutex::new(Weak::new())).collect();
@@ -867,8 +867,8 @@ mod tests {
             let f: Vec<&str> = l.split('\t').collect();
             assert_eq!(f.len(), 60, "{l}");
             let n = |i: usize| f[i].parse::<i32>().unwrap();
-            let trace: Vec<u8> =
-                if f[8] == "-" { Vec::new() } else { f[8].split(',').map(|x| x.parse::<u32>().unwrap() as u8).collect() };
+            let trace: Vec<u16> =
+                if f[8] == "-" { Vec::new() } else { f[8].split(',').map(|x| x.parse::<u32>().unwrap() as u8 as u16).collect() };
             let at = hits::put_trace(&mut list, &trace);
             alns.push(Aln {
                 actg: n(0) as u32,

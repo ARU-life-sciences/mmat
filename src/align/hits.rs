@@ -102,32 +102,32 @@ pub(crate) enum Keep {
     Traces,
 }
 
-/// Appends a trace to a list of them: its length (LEB128), then its
-/// bytes; returns where it starts.
-pub(crate) fn put_trace(list: &mut Vec<u8>, trace: &[u8]) -> u32 {
-    let at = u32::try_from(list.len()).expect("over 4 GB of traces in one bucket");
+/// Appends a trace to a list of them: its length (in base 2^15, the top
+/// bit set on all but the last), then its values; returns where it starts.
+pub(crate) fn put_trace(list: &mut Vec<u16>, trace: &[u16]) -> u32 {
+    let at = u32::try_from(list.len()).expect("over 8 GB of traces in one bucket");
     let mut n = trace.len();
-    while n >= 0x80 {
-        list.push((n & 0x7f) as u8 | 0x80);
-        n >>= 7;
+    while n >= 0x8000 {
+        list.push((n & 0x7fff) as u16 | 0x8000);
+        n >>= 15;
     }
-    list.push(n as u8);
+    list.push(n as u16);
     list.extend_from_slice(trace);
     at
 }
 
 /// The trace put in `list` at `at` ([`put_trace`]).
-pub(crate) fn trace(list: &[u8], at: u32) -> &[u8] {
+pub(crate) fn trace(list: &[u16], at: u32) -> &[u16] {
     let mut i = at as usize;
     let (mut n, mut shift) = (0usize, 0);
     loop {
         let x = list[i];
         i += 1;
-        n |= ((x & 0x7f) as usize) << shift;
-        if x < 0x80 {
+        n |= ((x & 0x7fff) as usize) << shift;
+        if x < 0x8000 {
             break;
         }
-        shift += 7;
+        shift += 15;
     }
     &list[i..i + n]
 }
@@ -182,7 +182,7 @@ pub(crate) struct Searcher<'g> {
     /// the alignments left, unless only counted
     pub alns: Vec<Aln>,
     /// their traces, if kept ([`trace`])
-    pub traces: Vec<u8>,
+    pub traces: Vec<u16>,
     /// alignments kept along the hits (FastGA's "aln's")
     pub kept: u64,
     /// alignments left once duplicates are removed ("non-redundant"), and
@@ -508,7 +508,7 @@ impl<'g> Searcher<'g> {
             }
             if keep {
                 self.kept += 1;
-                self.found.push(Rec::new(p));
+                self.found.push(Rec::new(p, self.g.fix.fg15));
             }
             let eant = if comp { (alen + blen) - (p.abpos + p.bbpos) as i64 } else { (p.aepos + p.bepos) as i64 };
             alow = if eant <= alow { amid } else { eant };
