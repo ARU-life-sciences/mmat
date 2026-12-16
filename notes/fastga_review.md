@@ -6,11 +6,53 @@ these; where one is a plain bug, mmat could offer the corrected behaviour as an 
 (the aligner, its merging and the PAF writer) adds to this list as it goes.
 
 **Evidence tags.** *Confirmed* = seen in FastGA's own output (runs named below). *Code* = from
-reading the source only. Source lines are FastGA v1.2's.
+reading the source only. Source lines are FastGA v1.2's, except FG-27 to FG-32 (FastGA 1.5.1's
+masks, at the end), whose lines are v1.5.1's.
 
 FG-05 to FG-20, from a critical reading of FastGA's path from a hit to a PAF line (stage 3), are in
 `notes/fastga_code_review.md`, with a porting map; their repros are in
 `bench/s3/review/repro_s3.sh` (on Lustre), all rerun and reproduced on 2026-12-06.
+
+## Which still apply in FastGA 1.5.2
+
+Checked on 2026-12-15 against FastGA v1.5.2 (7b3e108, released 2026-12-14): every finding against
+its source, and where stated by running it (mmat's FastGA reference outputs from
+`bench/fastga15_paf.sh fixtures`, and the test genomes). Of the 32, 20 still apply as written, 3
+apply in a changed form and 9 are fixed (5 before 1.5.1, 4 in 1.5.2). *Run* = seen in 1.5.2's output;
+otherwise from the 1.5.2 source (line numbers v1.5.2's).
+
+| FG | In 1.5.2 | Evidence |
+|---|---|---|
+| 01 | fixed in 1.3 | the report was corrected in 1.3; since 1.5 GIXmake drops nothing and prints only "Sampled" |
+| 02 | applies | each thread still halves its own seed total (FastGA.c:1906-1907) |
+| 03 | fixed in 1.3 | the wrapped copy is skipped (2203); 1.5 indexes have no ring (1813) |
+| 04 | applies | GDB.c's `number[]` table is v1.2's byte for byte |
+| 05-12 | apply | stage-3 code in FastGA.c is unchanged apart from Local_Alignment's return type |
+| 13 | fixed in 1.3 | ALNtoPAF returns early on an empty file (ALNtoPAF.c:133) |
+| 14 | applies | both orderings are still aligned separately (1812-1864); v1.2's counts need re-measuring |
+| 15, 16 | apply | unchanged (align.c:3919-3920; int fields in align.h:91-94) |
+| 17 | fixed in 1.5.2 | `parm->tmaxl = 0` before la_sort's early return (3848) |
+| 18 | changed | ONElib's schema files follow TMPDIR in 1.5.2, but still not -P; helpers still called by bare name |
+| 19 | applies | still `New_Align_Spec(1.-ALIGN_RATE,100,gdb1->freq,0)` (3760) |
+| 20 | changed | the B-trace slip went with the B path in 1.5; the other three remain |
+| 21 | fixed in 1.3.1 | the command buffer is sized from all its parts (4773) |
+| 22 | fixed in 1.5 | the rewritten waves start at A's last base, not past it (align.c:420, 515) |
+| 23 | changed | the code is unchanged, but its trigger (FG-22) is gone; reachable only through FG-24's stale bytes |
+| 24 | applies | tubes are still not clipped to the contigs (3234-3243); buffers still not cleared |
+| 25 | fixed in 1.5.2 | *Run*: df:i: differs from the CIGAR's X+I+D in 0 of 965 -pafx lines (1.5.1: 34). The cause was Gap_Improver leaving each box's extension mismatches out of `Hamm` (now `Hamm += 1`, align.c:6853, 6873, 7021, 7041) |
+| 26 | fixed in 1.5.2 | Gap_Improver no longer starts a snake beyond its box (align.c:6951, 7119) |
+| 27 | applies | *Run*: `-M` or `'#a'` with FASTA input gives the unmasked output (36,345 seeds; through a masked index 27,351) |
+| 28 | applies | *Run*: rapae v napi -M through GIXmake -T8 indexes gives 268,974 lines and 130,505,337 seeds, through -T1 indexes 262,180 and 124,641,183 (mmat's seeds), as 1.5.1 |
+| 29 | fixed in 1.5.2 | *Run*: the ANOtoBED round trip now gives the `.1ano`'s 27,351 seeds and 71 lines (1.5.1: 28,170, 75) |
+| 30 | applies | *Run*: rapae v napi, -M with dust and window masks: 253,910 lines and 120,420,922 seeds, as 1.5.1 (mmat, the union FastGA means: 251,258 and 118,735,162) |
+| 31 | applies | ANO.c is unchanged (`Read_ANO`, ANO.c:465-490) |
+| 32 | applies | *Run*: "GDB structures not equivalent" with header descriptions; accepted with ID-only headers |
+
+What 1.5.2 changes for mmat: on the reference fixtures FastGA 1.5.2's seed counts and plain PAF are
+1.5.1's line for line, but every output that goes through Gap_Improver (-pafx, -pafm, -psl, -pafs,
+-pafS) differs in about 1 line in 7 (14 of the pair's 97, 62 of selfa's 501), from the FG-25 and
+FG-26 fixes; on rapae v napi with -M (-T1 indexes), 95,192 of 262,180 -pafx lines differ, with the
+same seeds and number of lines. 1.5.2 also refuses -T above an index's contig count (`check_GIX_threads`).
 
 ---
 
@@ -234,3 +276,84 @@ FG-05 to FG-20, from a critical reading of FastGA's path from a hit to a PAF lin
   and writes the line it finds. A line could differ from FastGA's where FastGA's stale bytes
   happen to match; none has.
 - Recommendation: stop the boxes' waves at the 4s, as the forward and reverse waves stop.
+
+---
+
+## FastGA 1.5.1: masks
+
+Found on 2026-12-14 while checking `mmat align`'s masks (pull request #2) against FastGA 1.5.1
+(tag v1.5.1, 178afcb) on the test genomes and on two real soft-masked pairs: rapae v napi
+(ilPieRapa1.1, ilPieNapi1.2) and the bats (V. murinus GCA_963924515.1, P. auritus GCA_963455305.1),
+with `mmft dust` and windows as BED masks. Lines are FastGA v1.5.1's. FastGA was given masks the
+only way that works (FG-27): `FAtoGDB`, `BEDtoANO`, `GIXmake '#MASK'`, then `FastGA -M` on the
+`.gix` files. The scripts are `bench/masks_real.sh` and `bench/fastga15_paf.sh`.
+
+### FG-27 FastGA ignores masks given with FASTA input
+- Where: FastGA.c:4739-4775 and 4783-4819, where FastGA builds the `GIXmake` command it passes to
+  `system()`: `sprintf(command+nchar," #%s",MF1[k])` at 4771 and 4815 (v1.5.2: 4798 and 4842).
+- Category: bug. Severity: medium (masks silently not applied). *Confirmed* (test genomes).
+- What happens: `FastGA -M a.fa.gz b.fa.gz` builds each index with no `#` argument, so `GIXmake`
+  applies no lower-case mask, and `FastGA a.fa.gz '#a' b.fa.gz` puts ` #a` unquoted in the command
+  line, where `/bin/sh` reads `#...` as a comment and drops it. Either way FastGA aligns as if
+  unmasked, with no warning. Masks work only through indexes built beforehand.
+- mmat now: applies `-M` and `#` masks to FASTA input (`mmat compat FastGA` documents the
+  difference).
+- Recommendation: pass `'#%s'` quoted, or call `GIXmake` with `execv` rather than a shell, and pass
+  `#ROOT` when `-M` is given with FASTA input.
+
+### FG-28 Masked GIXmake gives a different index at more than one thread
+- Where: GIXmake.c:1007, 1087-1088, 1181 (`setup_thread_with_masks`), and 1820 (`short_GDB_fix`).
+- Category: bug (a data race). Severity: medium (results depend on -T, and GIXmake's default is
+  more than one thread). *Confirmed*.
+- What happens: each thread writes the shared sentinel `MASK_ANO->masks[moff[ncntg]]` in place
+  and does not restore it at the end of its part, so with `-T > 1` one thread's sentinel can cut
+  another's mask interval short; `short_GDB_fix` also pads `ncontig` up to the thread count
+  without extending `moff`. Through `GIXmake -T8` indexes, FastGA -M gives rapae v napi 268,974
+  lines and 130,505,337 seeds against 262,180 and 124,641,183 through `-T1` indexes, and the bats
+  993,610 against 993,265 lines. At `-T1` (where `lastm == nmasks` lies past every interval)
+  FastGA and mmat give the same lines and seeds on both pairs.
+- mmat now: matches FastGA with `GIXmake -T1` indexes, whatever its own thread count.
+- Recommendation: give each thread its own copy of the sentinel, or restore it after each part.
+
+### FG-29 ANOtoBED writes contig coordinates under scaffold names
+- Where: ANOtoBED.c:138; `Read_ANO` has made the intervals contig-relative (ANO.c:487-488).
+- Category: bug. Severity: low. *Confirmed* (test genomes).
+- What happens: intervals after an N gap come out shifted by the contig's start in its scaffold.
+  On the test genomes, `GIXmake '#a'` on the `.1ano` gives 71 lines and 27,351 seeds, and the same
+  mask round-tripped through `ANOtoBED` and `BEDtoANO` gives 75 lines and 28,170 seeds.
+- mmat now: not affected (reads BED, writes no masks).
+- Fixed in FastGA 1.5.2 (`ANOtoBED` adds `ctg[c].sbeg`): its round trip gives the direct 71 lines
+  and 27,351 seeds.
+
+### FG-30 ANO_Union's heap takes the wrong child, and drops masking
+- Where: ANO.c:661, `heapify` in `ANO_Union`: `if (hl->beg > hr->beg)` and then promotes `hl`.
+- Category: bug. Severity: medium (masked bases left unmasked). *Confirmed*.
+- What happens: the heap promotes the child with the larger start, so with three or more masks
+  on one contig the union can take intervals out of order and lose some. On rapae v napi with
+  `-M` plus dust and window masks, stock FastGA gives 253,910 lines and 120,420,922 seeds; with
+  `<` in that line, 251,258 lines and 118,735,162 seeds, the same as mmat's (and on the bats, with
+  FG-31 avoided too, 951,593 lines each).
+- mmat now: takes the union FastGA means to (sorted, overlapping or touching intervals merged).
+- Recommendation: `if (hl->beg < hr->beg)`.
+
+### FG-31 A BED interval that crosses an N gap is masked only up to the gap
+- Where: ANO.c:465-490, `Read_ANO`.
+- Category: bug. Severity: low (masks across gaps are short). *Confirmed* (bats).
+- What happens: each interval is put in the contig that holds its start, made relative to it,
+  and never clipped or split, so the part beyond the gap, in the next contig, is not masked. On
+  the bats with dust and window masks (38 windows across gaps), stock FastGA gives 1,108,380 lines
+  and 1,195,385,658 seeds, mmat 1,108,116 and 1,195,133,322; with the gaps cut out of the BED
+  (`bedtools subtract`), stock FastGA gives mmat's 1,108,116 lines.
+- mmat now: clips each interval to every contig it covers, as `GIXmake` treats lower case.
+- Recommendation: split intervals at contig boundaries in `Read_ANO`.
+
+### FG-32 BEDtoANO's masks are refused when FASTA headers have descriptions
+- Where: BEDtoANO.c:297-301 cuts each header at its first space in place (to look names up), and
+  BEDtoANO.c:350 then writes those headers into the `.1ano`'s skeleton; `Read_ANO` (ANO.c:283)
+  compares them with the genome's full headers (`Are_Skeletons_Equal`, GDB.c, by `strcmp`).
+- Category: bug. Severity: medium (BED masks unusable on most assemblies). *Confirmed* (both real
+  pairs, whose headers have descriptions).
+- What happens: `GIXmake` stops with "GDB structures not equivalent". Headers of the name alone
+  (`mmft seq -i`) avoid it.
+- mmat now: not affected (names are the header's first word, as in BED).
+- Recommendation: cut a copy of each header for the lookup, or write the skeleton first.

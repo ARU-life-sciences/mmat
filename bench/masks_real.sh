@@ -76,6 +76,7 @@ fastga)
   fg() { local n=$1; shift; tm "fastga_$n" FastGA -v -T$T -P$W -pafx "$@" a.gix b.gix > fg_$n.paf 2> fg_$n.v; }
   mm() { local n=$1; shift; tm "mmat_$n" $MM align -v -t $T -F pafx "$@" a.fa.gz b.fa.gz > mm_$n.paf 2> mm_$n.v; }
   beds() {
+    command -v "$BEDTOOLS" > /dev/null || { echo "masks_real.sh: no $BEDTOOLS (set BEDTOOLS)" >&2; exit 2; }
     $MMFT dust a.fa.gz > dust.bed 2>/dev/null
     $MMFT gaps a.fa.gz 2>/dev/null | cut -f1-3 > gaps.bed
     windows a.fa.gz > w.bed; $BEDTOOLS subtract -a w.bed -b gaps.bed > win.bed
