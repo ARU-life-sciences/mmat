@@ -1,6 +1,7 @@
 #!/bin/bash
 # mmat's search along each hit (src/align/hits.rs) and removal of duplicates (dedup.rs) against
-# FastGA 1.2's own, call by call: an instrumented FastGA (fastga_calls.patch on its v1.2 source)
+# FastGA 1.5.2's own, call by call: an instrumented FastGA (fastga_calls.patch on the v1.5.2 source,
+# 7b3e108; the v1.2 version of the patch is in git before 2026-12-16)
 # writes, to the file FASTGA_CALLS names, a line per hit (H: the contigs, strand, band, tube and
 # blocking point) and per local alignment (C: the tube, anti-diagonal and borders it was called
 # with, the end points, differences, trace length and hash it gave, whether it was kept, and
@@ -10,8 +11,8 @@
 # counts (D: before, after, dropped with the same start or end, of those FG-09's, fused, boxed
 # in, FG-10). Where a fusion or FG-10 happened (or always, with FASTGA_PRE set) it also writes the
 # list before removal with whole traces (P). `MMAT_CALLS=FILE mmat align --counts` writes the same
-# lines but the flags and P, and compare_calls.py compares the two pair by pair. The patch also
-# puts ONElib's temp files in $TMPDIR, not /tmp.
+# lines but the flags and P, and compare_calls.py compares the two pair by pair. mmat runs with
+# MMARGS (default --fastga 1.5.2, FastGA 1.5.2 exactly; MMARGS= gives the default, with the fixes).
 #
 #   bash fastga_calls.sh build FASTGA_SRC DIR
 #       copies FastGA's source to DIR, applies the patch and builds FastGA and its helpers there
@@ -39,7 +40,7 @@ build)
   SRC=$1 DIR=$(realpath -m "$2")
   mkdir -p "$DIR"
   cp "$SRC"/*.[ch] "$SRC"/Makefile "$DIR"/
-  (cd "$DIR" && patch -s -p1 < "$REPO/bench/fastga_calls.patch" && make -s FastGA ALNtoPAF FAtoGDB GIXmake GIXrm)
+  (cd "$DIR" && patch -s -p1 < "$REPO/bench/fastga_calls.patch" && make -s FastGA ALNtoPAF FAtoGDB GIXmake GIXrm ONEview)
   echo "built $DIR/FastGA"
   ;;
 fixtures)
@@ -94,7 +95,7 @@ run)
     s=$SECONDS
     (cd "$W" && TMPDIR=$W FASTGA_CALLS=$W/fastga.calls PATH=$DIR:$PATH FastGA -v -T"$T" -P"$W" "${args[@]}" > fastga.paf 2> fastga.log)
     fs=$((SECONDS - s)); s=$SECONDS
-    mrc=0; TMPDIR=/tmp MMAT_CALLS="$W/mmat.calls" "$M" align --counts -t "$T" -P /tmp $A $B > "$W/mmat.out" 2> "$W/mmat.err" || mrc=$?
+    mrc=0; TMPDIR=/tmp MMAT_CALLS="$W/mmat.calls" "$M" align ${MMARGS---fastga 1.5.2} --counts -t "$T" -P /tmp $A $B > "$W/mmat.out" 2> "$W/mmat.err" || mrc=$?
     ms=$((SECONDS - s))
     cp "$W/fastga.log" "$OUT/$c.fastga.log"
     if [ $mrc -ne 0 ]; then
