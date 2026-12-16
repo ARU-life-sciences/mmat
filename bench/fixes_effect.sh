@@ -37,8 +37,9 @@ esac
 "$MM" --version >> "$O/$CASE.version"
 # run NAME PAIR [env...]: the PAF sorted in NAME.paf, the seeds and time on stdout
 run() {
-  local name=$1 x=${2%%:*} y=${2#*:}; shift 2
-  env "$@" /usr/bin/time -f '%e %M' -o "$name.time" "$MM" align -t 8 -v "${ARGS[@]}" $x.fa.gz ${y:+$y.fa.gz} \
+  local name=$1 x=${2%%:*} y=${2#*:} copy=(); shift 2
+  [ "$name" = exact ] && copy=(--fastga 1.5.2)
+  env "$@" /usr/bin/time -f '%e %M' -o "$name.time" "$MM" align "${copy[@]}" -t 8 -v "${ARGS[@]}" $x.fa.gz ${y:+$y.fa.gz} \
     2> "$name.err" | LC_ALL=C sort > "$name.paf"
   local rc=${PIPESTATUS[0]}
   [ "$rc" = 0 ] || { echo "fixes_effect.sh: $name $x:$y exit $rc" >&2; tail -3 "$name.err" >&2; }
