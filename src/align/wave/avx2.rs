@@ -19,7 +19,8 @@
 
 use std::arch::x86_64::*;
 
-use super::{PATH_M, Run, Seq, Way, Work, push_cell, trims};
+use super::narrow::{Run, Work, push_cell};
+use super::{PATH_M, Seq, Way, trims};
 use crate::align::spec::Spec;
 
 #[inline]

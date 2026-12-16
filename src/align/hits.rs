@@ -62,11 +62,11 @@ pub(crate) struct Aln {
     pub bctg: u32,
     /// on B's reverse complement (B's positions are on it)
     pub comp: bool,
-    pub abpos: i32,
-    pub aepos: i32,
-    pub bbpos: i32,
-    pub bepos: i32,
-    pub diffs: i32,
+    pub abpos: i64,
+    pub aepos: i64,
+    pub bbpos: i64,
+    pub bepos: i64,
+    pub diffs: i64,
     /// its trace: which list of traces ([`Searcher::traces`] once handed
     /// on), and where in it ([`trace`])
     pub list: u32,
@@ -81,7 +81,7 @@ impl Aln {
     /// interval as A's and A's as B's, on the same strand; `alen` and
     /// `blen` its contigs' lengths. On the reverse strand B's positions are
     /// on B's reverse complement, so the mirror's are on A's.
-    pub(crate) fn mirrored(&self, alen: i32, blen: i32) -> Aln {
+    pub(crate) fn mirrored(&self, alen: i64, blen: i64) -> Aln {
         let (abpos, aepos, bbpos, bepos) = if self.comp {
             (blen - self.bepos, blen - self.bbpos, alen - self.aepos, alen - self.abpos)
         } else {
@@ -325,18 +325,17 @@ impl<'g> Searcher<'g> {
             // on the mean of the two spans, so that an alignment and its
             // mirror image are kept alike (FG-14), and A x B as B x A
             left.retain(|r| {
-                let both = i64::from(r.aepos - r.abpos) + i64::from(r.bepos - r.bbpos);
-                both >= 2 * min_len && max_rate * both as f64 >= 2.0 * f64::from(r.diffs)
+                let both = (r.aepos - r.abpos) + (r.bepos - r.bbpos);
+                both >= 2 * min_len && max_rate * both as f64 >= 2.0 * r.diffs as f64
             });
         }
         // a genome against itself searched once per pair of positions:
         // each alignment and its mirror image (FG-14), which is the same
         // for an inverted repeat that is its own reverse complement
         let mirrors = self.g.selfish && self.g.fix.fg14;
-        let (alen32, blen32) = (alen as i32, blen as i32);
         let mirror_of = |r: &Rec| {
             let x = Aln { actg, bctg, comp, abpos: r.abpos, aepos: r.aepos, bbpos: r.bbpos, bepos: r.bepos, diffs: r.diffs, list: 0, at: 0, mirror: false };
-            let m = x.mirrored(alen32, blen32);
+            let m = x.mirrored(alen, blen);
             (m.actg, m.abpos, m.aepos, m.bbpos, m.bepos) != (actg, r.abpos, r.aepos, r.bbpos, r.bepos)
         };
         for r in &left {
@@ -366,7 +365,7 @@ impl<'g> Searcher<'g> {
                 });
                 if mirrors && mirror_of(r) {
                     let x = *self.alns.last().unwrap();
-                    self.alns.push(x.mirrored(alen32, blen32));
+                    self.alns.push(x.mirrored(alen, blen));
                 }
             }
         }
@@ -444,8 +443,8 @@ impl<'g> Searcher<'g> {
             // and the last one's path stays (FG-07, FG-08)
             let straddle = selfish && lo <= 0 && hi >= 0;
             let (lb, hb) = match (selfish, lo > 0, hi < 0) {
-                (true, true, _) => (lo as i32 - 1, -1),
-                (true, false, true) => (-1, -(hi as i32 + 1)),
+                (true, true, _) => (lo - 1, -1),
+                (true, false, true) => (-1, -(hi + 1)),
                 _ => (-1, -1),
             };
             if straddle {
@@ -465,9 +464,9 @@ impl<'g> Searcher<'g> {
                     a,
                     b,
                     comp,
-                    lo as i32,
-                    hi as i32,
-                    amid as i32,
+                    lo,
+                    hi,
+                    amid,
                     lb,
                     hb,
                 );
@@ -478,8 +477,8 @@ impl<'g> Searcher<'g> {
                 }
             }
             let p = &self.last;
-            let rlen = i64::from(p.aepos) - i64::from(p.abpos);
-            let keep = rlen >= self.g.aln_min && self.g.aln_rate * rlen as f64 >= f64::from(p.diffs);
+            let rlen = p.aepos - p.abpos;
+            let keep = rlen >= self.g.aln_min && self.g.aln_rate * rlen as f64 >= p.diffs as f64;
             if let Some(log) = &mut self.log {
                 let head = format!("C\t{actg}\t{bctg}\t{}\t{lo}\t{hi}\t{amid}", comp as u8);
                 let _ = if straddle {
@@ -510,7 +509,7 @@ impl<'g> Searcher<'g> {
                 self.kept += 1;
                 self.found.push(Rec::new(p, self.g.fix.fg15));
             }
-            let eant = if comp { (alen + blen) - (p.abpos + p.bbpos) as i64 } else { (p.aepos + p.bepos) as i64 };
+            let eant = if comp { (alen + blen) - (p.abpos + p.bbpos) } else { p.aepos + p.bepos };
             alow = if eant <= alow { amid } else { eant };
             if alow >= ahgh {
                 break;

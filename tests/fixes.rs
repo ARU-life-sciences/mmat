@@ -328,3 +328,30 @@ fn command_line_fixed_by_default() {
     assert_eq!(copy, paf(&g, None, &exact(2)));
     assert_ne!(by_default, copy);
 }
+
+/// FG-16 fixed: a pair of contigs whose anti-diagonals pass 2^31 (two of
+/// about 1.07 Gb) takes 64-bit waves, which give the 32-bit ones' paths
+/// (`src/align/wave.rs` checks them on align.c's cases and on seeded random
+/// ones). Here, with every pair made to take them (`MMAT_WIDE`), the PAF
+/// with CIGARs of each genome against the other and of one against itself,
+/// fixed and exact, is the same.
+#[test]
+fn fg16_wide_waves_change_nothing() {
+    let mmat = env!("CARGO_BIN_EXE_mmat");
+    let (a, b) = (data("a.fa.gz"), data("b.fa.gz"));
+    let run = |args: &[&str], files: &[&PathBuf], wide: bool| {
+        let mut c = Command::new(mmat);
+        c.args(["align", "-t", "2", "-F", "pafx"]).args(args).args(files);
+        if wide {
+            c.env("MMAT_WIDE", "1");
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (args, files) in [(&[][..], &[&a, &b][..]), (&[][..], &[&a][..]), (&["--fastga", "1.5.2"][..], &[&a, &b][..])] {
+        let narrow = run(args, files, false);
+        assert!(narrow.lines().count() > 50, "{args:?}");
+        assert_eq!(run(args, files, true), narrow, "{args:?} {files:?}");
+    }
+}

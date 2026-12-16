@@ -33,7 +33,7 @@ modes go once the fixed version is shown to be faster (than them and than FastGA
 | 22, 24 | nothing is read past a contig's closing 4 (no stale bytes), and each step's tube is clipped to both contigs |
 | 07, 08, 14 | a genome against itself: each pair of positions seeded once (the lower packed position first), so a contig's tubes lie on one side of its main diagonal and stay there; each alignment written with its mirror image (A and B swapped, the CIGAR's I and D swapped, reversed on the reverse strand) |
 | 15 | trace values kept whole, not wrapped at 255 |
-| 16 | 64-bit coordinates where contigs pass about 1 Gb (FastGA's `(x << 1) - k` overflows past 2^30) |
+| 16 | 64-bit positions everywhere, and 64-bit waves for a contig pair whose anti-diagonals would pass 2^31 (two contigs of about 1.07 Gb); the 32-bit waves (with AVX2) for all others. In every mode, as there is no FastGA output to copy there. mmat still refuses a contig of 4 Gb or more (the 48-bit index positions and the 33-bit anti-diagonals of the seed chains), with an error |
 
    Fixes that need no work in mmat: FG-23 (mmat already ends a wave with no diagonals left),
    FG-26 (1.5.2's), FG-27, FG-28, FG-30 and FG-31 (mmat's masks already as FastGA means them), and

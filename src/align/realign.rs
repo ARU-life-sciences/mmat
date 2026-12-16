@@ -40,9 +40,9 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex, Weak};
 
 /// FastGA's trace spacing on A (`TSPACE`).
-const TSPACE: i32 = 100;
+const TSPACE: i64 = 100;
 /// Gap runs this far apart are not put in one box (`LONG_SNAKE`).
-const LONG_SNAKE: i32 = 50;
+const LONG_SNAKE: i64 = 50;
 /// Room on each side of `iter_np`'s rows, where FastGA's would run into
 /// the memory around them.
 const MARGIN: usize = 512;
@@ -71,7 +71,7 @@ impl<'s> Bases<'s> {
     }
 
     #[inline(always)]
-    fn at(&self, i: i32) -> u8 {
+    fn at(&self, i: i64) -> u8 {
         match self.v.get((self.zero + i as isize) as usize) {
             Some(&x) if x != OUTSIDE => x,
             _ => {
@@ -107,7 +107,7 @@ pub(crate) const A_ZERO: isize = A_FRONT.len() as isize;
 /// on each side of the piece; and on the reverse strand (where B's
 /// positions are on the contig's reverse complement) `Complement_Seq` turns
 /// the piece alone round.
-pub(crate) fn b_piece(g: &Genome, c: Contig, comp: bool, bbpos: i32, bepos: i32, v: &mut Vec<u8>) -> isize {
+pub(crate) fn b_piece(g: &Genome, c: Contig, comp: bool, bbpos: i64, bepos: i64, v: &mut Vec<u8>) -> isize {
     let (bb, be) = (bbpos as u64, bepos as u64);
     let (bmin, bmax) = if comp { (c.len - be, c.len - bb) } else { (bb, be) };
     let (first, last) = (bmin / 4 * 4, bmax.div_ceil(4) * 4);
@@ -160,21 +160,21 @@ impl std::fmt::Display for Fail {
 #[derive(Default)]
 pub(crate) struct Realign {
     /// `iter_np`'s waves: its rows of furthest points, then of directions
-    vector: Vec<i32>,
+    vector: Vec<i64>,
     /// the path
-    pub path: Vec<i32>,
+    pub path: Vec<i64>,
     /// `Gap_Improver`'s furthest points and directions
-    f: Vec<i32>,
-    h: Vec<i32>,
+    f: Vec<i64>,
+    h: Vec<i64>,
 }
 
 /// An alignment's ends, on A and on B's strand.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ends {
-    pub abpos: i32,
-    pub aepos: i32,
-    pub bbpos: i32,
-    pub bepos: i32,
+    pub abpos: i64,
+    pub aepos: i64,
+    pub bbpos: i64,
+    pub bepos: i64,
 }
 
 impl Realign {
@@ -184,19 +184,19 @@ impl Realign {
     /// differences.
     /// `v152`: FastGA 1.5.2's `Gap_Improver`, not 1.5.1's.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn find(&mut self, a: Bases, alen: i32, b: Bases, blen: i32, e: Ends, trace: &[u16], v152: bool) -> Result<i32, Fail> {
+    pub(crate) fn find(&mut self, a: Bases, alen: i64, b: Bases, blen: i64, e: Ends, trace: &[u16], v152: bool) -> Result<i64, Fail> {
         let d = self.trace_pts(a, alen, b, blen, e, trace)?;
         Ok(d + self.gap_improver(a, alen, b, blen, e, v152))
     }
 
     /// `Compute_Trace_PTS`: the path between each two trace points.
-    fn trace_pts(&mut self, a: Bases, alen: i32, b: Bases, blen: i32, e: Ends, points: &[u16]) -> Result<i32, Fail> {
+    fn trace_pts(&mut self, a: Bases, alen: i64, b: Bases, blen: i64, e: Ends, points: &[u16]) -> Result<i64, Fail> {
         let tlen = points.len();
-        let (mut nmax, mut dmax) = (0i32, 0i32);
+        let (mut nmax, mut dmax) = (0i64, 0i64);
         let mut i = 1;
         while i < tlen {
-            dmax = dmax.max(points[i - 1] as i32);
-            nmax = nmax.max(points[i] as i32);
+            dmax = dmax.max(points[i - 1] as i64);
+            nmax = nmax.max(points[i] as i64);
             i += 2;
         }
         if tlen <= 1 {
@@ -216,7 +216,7 @@ impl Realign {
         let mut i = 1;
         while i + 2 < tlen {
             ae += TSPACE;
-            let be = bb + points[i] as i32;
+            let be = bb + points[i] as i64;
             if ae > alen || be > blen {
                 return Err(Fail::Bounds);
             }
@@ -237,15 +237,15 @@ impl Realign {
     /// `b0..b0+n` with at most `dmax` waves, its gaps added to the path;
     /// its differences.
     #[allow(clippy::too_many_arguments)]
-    fn iter_np(&mut self, a: Bases, a0: i32, m: i32, b: Bases, b0: i32, n: i32, dmax: i32, nmax: i32) -> Option<i32> {
+    fn iter_np(&mut self, a: Bases, a0: i64, m: i64, b: Bases, b0: i64, n: i64, dmax: i64, nmax: i64) -> Option<i64> {
         // align.c's rows of TSPACE + nmax + 3 ints each, diagonal 0 at
         // nmax + 1: PVF[-2..=dmax], then PHF[-2..=dmax], end to end
         let s = (TSPACE + nmax + 3) as isize;
         let base = MARGIN as isize + (nmax + 1) as isize;
-        let pvf = |d: i32| base + (d + 2) as isize * s;
-        let phf = |d: i32| base + (dmax + 3 + d + 2) as isize * s;
+        let pvf = |d: i64| base + (d + 2) as isize * s;
+        let phf = |d: i64| base + (dmax + 3 + d + 2) as isize * s;
         let v = &mut self.vector;
-        let ix = |r: isize, k: i32| (r + k as isize) as usize;
+        let ix = |r: isize, k: i64| (r + k as isize) as usize;
 
         let del = m - n;
         let (mut low, mut hgh) = if del >= 0 { (0, del) } else { (del, 0) };
@@ -261,7 +261,7 @@ impl Realign {
 
         // FS_MOVE: the furthest point on diagonal k from those before it,
         // its direction, then the snake from it
-        let fs_move = |v: &mut Vec<i32>, f1: isize, f0: isize, hf: isize, k: i32, am: i32, ap: i32, mdir: i32, pdir: i32| {
+        let fs_move = |v: &mut Vec<i64>, f1: isize, f0: isize, hf: isize, k: i64, am: i64, ap: i64, mdir: i64, pdir: i64| {
             let ac = v[ix(f1, k)] + 1;
             let mut j;
             if ac < am {
@@ -378,11 +378,11 @@ impl Realign {
     /// and mismatches; returns the change in differences. `v152`: as FastGA
     /// 1.5.2 does it, counting the mismatches each box's extension steps
     /// over and starting no snake past the box's end.
-    fn gap_improver(&mut self, a: Bases, alen: i32, b: Bases, blen: i32, e: Ends, v152: bool) -> i32 {
+    fn gap_improver(&mut self, a: Bases, alen: i64, b: Bases, blen: i64, e: Ends, v152: bool) -> i64 {
         // align.c reads both from 1
-        let a1 = |i: i32| a.at(i - 1);
-        let b1 = |i: i32| b.at(i - 1);
-        let snake = |ai: i32, bi: i32| {
+        let a1 = |i: i64| a.at(i - 1);
+        let b1 = |i: i64| b.at(i - 1);
+        let snake = |ai: i64, bi: i64| {
             let mut i = 0;
             loop {
                 let x = a1(ai + i);
@@ -392,7 +392,7 @@ impl Realign {
                 i += 1;
             }
         };
-        let rsnake = |ai: i32, bi: i32| {
+        let rsnake = |ai: i64, bi: i64| {
             let mut i = 0;
             loop {
                 let x = a1(ai - i - 1);
@@ -402,7 +402,7 @@ impl Realign {
                 i += 1;
             }
         };
-        let hamming = |ai: i32, bi: i32, n: i32| {
+        let hamming = |ai: i64, bi: i64, n: i64| {
             let mut h = 0;
             for i in 0..n {
                 let x = a1(ai + i);
@@ -442,7 +442,7 @@ impl Realign {
                     q = t[x];
                     q != p
                 } {
-                    let run = (x - m) as i32;
+                    let run = (x - m) as i64;
                     if p < 0 {
                         d -= run;
                         if q >= 0 || p - q >= LONG_SNAKE {
@@ -535,7 +535,7 @@ impl Realign {
                         break;
                     }
                     fpos -= 1;
-                    hamm += v152 as i32;
+                    hamm += v152 as i64;
                 }
                 let lim = if x >= tn {
                     alen
@@ -548,7 +548,7 @@ impl Realign {
                         break;
                     }
                     lpos += 1;
-                    hamm += v152 as i32;
+                    hamm += v152 as i64;
                 }
                 f.push(fpos + snake(fpos, fpos - fdag));
                 for _ in d..fdag {
@@ -557,7 +557,7 @@ impl Realign {
                 let mut passes = 0;
                 let mut p = fpos;
                 while p < lpos {
-                    p = pass!((d..=fdag).rev(), |pp: i32, mm: i32| snake(pp, pp - mm));
+                    p = pass!((d..=fdag).rev(), |pp: i64, mm: i64| snake(pp, pp - mm));
                     passes += 1;
                 }
                 if passes < gaps + hamm {
@@ -596,7 +596,7 @@ impl Realign {
                         break;
                     }
                     fpos -= 1;
-                    hamm += v152 as i32;
+                    hamm += v152 as i64;
                 }
                 let lim = if x >= tn {
                     blen
@@ -609,7 +609,7 @@ impl Realign {
                         break;
                     }
                     lpos += 1;
-                    hamm += v152 as i32;
+                    hamm += v152 as i64;
                 }
                 f.push(fpos + snake(fpos + fdag, fpos));
                 for _ in fdag..d {
@@ -618,7 +618,7 @@ impl Realign {
                 let mut passes = 0;
                 let mut p = fpos;
                 while p < lpos {
-                    p = pass!(fdag..=d, |pp: i32, mm: i32| snake(mm + pp, pp));
+                    p = pass!(fdag..=d, |pp: i64, mm: i64| snake(mm + pp, pp));
                     passes += 1;
                 }
                 if passes < gaps + hamm {
@@ -660,7 +660,7 @@ impl Realign {
         let (mut ilen, mut dlen) = (0, 0);
         let (mut k, mut h) = (e.abpos + 1, e.bbpos + 1);
         // matches and mismatches from A's base k and B's base h on
-        let block = |c: &mut Cigar, k: &mut i32, h: &mut i32, n: i32| {
+        let block = |c: &mut Cigar, k: &mut i64, h: &mut i64, n: i64| {
             for _ in 0..n {
                 c.push(if a.at(*k - 1) == b.at(*h - 1) { Op::Match } else { Op::Mismatch }, 1);
                 *k += 1;
@@ -793,7 +793,7 @@ impl<'g> Paths<'g> {
 
     /// The path of alignment `x`, into `w.re.path`; returns its
     /// differences.
-    pub(crate) fn find(&self, w: &mut Worker, x: &Aln) -> Result<i32, Fail> {
+    pub(crate) fn find(&self, w: &mut Worker, x: &Aln) -> Result<i64, Fail> {
         if w.a.as_ref().map(|y| y.0) != Some(x.actg) {
             w.a = None;
             w.a = Some((x.actg, self.contig(x.actg)));
@@ -804,7 +804,7 @@ impl<'g> Paths<'g> {
         w.miss.set(0);
         let a = w.a.as_ref().map_or(&[][..], |y| &y.1[..]);
         let (a, b) = (Bases::new(a, A_ZERO, &w.miss), Bases::new(&w.b, w.bzero, &w.miss));
-        let r = w.re.find(a, ca.len as i32, b, cb.len as i32, ends(x), trace, self.v152);
+        let r = w.re.find(a, ca.len as i64, b, cb.len as i64, ends(x), trace, self.v152);
         w.misses += (w.miss.get() > 0) as u64;
         r
     }
@@ -866,7 +866,7 @@ mod tests {
         for l in lines.lines() {
             let f: Vec<&str> = l.split('\t').collect();
             assert_eq!(f.len(), 60, "{l}");
-            let n = |i: usize| f[i].parse::<i32>().unwrap();
+            let n = |i: usize| f[i].parse::<i64>().unwrap();
             let trace: Vec<u16> =
                 if f[8] == "-" { Vec::new() } else { f[8].split(',').map(|x| x.parse::<u32>().unwrap() as u8 as u16).collect() };
             let at = hits::put_trace(&mut list, &trace);

@@ -49,13 +49,13 @@ impl<'g> Side<'g> {
 /// Writes `\tdv:f:...`: rounded float in FastGA 1.2, truncated 4-digit
 /// integer quotient in FastGA 1.5.1 (`ALNtoPAF.c:612-617`).
 #[inline]
-fn write_dv(out: &mut Vec<u8>, la: i32, matches: i32, ver: FastgaVersion) {
+fn write_dv(out: &mut Vec<u8>, la: i64, matches: i64, ver: FastgaVersion) {
     match ver {
         FastgaVersion::V1_2 => {
             let _ = write!(out, "\tdv:f:{:.4}", (la - matches) as f64 / la as f64);
         }
         FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => {
-            let x = 10000 + (10000 * (la as i64 - matches as i64)) / la as i64;
+            let x = 10000 + (10000 * (la - matches)) / la;
             let d = |k: i64| b'0' + ((x / k) % 10).unsigned_abs() as u8;
             out.extend_from_slice(b"\tdv:f:0.");
             out.extend_from_slice(&[d(1000), d(100), d(10), d(1)]);
@@ -86,8 +86,8 @@ fn ends(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln) {
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{b1}\t{b2}",
         a.names[sa],
         a.g.seq_len(sa),
-        a0 + r.abpos as i64,
-        a0 + r.aepos as i64,
+        a0 + r.abpos,
+        a0 + r.aepos,
         if r.comp { '-' } else { '+' },
         b.names[sb],
         b.g.seq_len(sb),
@@ -96,12 +96,12 @@ fn ends(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln) {
 
 /// B's ends `bbpos..bepos` in its sequence (on the reverse strand they are
 /// on the contig's reverse complement).
-fn b_ends(cb: Contig, comp: bool, bb: i32, be: i32) -> (i64, i64) {
+fn b_ends(cb: Contig, comp: bool, bb: i64, be: i64) -> (i64, i64) {
     if comp {
         let end = (cb.start + cb.len) as i64;
-        (end - be as i64, end - bb as i64)
+        (end - be, end - bb)
     } else {
-        (cb.start as i64 + bb as i64, cb.start as i64 + be as i64)
+        (cb.start as i64 + bb, cb.start as i64 + be)
     }
 }
 
@@ -116,7 +116,7 @@ pub(crate) fn line_path(
     a: &Side,
     b: &Side,
     r: &Aln,
-    diffs: i32,
+    diffs: i64,
     cigar: &Cigar,
     tag: CigarTag,
     cs: CsTag,
@@ -127,7 +127,7 @@ pub(crate) fn line_path(
     ends(out, a, b, r);
     let la = r.aepos - r.abpos;
     // ALNtoPAF's del: the bases of B facing gaps
-    let block = la + cigar.counts().deletions as i32;
+    let block = la + cigar.counts().deletions as i64;
     let matches = block - diffs;
     let _ = write!(out, "\t{matches}\t{block}\t255");
     write_dv(out, la, matches, ver);
@@ -229,13 +229,13 @@ pub(crate) fn psl_mirror(out: &mut Vec<u8>, line: &[u8]) {
 
 /// Appends the PSL line of an alignment with its path (`path` as
 /// [`realign`](super::realign) gives it, `diffs` its differences).
-pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i32], diffs: i32) {
+pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i64], diffs: i64) {
     let (abpos, bbpos) = (r.abpos, r.bbpos);
     let (mut aepos, mut bepos, mut diffs) = (r.aepos, r.bepos, diffs);
     // gaps at the end go (ALNtoPSL.c:170-195); with none left ALNtoPSL
     // reads the int before its path, the top of malloc's size field: 0
     let mut t = path;
-    let last = |t: &[i32]| t.last().copied().unwrap_or(0);
+    let last = |t: &[i64]| t.last().copied().unwrap_or(0);
     let mut trim = 0;
     while last(t) == -aepos - 1 {
         trim += 1;
@@ -262,17 +262,17 @@ pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i32], 
         p = x;
         if p < 0 {
             i_ += 1;
-            ib += (p != q) as i32;
+            ib += (p != q) as i64;
         } else {
             d_ += 1;
-            db += (p != q) as i32;
+            db += (p != q) as i64;
         }
     }
     let m = aepos - abpos;
     let s = diffs - (i_ + d_);
     let x = m - d_ - s;
     // the blocks without gaps: lengths and starts in A and B, from 0
-    let mut blocks: Vec<(i32, i32, i32)> = Vec::new();
+    let mut blocks: Vec<(i64, i64, i64)> = Vec::new();
     let (mut i, mut j) = (abpos + 1, bbpos + 1);
     for &p in t {
         let n;
@@ -305,8 +305,8 @@ pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i32], 
         if r.comp { '-' } else { '+' },
         a.names[sa],
         a.g.seq_len(sa),
-        a0 + abpos as i64,
-        a0 + aepos as i64,
+        a0 + abpos,
+        a0 + aepos,
         b.names[sb],
         b.g.seq_len(sb),
         blocks.len()
@@ -319,11 +319,11 @@ pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i32], 
         }
         out.push(b'\t');
         for &(n, ai, _) in blocks.iter().rev() {
-            let _ = write!(out, "{},", alen - (a0 + ai as i64 + n as i64));
+            let _ = write!(out, "{},", alen - (a0 + ai + n));
         }
         out.push(b'\t');
         for &(n, _, bj) in blocks.iter().rev() {
-            let _ = write!(out, "{},", bend - (bj as i64 + n as i64));
+            let _ = write!(out, "{},", bend - (bj + n));
         }
     } else {
         for &(n, _, _) in &blocks {
@@ -331,11 +331,11 @@ pub(crate) fn psl(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, path: &[i32], 
         }
         out.push(b'\t');
         for &(_, ai, _) in &blocks {
-            let _ = write!(out, "{},", a0 + ai as i64);
+            let _ = write!(out, "{},", a0 + ai);
         }
         out.push(b'\t');
         for &(_, _, bj) in &blocks {
-            let _ = write!(out, "{},", cb.start as i64 + bj as i64);
+            let _ = write!(out, "{},", cb.start as i64 + bj);
         }
     }
     out.push(b'\n');
@@ -358,7 +358,7 @@ mod tests {
     /// bepos diffs`) and ALNtoPAF's line for it.
     fn check(a: &Side, b: &Side, line_: &str) -> bool {
         let f: Vec<&str> = line_.splitn(9, '\t').collect();
-        let n = |i: usize| f[i].parse::<i32>().unwrap();
+        let n = |i: usize| f[i].parse::<i64>().unwrap();
         let r = Aln {
             actg: n(0) as u32,
             bctg: n(1) as u32,

@@ -28,18 +28,18 @@
 use super::fixes::Fixes;
 
 /// FastGA's trace spacing on A (`TSPACE`).
-const TSPACE: i32 = 100;
+const TSPACE: i64 = 100;
 /// `BOX_FUZZ`.
-const BOX_FUZZ: i32 = 10;
+const BOX_FUZZ: i64 = 10;
 
 /// An alignment as FastGA keeps it for this step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rec {
-    pub abpos: i32,
-    pub aepos: i32,
-    pub bbpos: i32,
-    pub bepos: i32,
-    pub diffs: i32,
+    pub abpos: i64,
+    pub aepos: i64,
+    pub bbpos: i64,
+    pub bepos: i64,
+    pub diffs: i64,
     /// differences and B bases per 100-base A interval
     pub trace: Vec<u16>,
 }
@@ -187,7 +187,7 @@ pub(crate) fn dedup(mut recs: Vec<Rec>, ev: &mut Events, fix: Fixes) -> Vec<Rec>
                 let wcut = 2 * (((at - w.abpos) - 1) / TSPACE + 1);
                 let mut t = o.trace[..ocut as usize].to_vec();
                 t.extend_from_slice(&w.trace[wcut as usize..]);
-                o.diffs = t.iter().step_by(2).map(|&d| d as i32).sum();
+                o.diffs = t.iter().step_by(2).map(|&d| d as i64).sum();
                 o.trace = t;
                 o.aepos = w.aepos;
                 o.bepos = w.bepos;
@@ -233,13 +233,13 @@ pub(crate) fn dedup(mut recs: Vec<Rec>, ev: &mut Events, fix: Fixes) -> Vec<Rec>
 /// overlap's ends are interpolated from 100-base intervals even where an
 /// alignment's interval is shorter (FG-11), unless `fg11`: then from each
 /// interval's true ends.
-fn entwine(j: &Rec, k: &Rec, fg11: bool) -> (i32, Option<i32>) {
+fn entwine(j: &Rec, k: &Rec, fg11: bool) -> (i64, Option<i64>) {
     let (jt, kt) = (&j.trace, &k.trace);
     // the indices stay inside both traces (FastGA would read the next
     // record's bytes); 0 rather than a panic if one ever does not
-    let at = |t: &[u16], i: i32| {
+    let at = |t: &[u16], i: i64| {
         debug_assert!((i as usize) < t.len(), "entwine reads past a trace");
-        t.get(i as usize).map_or(0, |&x| x as i32)
+        t.get(i as usize).map_or(0, |&x| x as i64)
     };
     let mut place = None;
     let mut y2 = j.bbpos;
@@ -256,7 +256,7 @@ fn entwine(j: &Rec, k: &Rec, fg11: bool) -> (i32, Option<i32>) {
     }
     // B's bases over part of an interval of r's from `s` to `e` on A: from
     // its start to `x`
-    let part = |t: &[u16], i: i32, r: &Rec, s: i32, x: i32| {
+    let part = |t: &[u16], i: i64, r: &Rec, s: i64, x: i64| {
         let (s, e) = (s.max(r.abpos), (s + TSPACE).min(r.aepos));
         if e > s { (at(t, i) * (x - s)) / (e - s) } else { 0 }
     };
@@ -268,7 +268,7 @@ fn entwine(j: &Rec, k: &Rec, fg11: bool) -> (i32, Option<i32>) {
         y2 + (at(jt, ji) * (k.abpos - ac)) / TSPACE
     };
     let mut min = b2 - yp;
-    let closer = |min: &mut i32, i: i32| {
+    let closer = |min: &mut i64, i: i64| {
         if *min < 0 && *min < i {
             *min = if i >= 0 { 0 } else { i };
         } else if *min > 0 && *min > i {
@@ -322,7 +322,7 @@ mod tests {
     use super::*;
     use std::io::Read;
 
-    fn rec(abpos: i32, aepos: i32, bbpos: i32, bepos: i32, diffs: i32, trace: &[u16]) -> Rec {
+    fn rec(abpos: i64, aepos: i64, bbpos: i64, bepos: i64, diffs: i64, trace: &[u16]) -> Rec {
         Rec { abpos, aepos, bbpos, bepos, diffs, trace: trace.to_vec() }
     }
 
@@ -444,7 +444,7 @@ mod tests {
                 let key = (f[1].parse().unwrap(), f[2].parse().unwrap(), f[3] == "1");
                 let e = by.entry(key).or_default();
                 if f[0] == "P" {
-                    let n = |i: usize| f[i].parse::<i32>().unwrap();
+                    let n = |i: usize| f[i].parse::<i64>().unwrap();
                     let trace = f[9].split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
                     e.0.push(Rec { abpos: n(4), aepos: n(5), bbpos: n(6), bepos: n(7), diffs: n(8), trace });
                 } else {

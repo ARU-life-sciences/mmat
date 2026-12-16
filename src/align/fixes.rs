@@ -6,6 +6,11 @@
 //! `MMAT_UNFIX` in the environment turns fixes off again, for measuring
 //! what each one changes: FG numbers separated by commas (`MMAT_UNFIX=06,14`),
 //! or `all`.
+//!
+//! FG-16 (FastGA's 32-bit anti-diagonals, which overflow once two contigs
+//! add up to 2^31 bases) is fixed in every mode, with no switch: there is
+//! no FastGA output to copy there ([`wave`](super::wave) takes 64-bit waves
+//! for such a pair).
 
 /// Which fixes are on. Each is named after its finding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,8 +37,6 @@ pub(crate) struct Fixes {
     pub fg11: bool,
     /// FG-15: trace values over 255 kept whole
     pub fg15: bool,
-    /// FG-16: coordinates that do not overflow on contigs over 2^30 bases
-    pub fg16: bool,
     /// FG-19: the scoring's base frequencies from both genomes
     pub fg19: bool,
     /// FG-22, FG-24: nothing read past a contig's end, and each step's tube
@@ -53,7 +56,6 @@ impl Fixes {
         fg10: false,
         fg11: false,
         fg15: false,
-        fg16: false,
         fg19: false,
         fg24: false,
     };
@@ -69,7 +71,6 @@ impl Fixes {
         fg10: true,
         fg11: true,
         fg15: true,
-        fg16: true,
         fg19: true,
         fg24: true,
     };
@@ -101,7 +102,6 @@ impl Fixes {
                 "10" => self.fg10 = false,
                 "11" => self.fg11 = false,
                 "15" => self.fg15 = false,
-                "16" => self.fg16 = false,
                 "19" => self.fg19 = false,
                 "22" | "24" => self.fg24 = false,
                 _ => eprintln!("mmat: MMAT_UNFIX: no fix named '{w}'"),

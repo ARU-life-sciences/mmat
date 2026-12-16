@@ -22,16 +22,22 @@
 //! it to 0), and the case of a sequence against itself in one buffer
 //! (FastGA's buffers are always two).
 //!
-//! A wave's diagonals run one at a time as align.c runs them ([`scalar`]),
+//! A wave's diagonals run one at a time as align.c runs them (`scalar`),
 //! or eight at a time where the CPU has AVX2 (`avx2`). The two give the
 //! same results (`tests`: align.c's cases with each, and seeded random
 //! cases compared, their bands included); with `MMAT_SCALAR` set mmat runs
 //! the first.
+//!
+//! The waves are written once (`wave/core.rs`) over a coordinate type and
+//! built twice: in 32 bits, as FastGA's, with the AVX2 loop ([`narrow`]),
+//! and in 64 bits ([`wide`]), for a pair of contigs whose anti-diagonals
+//! (`a + b`) would not fit in 32 (FG-16: FastGA's overflow once two contigs
+//! add up to 2^31 bases, about two of 1.07 Gb, and it cannot load a contig
+//! of 2^31). The two give the same paths (`tests`); `MMAT_WIDE` set, every
+//! pair takes the wide ones.
 
 // used by the hit loop (stage 3, step 4)
 #![allow(dead_code)]
-
-use std::collections::VecDeque;
 
 use super::spec::{PATH_LEN, Spec, TRIM_LEN, TRIM_MASK};
 
@@ -40,13 +46,6 @@ mod avx2;
 
 /// Trace points every this many bases of A (FastGA's `trace_space`).
 pub(crate) const TRACE_SPACE: i32 = 100;
-/// A side of the path shorter than this (in anti-diagonals) is run again
-/// from the other side's end (`DUB_TRIM`).
-const DUB_TRIM: i32 = 45;
-/// A wave stops this far past its last trim point (`TRIM_MLAG`).
-const TRIM_MLAG: i32 = 250;
-/// Diagonals this far behind the best are dropped (`WAVE_LAG`).
-const WAVE_LAG: i32 = 70;
 const PATH_TOP: u64 = 1 << PATH_LEN;
 const PATH_INT: u64 = PATH_TOP - 1;
 /// The columns whose matches align.c counts in `M[k]`: a history's last 61
@@ -68,7 +67,7 @@ const PATH_M: u64 = (PATH_TOP << 1) - 1;
 #[derive(Clone, Debug)]
 pub(crate) struct Seq {
     buf: Vec<u8>,
-    len: i32,
+    len: i64,
     past: std::cell::Cell<bool>,
     /// reads past the closing 4 that found no tail, in tests
     #[cfg(test)]
@@ -92,7 +91,7 @@ impl Seq {
         fill(&mut buf[1..=len]);
         buf[len + 1] = 4;
         buf[len + 2..].copy_from_slice(tail);
-        Seq { buf, len: len as i32, past: Default::default(), #[cfg(test)] pasts: Default::default() }
+        Seq { buf, len: len as i64, past: Default::default(), #[cfg(test)] pasts: Default::default() }
     }
 
     /// From two-bit codes and what follows the closing 4.
@@ -102,7 +101,7 @@ impl Seq {
         buf.extend_from_slice(codes);
         buf.push(4);
         buf.extend_from_slice(tail);
-        Seq { buf, len: codes.len() as i32, past: Default::default(), #[cfg(test)] pasts: Default::default() }
+        Seq { buf, len: codes.len() as i64, past: Default::default(), #[cfg(test)] pasts: Default::default() }
     }
 
     /// Its memory, for [`Seq::from_fn_in`].
@@ -131,13 +130,14 @@ impl Seq {
         self.pasts.set(self.pasts.get() + 1);
     }
 
-    pub(crate) fn len(&self) -> i32 {
+    pub(crate) fn len(&self) -> i64 {
         self.len
     }
 
     /// Base `i`, or 4 at `-1` and at the length, then the tail.
     #[inline]
-    fn at(&self, i: i32) -> u8 {
+    fn at(&self, i: impl Into<i64>) -> u8 {
+        let i = i.into();
         match self.buf.get((i + 1) as usize) {
             Some(&c) => c,
             None => {
@@ -153,7 +153,8 @@ impl Seq {
     /// closing 4. The waves' inner loops read with [`base`] and call this
     /// only when they find a 4.
     #[inline]
-    fn note_four(&self, i: i32) {
+    fn note_four(&self, i: impl Into<i64>) {
+        let i = i.into();
         if (i + 1) as usize >= self.buf.len() && i > self.len {
             self.went_past();
         }
@@ -173,8 +174,8 @@ impl Seq {
 /// Base `i` of a [`Seq`]'s buffer `buf`, as [`Seq::at`] but without noting
 /// reads past it ([`Seq::note_four`] does, when this gives 4).
 #[inline(always)]
-fn base(buf: &[u8], i: i32) -> u8 {
-    match buf.get((i + 1) as usize) {
+fn base(buf: &[u8], i: impl Into<i64>) -> u8 {
+    match buf.get((i.into() + 1) as usize) {
         Some(&c) => c,
         None => 4,
     }
@@ -184,143 +185,29 @@ fn base(buf: &[u8], i: i32) -> u8 {
 /// differences, and per 100 bases of A (from multiples of 100, or of
 /// `alen % 100` on the reverse strand) the differences and B bases, as
 /// pairs (`trace`).
+/// Positions are 64-bit (`P`, a wave's own coordinates inside it).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Path {
-    pub abpos: i32,
-    pub aepos: i32,
-    pub bbpos: i32,
-    pub bepos: i32,
-    pub diffs: i32,
+pub(crate) struct Path<P = i64> {
+    pub abpos: P,
+    pub aepos: P,
+    pub bbpos: P,
+    pub bepos: P,
+    pub diffs: P,
     pub trace: Vec<u16>,
 }
 
-impl Path {
+impl<P: Copy> Path<P> {
     /// Its end points and differences, without the trace.
-    pub(crate) fn clone_ends(&self) -> Path {
+    pub(crate) fn clone_ends(&self) -> Path<P> {
         Path { abpos: self.abpos, aepos: self.aepos, bbpos: self.bbpos, bepos: self.bepos, diffs: self.diffs, trace: Vec::new() }
     }
 }
 
-/// A trace point (`Pebble`): the previous one in its chain, its diagonal,
-/// the differences when it was passed, and its A position.
-#[derive(Clone, Copy, Debug)]
-struct Pebble {
-    ptr: i32,
-    diag: i32,
-    diff: i32,
-    mark: i32,
-}
-
-/// The diagonals of a wave by diagonal number, in align.c's arrays: each
-/// one's furthest point (`V`), its last 60 columns (`T`; their matches,
-/// `M`, are counted from it: [`PATH_M`]), its chain of trace points (`HA`)
-/// and its next trace point on A (`NA`).
-#[derive(Default)]
-struct Band {
-    base: i32,
-    v: Vec<i32>,
-    ha: Vec<i32>,
-    na: Vec<i32>,
-    t: Vec<u64>,
-}
-
-/// Diagonals the band keeps beyond a wave's top sentinel, so that the AVX2
-/// loop reads whole vectors (both loops ask for them, so that the band
-/// grows the same way whichever runs).
-const MARGIN: i32 = 8;
-
-/// `old` (from diagonal `old_base`) in `len` places from `base`, 0 where it
-/// had nothing.
-fn moved<T: Copy + Default>(old: &[T], old_base: i32, base: i32, len: usize) -> Vec<T> {
-    let mut d = vec![T::default(); len];
-    let (from, to) = (old_base.max(base), (old_base + old.len() as i32).min(base + len as i32));
-    if from < to {
-        d[(from - base) as usize..(to - base) as usize].copy_from_slice(&old[(from - old_base) as usize..(to - old_base) as usize]);
-    }
-    d
-}
-
-impl Band {
-    /// Makes diagonals `lo..=hi` addressable, keeping what is there.
-    fn ensure(&mut self, lo: i32, hi: i32) {
-        let n = self.v.len();
-        if lo >= self.base && hi < self.base + n as i32 {
-            return;
-        }
-        let want = (hi - lo + 1) as usize;
-        // re-centre in place if it fits in half, else grow
-        let len = if 2 * want <= n { n } else { (2 * want).max(2 * n).max(1024) };
-        let base = lo - ((len - want) / 2) as i32;
-        if len > n && n > 0 {
-            census(Branch::BandGrown);
-        }
-        self.v = moved(&self.v, self.base, base, len);
-        self.ha = moved(&self.ha, self.base, base, len);
-        self.na = moved(&self.na, self.base, base, len);
-        self.t = moved(&self.t, self.base, base, len);
-        self.base = base;
-    }
-
-    /// Diagonal `k`'s place.
-    #[inline]
-    fn ix(&self, k: i32) -> usize {
-        (k - self.base) as usize
-    }
-
-    /// Diagonal `k`'s furthest point.
-    #[inline]
-    fn v(&self, k: i32) -> i32 {
-        self.v[self.ix(k)]
-    }
-
-    #[inline]
-    fn set_v(&mut self, k: i32, v: i32) {
-        let i = self.ix(k);
-        self.v[i] = v;
-    }
-
-    /// A diagonal of the first wave, with an empty history.
-    fn start(&mut self, k: i32, v: i32, ha: i32, na: i32) {
-        let i = self.ix(k);
-        (self.v[i], self.t[i], self.ha[i], self.na[i]) = (v, PATH_INT, ha, na);
-    }
-
-    /// Diagonal `k` added to the band: its next trace point its neighbour
-    /// `from`'s, and no point yet (`v`).
-    fn add(&mut self, k: i32, from: i32, v: i32) {
-        let (i, j) = (self.ix(k), self.ix(from));
-        self.na[i] = self.na[j];
-        self.v[i] = v;
-    }
-}
-
-/// The next wave, before it goes into the band (the scalar loop's; the
-/// AVX2 loop writes the band in place).
-#[derive(Default)]
-struct Lanes {
-    v: Vec<i32>,
-    ha: Vec<i32>,
-    na: Vec<i32>,
-    t: Vec<u64>,
-}
-
-impl Lanes {
-    /// Room for `n` diagonals.
-    fn room(&mut self, n: usize) {
-        if self.v.len() < n {
-            self.v.resize(n, 0);
-            self.ha.resize(n, 0);
-            self.na.resize(n, 0);
-            self.t.resize(n, 0);
-        }
-    }
-
-    /// Its diagonals `1..top` into the band's from place `i0 + 1`.
-    fn store(&self, band: &mut Band, i0: usize, top: usize) {
-        band.v[i0 + 1..i0 + top].copy_from_slice(&self.v[1..top]);
-        band.ha[i0 + 1..i0 + top].copy_from_slice(&self.ha[1..top]);
-        band.na[i0 + 1..i0 + top].copy_from_slice(&self.na[1..top]);
-        band.t[i0 + 1..i0 + top].copy_from_slice(&self.t[1..top]);
+impl<P: Into<i64>> Path<P> {
+    /// In 64 bits.
+    fn widen(self) -> Path {
+        let Path { abpos, aepos, bbpos, bepos, diffs, trace } = self;
+        Path { abpos: abpos.into(), aepos: aepos.into(), bbpos: bbpos.into(), bepos: bepos.into(), diffs: diffs.into(), trace }
     }
 }
 
@@ -338,38 +225,14 @@ impl Way for Reverse {
     const FORWARD: bool = false;
 }
 
-/// Working storage, kept between alignments (`Work_Data`).
-#[derive(Default)]
-pub(crate) struct Work {
-    band: Band,
-    cells: Vec<Pebble>,
-    lanes: Lanes,
-}
-
-/// What a wave carries from diagonal to diagonal in align.c's order: the
-/// best point so far, the last that held enough matches (`lasta`) and the
-/// last trim point, whether to go on, and the ends of A and B reached.
-struct Run {
-    besta: i32,
-    besty: i32,
-    lasta: i32,
-    trima: i32,
-    trimy: i32,
-    trimd: i32,
-    trimha: i32,
-    more: bool,
-    aclip: i32,
-    bclip: i32,
-}
-
 #[cfg(test)]
 thread_local! {
     /// Set, this thread's waves take the scalar loop.
     pub(crate) static SCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the waves run eight diagonals at a time ([`avx2`]): where the
-/// CPU has AVX2 and popcnt, unless `MMAT_SCALAR` is set.
+/// Whether the 32-bit waves run eight diagonals at a time (`avx2`): where
+/// the CPU has AVX2 and popcnt, unless `MMAT_SCALAR` is set.
 fn simd() -> bool {
     #[cfg(test)]
     if SCALAR.with(|s| s.get()) {
@@ -394,139 +257,95 @@ fn simd() -> bool {
     false
 }
 
-impl Work {
-    /// One wave over diagonals `low..=hgh`, the sentinels at `low - 1` and
-    /// `hgh + 1` set, as align.c's loop runs it; `run` carries what that
-    /// loop carries from diagonal to diagonal.
+/// The waves in 32 bits, as FastGA's, eight diagonals at a time where the
+/// CPU has AVX2.
+pub(crate) mod narrow {
+    use super::*;
+    type C = i32;
+    include!("wave/core.rs");
+
+    /// A wave by the AVX2 loop, where [`simd`] finds it; whether it ran.
     #[allow(clippy::too_many_arguments)]
-    fn wave<W: Way>(&mut self, spec: &Spec, a: &Seq, b: &Seq, low: i32, hgh: i32, dif: i32, run: &mut Run) {
+    #[inline(always)]
+    fn fast<W: Way>(_w: &mut Work, _spec: &Spec, _a: &Seq, _b: &Seq, _low: C, _hgh: C, _dif: C, _run: &mut Run) -> bool {
+        #[cfg(target_arch = "x86_64")]
         if simd() {
             // SAFETY: simd() found AVX2 and popcnt
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                avx2::wave::<W>(self, spec, a, b, low, hgh, dif, run)
-            };
-        } else {
-            scalar::<W>(self, spec, a, b, low, hgh, dif, run);
+            unsafe { super::avx2::wave::<W>(_w, _spec, _a, _b, _low, _hgh, _dif, _run) };
+            return true;
         }
-    }
-
-    fn cell(&mut self, ptr: i32, diag: i32, diff: i32, mark: i32) -> i32 {
-        push_cell(&mut self.cells, ptr, diag, diff, mark)
-    }
-
-    /// Turns the chain ending at `h` around, returning its first cell.
-    fn reverse_chain(&mut self, mut h: i32) -> i32 {
-        let mut a = -1;
-        while h >= 0 {
-            let b = self.cells[h as usize].ptr;
-            self.cells[h as usize].ptr = a;
-            a = h;
-            h = b;
-        }
-        a
+        false
     }
 }
 
-/// A trace point added to `cells`, and its index.
-#[inline]
-fn push_cell(cells: &mut Vec<Pebble>, ptr: i32, diag: i32, diff: i32, mark: i32) -> i32 {
-    cells.push(Pebble { ptr, diag, diff, mark });
-    cells.len() as i32 - 1
+/// The waves in 64 bits, one diagonal at a time.
+pub(crate) mod wide {
+    use super::*;
+    type C = i64;
+    include!("wave/core.rs");
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn fast<W: Way>(_: &mut Work, _: &Spec, _: &Seq, _: &Seq, _: C, _: C, _: C, _: &mut Run) -> bool {
+        false
+    }
 }
 
-/// One wave over diagonals `low..=hgh` a diagonal at a time, as align.c
-/// runs it: each from the previous wave's points (the band's), the new ones
-/// into `lanes`, then the band.
+/// Working storage for the waves of either width, kept between alignments
+/// (`Work_Data`).
+#[derive(Default)]
+pub(crate) struct Work {
+    narrow: narrow::Work,
+    wide: wide::Work,
+}
+
+/// The longest two buffers (with their 4s and tails) whose anti-diagonals
+/// the 32-bit waves hold: a wave reads no further than a buffer's end, and
+/// the room above is for the bands' sentinels and the borders.
+const NARROW: i64 = i32::MAX as i64 - (1 << 20);
+
+#[cfg(test)]
+thread_local! {
+    /// Set, this thread's waves are the 64-bit ones.
+    pub(crate) static WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `a` and `b` take the 64-bit waves: when their buffers are too
+/// long for the 32-bit ones, or `MMAT_WIDE` is set.
+fn wide_for(a: &Seq, b: &Seq) -> bool {
+    #[cfg(test)]
+    if WIDE.with(|w| w.get()) {
+        return true;
+    }
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    (a.buf.len() + b.buf.len()) as i64 > NARROW || *FORCED.get_or_init(|| std::env::var_os("MMAT_WIDE").is_some())
+}
+
+/// `Local_Alignment`: the alignment through diagonals `low..=hgh` on
+/// anti-diagonal `anti`, kept on or above diagonal `low - lbord` and on or
+/// below `hgh + hbord` where those are not negative. On the reverse strand
+/// (`acomp`), `a` is A complemented, and the path comes back in A's forward
+/// coordinates with its trace pairs reversed. By the 32-bit waves where the
+/// two fit, else the 64-bit ones (FG-16).
 #[allow(clippy::too_many_arguments)]
-fn scalar<W: Way>(w: &mut Work, spec: &Spec, a: &Seq, b: &Seq, low: i32, hgh: i32, dif: i32, run: &mut Run) {
-    let ts = TRACE_SPACE;
-    let Work { band, cells, lanes } = w;
-    // diagonals low - 1 ..= hgh + 1, as [0..=top]
-    let i0 = band.ix(low - 1);
-    let top = (hgh - low + 2) as usize;
-    lanes.room(top + 1);
-    let (v, h, t, nas) = (&band.v[i0..=i0 + top], &band.ha[i0..=i0 + top], &band.t[i0..=i0 + top], &band.na[i0..=i0 + top]);
-    let (ov, oh, ot, ona) = (&mut lanes.v[..=top], &mut lanes.ha[..=top], &mut lanes.t[..=top], &mut lanes.na[..=top]);
-    let (abuf, bbuf) = (&a.buf[..], &b.buf[..]);
-    for n in 1..top {
-        let j = if W::FORWARD { top - n } else { n };
-        let k = low - 1 + j as i32;
-        let (am, ac, ap) = (v[j - 1], v[j], v[j + 1]);
-        // the point it goes on from: its own, or a neighbour's
-        let (c, bv, mut ha) = if W::FORWARD {
-            if ac < am {
-                if am < ap { (ap + 1, t[j + 1], h[j + 1]) } else { (am + 1, t[j - 1], h[j - 1]) }
-            } else if ac < ap {
-                (ap + 1, t[j + 1], h[j + 1])
-            } else {
-                (ac + 2, t[j], h[j])
-            }
-        } else if ac > ap {
-            if ap > am { (am - 1, t[j - 1], h[j - 1]) } else { (ap - 1, t[j + 1], h[j + 1]) }
-        } else if ac > am {
-            (am - 1, t[j - 1], h[j - 1])
-        } else {
-            (ac - 2, t[j], h[j])
-        };
-        let mut bv = bv << 1;
-
-        let mut y = (c - k) >> 1;
-        loop {
-            let yb = if W::FORWARD { y } else { y - 1 };
-            let c = base(bbuf, yb);
-            if c == 4 {
-                b.note_four(yb);
-                run.more = false;
-                if W::FORWARD && run.bclip < k || !W::FORWARD && run.bclip > k {
-                    run.bclip = k;
-                }
-                break;
-            }
-            let e = base(abuf, yb + k);
-            if c != e {
-                if e == 4 {
-                    a.note_four(yb + k);
-                    run.more = false;
-                    run.aclip = k;
-                }
-                break;
-            }
-            y += if W::FORWARD { 1 } else { -1 };
-            bv = (bv << 1) | 1;
-        }
-        let c = (y << 1) + k;
-
-        let mut na = nas[j];
-        if W::FORWARD {
-            while y + k >= na {
-                if cells[ha as usize].mark < na {
-                    ha = push_cell(cells, ha, k, dif, na);
-                }
-                na += ts;
-            }
-        } else {
-            while y + k <= na {
-                if cells[ha as usize].mark > na {
-                    ha = push_cell(cells, ha, k, dif, na);
-                }
-                na -= ts;
-            }
-        }
-
-        if if W::FORWARD { c > run.besta } else { c < run.besta } {
-            run.besta = c;
-            run.besty = y;
-            if (bv & PATH_M).count_ones() as i32 >= spec.ave_path {
-                run.lasta = c;
-                if trims(spec, bv) {
-                    (run.trima, run.trimy, run.trimd, run.trimha) = (c, y, dif, ha);
-                }
-            }
-        }
-        (ov[j], oh[j], ot[j], ona[j]) = (c, ha, bv, na);
+pub(crate) fn local_alignment(
+    w: &mut Work,
+    spec: &Spec,
+    a: &Seq,
+    b: &Seq,
+    acomp: bool,
+    low: i64,
+    hgh: i64,
+    anti: i64,
+    lbord: i64,
+    hbord: i64,
+) -> Path {
+    if wide_for(a, b) {
+        wide::local_alignment(&mut w.wide, spec, a, b, acomp, low, hgh, anti, lbord, hbord)
+    } else {
+        let n = |x: i64| x as i32;
+        narrow::local_alignment(&mut w.narrow, spec, a, b, acomp, n(low), n(hgh), n(anti), n(lbord), n(hbord)).widen()
     }
-    lanes.store(band, i0, top);
 }
 
 /// Branches the tests must see taken (counted in test builds only).
@@ -582,473 +401,6 @@ fn census(_b: Branch) {
 fn trims(spec: &Spec, b: u64) -> bool {
     spec.table[(b & TRIM_MASK) as usize] >= 0
         && spec.table[((b >> TRIM_LEN) & TRIM_MASK) as usize] as i32 + spec.score[(b & TRIM_MASK) as usize] as i32 >= 0
-}
-
-/// `forward_wave`: from diagonals `*mind..=maxd` on anti-diagonal `mida`
-/// to the end of the alignment, which goes in `path` (`aepos`, `bepos`,
-/// `diffs` and the trace from the start); `*mind` becomes the diagonal the
-/// path starts on.
-#[allow(clippy::too_many_arguments)]
-fn forward(
-    w: &mut Work,
-    spec: &Spec,
-    a: &Seq,
-    b: &Seq,
-    path: &mut Path,
-    mind: &mut i32,
-    maxd: i32,
-    mida: i32,
-    minp: i32,
-    maxp: i32,
-    aoff: i32,
-) {
-    let ts = TRACE_SPACE;
-    let (mut hgh, mut low, mut dif) = (maxd, *mind, 0);
-    w.cells.clear();
-    w.band.ensure(low - 1, hgh + 1);
-
-    let mut more = true;
-    let (mut aclip, mut bclip) = (i32::MAX, -i32::MAX);
-    let (mut besta, mut trima, mut lasta) = (mida, mida, mida);
-    let (mut besty, mut trimy) = ((mida - hgh) >> 1, (mida - hgh) >> 1);
-    let (mut trimd, mut trimha) = (0, 0);
-
-    // the 0-wave from the mid-line
-    for k in (low..=hgh).rev() {
-        let mut y = (mida - k) >> 1;
-        let mut na = ((y + k + (ts - aoff)) / ts - 1) * ts + aoff;
-        let mut ha = w.cell(-1, k, 0, na);
-        na += ts;
-        loop {
-            let c = b.at(y);
-            if c == 4 {
-                more = false;
-                if bclip < k {
-                    bclip = k;
-                }
-                break;
-            }
-            let d = a.at(y + k);
-            if c != d {
-                if d == 4 {
-                    more = false;
-                    aclip = k;
-                }
-                break;
-            }
-            y += 1;
-        }
-        let c = (y << 1) + k;
-        while y + k >= na {
-            ha = w.cell(ha, k, 0, na);
-            na += ts;
-        }
-        if c > besta {
-            (besta, trima, lasta) = (c, c, c);
-            (besty, trimy) = (y, y);
-            trimha = ha;
-        }
-        w.band.start(k, c, ha, na);
-    }
-    if !more {
-        if besta - besty > a.len() {
-            census(Branch::PastEndOfA);
-        }
-        if b.at(besty) != 4 && a.at(besta - besty) != 4 {
-            more = true;
-            census(Branch::MoreAgain);
-        }
-        if hgh >= aclip {
-            hgh = aclip - 1;
-            census(Branch::ClipA);
-        }
-        if low <= bclip {
-            low = bclip + 1;
-            census(Branch::ClipB);
-        }
-        (aclip, bclip) = (i32::MAX, -i32::MAX);
-    }
-    if hgh < low && more {
-        // FG-23: align.c goes on from its sentinels, outside the matrix
-        census(Branch::EmptiedGoesOn);
-        more = false;
-    }
-
-    // successive waves until no furthest reaching points remain
-    while more && lasta >= besta - TRIM_MLAG {
-        low -= 1;
-        hgh += 1;
-        w.band.ensure(low - 1, hgh + 1 + MARGIN);
-        if low >= minp {
-            w.band.add(low, low + 1, -1);
-        } else {
-            low += 1;
-            census(Branch::Border);
-        }
-        if hgh <= maxp {
-            w.band.add(hgh, hgh - 1, -1);
-        } else {
-            hgh -= 1;
-            census(Branch::Border);
-        }
-        dif += 1;
-
-        w.band.set_v(hgh + 1, -1);
-        w.band.set_v(low - 1, -1);
-        let mut run = Run { besta, besty, lasta, trima, trimy, trimd, trimha, more, aclip, bclip };
-        w.wave::<Forward>(spec, a, b, low, hgh, dif, &mut run);
-        Run { besta, besty, lasta, trima, trimy, trimd, trimha, more, aclip, bclip } = run;
-
-        if !more {
-            if besta - besty > a.len() {
-                census(Branch::PastEndOfA);
-            }
-            if b.at(besty) != 4 && a.at(besta - besty) != 4 {
-                more = true;
-            census(Branch::MoreAgain);
-            }
-            if hgh >= aclip {
-                hgh = aclip - 1;
-            census(Branch::ClipA);
-            }
-            if low <= bclip {
-                low = bclip + 1;
-            census(Branch::ClipB);
-            }
-            (aclip, bclip) = (i32::MAX, -i32::MAX);
-        }
-
-        let n = besta - WAVE_LAG;
-        while hgh >= low {
-            if w.band.v(hgh) < n {
-                hgh -= 1;
-            } else {
-                while w.band.v(low) < n {
-                    low += 1;
-                }
-                break;
-            }
-        }
-        if hgh < low {
-            if more && lasta >= besta - TRIM_MLAG {
-                // FG-23: align.c goes on from its sentinels, outside the matrix
-                census(Branch::EmptiedGoesOn);
-                break;
-            }
-            census(Branch::Emptied);
-        }
-    }
-
-    // the trace, from the start
-    let trimx = trima - trimy;
-    let mut h = w.reverse_chain(trimha);
-    let mut k = w.cells[h as usize].diag;
-    *mind = k;
-    let mut b = (mida - k) / 2;
-    let mut e = 0;
-    let mut tr = Vec::new();
-    h = w.cells[h as usize].ptr;
-    while h >= 0 {
-        let p = w.cells[h as usize];
-        k = p.diag;
-        let a = p.mark - k;
-        tr.push((p.diff - e) as u16);
-        tr.push((a - b) as u16);
-        b = a;
-        e = p.diff;
-        h = p.ptr;
-    }
-    if b + k != trimx {
-        tr.push((trimd - e) as u16);
-        tr.push((trimy - b) as u16);
-    } else if b != trimy {
-        // align.c adds to the last pair; with none, it writes outside the trace
-        let l = tr.len();
-        census(if l >= 2 { Branch::EndOnPoint } else { Branch::EndOnPointNoPair });
-        if l >= 2 {
-            tr[l - 1] = tr[l - 1].wrapping_add((trimy - b) as u16);
-            tr[l - 2] = tr[l - 2].wrapping_add((trimd - e) as u16);
-        }
-    }
-    path.aepos = trimx;
-    path.bepos = trimy;
-    path.diffs = trimd;
-    path.trace = tr;
-}
-
-/// `reverse_wave`: from diagonals `mind..=maxd` on anti-diagonal `mida`
-/// back to the start of the alignment, which goes in `path` (`abpos`,
-/// `bbpos`, its differences added and its trace put in front).
-#[allow(clippy::too_many_arguments)]
-fn reverse(
-    w: &mut Work,
-    spec: &Spec,
-    a: &Seq,
-    b: &Seq,
-    path: &mut Path,
-    mind: i32,
-    maxd: i32,
-    mida: i32,
-    minp: i32,
-    maxp: i32,
-    aoff: i32,
-) {
-    // align.c reads both sequences one base back here (aseq - 1)
-    let ts = TRACE_SPACE;
-    let (mut hgh, mut low, mut dif) = (maxd, mind, 0);
-    w.cells.clear();
-    w.band.ensure(low - 1, hgh + 1);
-
-    let mut more = true;
-    let (mut aclip, mut bclip) = (-i32::MAX, i32::MAX);
-    let (mut besta, mut trima, mut lasta) = (mida, mida, mida);
-    let (mut besty, mut trimy) = ((mida - hgh) >> 1, (mida - hgh) >> 1);
-    let (mut trimd, mut trimha) = (0, 0);
-
-    for k in low..=hgh {
-        let mut y = (mida - k) >> 1;
-        let mut na = ((y + k + (ts - aoff) - 1) / ts - 1) * ts + aoff;
-        let mut ha = w.cell(-1, k, 0, y + k);
-        loop {
-            let c = b.at(y - 1);
-            if c == 4 {
-                more = false;
-                if bclip > k {
-                    bclip = k;
-                }
-                break;
-            }
-            let d = a.at(y + k - 1);
-            if c != d {
-                if d == 4 {
-                    more = false;
-                    aclip = k;
-                }
-                break;
-            }
-            y -= 1;
-        }
-        let c = (y << 1) + k;
-        while y + k <= na {
-            ha = w.cell(ha, k, 0, na);
-            na -= ts;
-        }
-        if c < besta {
-            (besta, trima, lasta) = (c, c, c);
-            (besty, trimy) = (y, y);
-            trimha = ha;
-        }
-        w.band.start(k, c, ha, na);
-    }
-    if !more {
-        if b.at(besty - 1) != 4 && a.at(besta - besty - 1) != 4 {
-            more = true;
-            census(Branch::MoreAgain);
-        }
-        if low <= aclip {
-            low = aclip + 1;
-            census(Branch::ClipA);
-        }
-        if hgh >= bclip {
-            hgh = bclip - 1;
-            census(Branch::ClipB);
-        }
-        (aclip, bclip) = (-i32::MAX, i32::MAX);
-    }
-    if hgh < low && more {
-        // FG-23, as in forward
-        census(Branch::EmptiedGoesOn);
-        more = false;
-    }
-
-    while more && lasta <= besta + TRIM_MLAG {
-        low -= 1;
-        hgh += 1;
-        w.band.ensure(low - 1, hgh + 1 + MARGIN);
-        if low >= minp {
-            w.band.add(low, low + 1, i32::MAX);
-        } else {
-            low += 1;
-            census(Branch::Border);
-        }
-        if hgh <= maxp {
-            w.band.add(hgh, hgh - 1, i32::MAX);
-        } else {
-            hgh -= 1;
-            census(Branch::Border);
-        }
-        dif += 1;
-
-        w.band.set_v(hgh + 1, i32::MAX);
-        w.band.set_v(low - 1, i32::MAX);
-        let mut run = Run { besta, besty, lasta, trima, trimy, trimd, trimha, more, aclip, bclip };
-        w.wave::<Reverse>(spec, a, b, low, hgh, dif, &mut run);
-        Run { besta, besty, lasta, trima, trimy, trimd, trimha, more, aclip, bclip } = run;
-
-        if !more {
-            if b.at(besty - 1) != 4 && a.at(besta - besty - 1) != 4 {
-                more = true;
-            census(Branch::MoreAgain);
-            }
-            if low <= aclip {
-                low = aclip + 1;
-            census(Branch::ClipA);
-            }
-            if hgh >= bclip {
-                hgh = bclip - 1;
-            census(Branch::ClipB);
-            }
-            (aclip, bclip) = (-i32::MAX, i32::MAX);
-        }
-
-        let n = besta + WAVE_LAG;
-        while hgh >= low {
-            if w.band.v(hgh) > n {
-                hgh -= 1;
-            } else {
-                while w.band.v(low) > n {
-                    low += 1;
-                }
-                break;
-            }
-        }
-        if hgh < low {
-            if more && lasta <= besta + TRIM_MLAG {
-                // FG-23, as in forward
-                census(Branch::EmptiedGoesOn);
-                break;
-            }
-            census(Branch::Emptied);
-        }
-    }
-
-    // the trace back to the start, put in front of the forward one
-    let trimx = trima - trimy;
-    let forward_len = path.trace.len();
-    let mut tr: VecDeque<u16> = std::mem::take(&mut path.trace).into();
-    let mut h = w.reverse_chain(trimha);
-    let mut k = w.cells[h as usize].diag;
-    let mut b = w.cells[h as usize].mark - k;
-    let mut e = 0;
-    if (b + k) % ts != aoff {
-        h = w.cells[h as usize].ptr;
-        let (a, d);
-        if h < 0 {
-            (a, d) = (trimy, trimd);
-        } else {
-            let p = w.cells[h as usize];
-            k = p.diag;
-            (a, d) = (p.mark - k, p.diff);
-        }
-        census(Branch::StartOffPoint);
-        if forward_len == 0 {
-            tr.push_front((b - a) as u16);
-            tr.push_front((d - e) as u16);
-        } else if tr.len() >= 2 {
-            tr[1] = tr[1].wrapping_add((b - a) as u16);
-            tr[0] = tr[0].wrapping_add((d - e) as u16);
-        }
-        b = a;
-        e = d;
-    }
-    if h >= 0 {
-        h = w.cells[h as usize].ptr;
-        while h >= 0 {
-            let p = w.cells[h as usize];
-            k = p.diag;
-            let a = p.mark - k;
-            tr.push_front((b - a) as u16);
-            tr.push_front((p.diff - e) as u16);
-            b = a;
-            e = p.diff;
-            h = p.ptr;
-        }
-        if b + k != trimx {
-            tr.push_front((b - trimy) as u16);
-            tr.push_front((trimd - e) as u16);
-        } else if b != trimy && tr.len() >= 2 {
-            census(Branch::StartOnPoint);
-            // as above: with no pair, align.c's write is outside the trace
-            tr[1] = tr[1].wrapping_add((b - trimy) as u16);
-            tr[0] = tr[0].wrapping_add((trimd - e) as u16);
-        }
-    }
-    path.abpos = trimx;
-    path.bbpos = trimy;
-    path.diffs += trimd;
-    path.trace = tr.into();
-}
-
-/// `Local_Alignment`: the alignment through diagonals `low..=hgh` on
-/// anti-diagonal `anti`, kept on or above diagonal `low - lbord` and on or
-/// below `hgh + hbord` where those are not negative. On the reverse strand
-/// (`acomp`), `a` is A complemented, and the path comes back in A's forward
-/// coordinates with its trace pairs reversed.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn local_alignment(
-    w: &mut Work,
-    spec: &Spec,
-    a: &Seq,
-    b: &Seq,
-    acomp: bool,
-    mut low: i32,
-    mut hgh: i32,
-    mut anti: i32,
-    lbord: i32,
-    hbord: i32,
-) -> Path {
-    while ((anti - hgh) >> 1) < 0 {
-        hgh -= 1;
-    }
-    let minp = if lbord < 0 { -i32::MAX } else { low - lbord };
-    let maxp = if hbord < 0 { i32::MAX } else { hgh + hbord };
-    let aoff = if acomp { a.len() % TRACE_SPACE } else { 0 };
-
-    let mut p = Path::default();
-    forward(w, spec, a, b, &mut p, &mut low, hgh, anti, minp, maxp, aoff);
-    let fshort = (p.aepos + p.bepos) - anti < DUB_TRIM;
-    reverse(w, spec, a, b, &mut p, low, low, anti, minp, maxp, aoff);
-    let rshort = anti - (p.abpos + p.bbpos) < DUB_TRIM;
-
-    if fshort {
-        if rshort {
-            census(Branch::BothShort);
-            p.abpos = (p.abpos + p.aepos) / 2;
-            p.aepos = p.abpos;
-            p.bbpos = (p.bbpos + p.bepos) / 2;
-            p.bepos = p.bbpos;
-            p.trace.clear();
-        } else {
-            census(Branch::ForwardAgain);
-            low = p.abpos - p.bbpos;
-            anti = p.abpos + p.bbpos;
-            p.trace.clear();
-            let maxd = low;
-            forward(w, spec, a, b, &mut p, &mut low, maxd, anti, minp, maxp, aoff);
-        }
-    } else if rshort {
-        census(Branch::ReverseAgain);
-        low = p.aepos - p.bepos;
-        anti = p.aepos + p.bepos;
-        p.trace.clear();
-        p.diffs = 0;
-        reverse(w, spec, a, b, &mut p, low, low, anti, minp, maxp, aoff);
-    }
-
-    if acomp {
-        let (alen, blen) = (a.len(), b.len());
-        let (ab, ae, bb, be) = (p.abpos, p.aepos, p.bbpos, p.bepos);
-        p.abpos = alen - ae;
-        p.bbpos = blen - be;
-        p.aepos = alen - ab;
-        p.bepos = blen - bb;
-        let n = p.trace.len() / 2;
-        for i in 0..n / 2 {
-            p.trace.swap(2 * i, 2 * (n - 1 - i));
-            p.trace.swap(2 * i + 1, 2 * (n - 1 - i) + 1);
-        }
-    }
-    p
 }
 
 #[cfg(test)]
@@ -1224,7 +576,7 @@ mod tests {
             }
             let s = &spec.as_ref().unwrap().1;
             let (a, b) = c.seqs();
-            let [low, hgh, anti, lbord, hbord] = c.args;
+            let [low, hgh, anti, lbord, hbord] = c.args.map(i64::from);
             let before = fg23_count();
             let t0 = std::time::Instant::now();
             let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1293,8 +645,18 @@ mod tests {
         assert!(r.cases >= 200, "{}", r.line());
     }
 
-    /// The AVX2 waves' answers are the scalar loop's (the path, and whether
-    /// a read went past either sequence's end) on seeded random cases:
+    /// align.c's cases through the 64-bit waves (FG-16).
+    #[test]
+    fn matches_fastga_wide() {
+        WIDE.with(|s| s.set(true));
+        let r = check(&data("fastga_wave.fa.gz"), &data("fastga_wave.tsv"), &HashSet::new());
+        WIDE.with(|s| s.set(false));
+        assert!(r.cases >= 200, "{}", r.line());
+    }
+
+    /// The AVX2 waves' answers are the scalar loop's, and the 64-bit waves'
+    /// (FG-16) both's (the path, whether a read went past either sequence's
+    /// end, and the branches taken) on seeded random cases:
     /// homologues at 0 to 40% substitutions and up to 6% indels with flanks,
     /// unrelated pairs, sequences of 1 to 60 bases, tubes up to 100
     /// diagonals either side of a true column or anywhere, starts at the
@@ -1303,15 +665,12 @@ mod tests {
     /// that share a stretch along a diagonal, or past the buffers.
     #[test]
     fn simd_matches_scalar() {
-        if !simd() {
-            return;
-        }
         use crate::genome::tests::Rng;
         let mut r = Rng::new(17);
         // each kernel's working storage, kept from case to case as a
         // thread keeps it: the bands must stay equal throughout, past the
         // waves too
-        let (mut wv, mut ws) = (Work::default(), Work::default());
+        let (mut wv, mut ws, mut ww) = (Work::default(), Work::default(), Work::default());
         let rand = |r: &mut Rng, n: usize| (0..n).map(|_| r.below(4) as u8).collect::<Vec<u8>>();
         let pick = |r: &mut Rng, xs: &[i32]| xs[r.below(xs.len() as u64) as usize];
         let (mut n, mut tried, mut pasts) = (0, 0, 0);
@@ -1422,19 +781,23 @@ mod tests {
             let sb = Seq::with_tail(&b, &tb);
             let freq = [0.2, 0.3, 0.3, 0.2];
             let spec = Spec::new(pick(&mut r, &[70, 80, 85]) as f64 / 100.0, freq);
-            let go = |w: &mut Work, scalar: bool| {
+            let go = |w: &mut Work, scalar: bool, wide: bool| {
                 SCALAR.with(|s| s.set(scalar));
+                WIDE.with(|s| s.set(wide));
                 sa.clear_past();
                 sb.clear_past();
                 CENSUS.with(|c| *c.borrow_mut() = [0; BRANCHES]);
-                let p = local_alignment(w, &spec, &sa, &sb, acomp, low, hgh, anti, lbord, hbord);
+                let p = local_alignment(w, &spec, &sa, &sb, acomp, low.into(), hgh.into(), anti.into(), lbord.into(), hbord.into());
                 SCALAR.with(|s| s.set(false));
+                WIDE.with(|s| s.set(false));
                 (p, sa.read_past(), sb.read_past(), sa.pasts.get(), sb.pasts.get(), CENSUS.with(|c| *c.borrow()))
             };
-            let (v, s) = (go(&mut wv, false), go(&mut ws, true));
+            let (v, s, wd) = (go(&mut wv, false, false), go(&mut ws, true, false), go(&mut ww, false, true));
             pasts += (v.1 || v.2) as usize;
-            assert_eq!(v, s, "case {n}: A {alen} B {blen} tube {low}..={hgh} on {anti}, borders {lbord} {hbord}, acomp {acomp}");
-            let (x, y) = (&wv.band, &ws.band);
+            let case = format!("case {n}: A {alen} B {blen} tube {low}..={hgh} on {anti}, borders {lbord} {hbord}, acomp {acomp}");
+            assert_eq!(v, s, "{case}");
+            assert_eq!(wd, s, "{case}: the 64-bit waves");
+            let (x, y) = (&wv.narrow.band, &ws.narrow.band);
             assert!(x.base == y.base && x.v == y.v && x.ha == y.ha && x.na == y.na && x.t == y.t, "case {n}: the bands differ");
             n += 1;
         }
@@ -1460,7 +823,7 @@ mod tests {
         CENSUS.with(|c| *c.borrow_mut() = [0; BRANCHES]);
         let s = Spec::new(c.corr, c.freq);
         let (a, b) = c.seqs();
-        let [low, hgh, anti, lbord, hbord] = c.args;
+        let [low, hgh, anti, lbord, hbord] = c.args.map(i64::from);
         let p = local_alignment(&mut Work::default(), &s, &a, &b, c.acomp, low, hgh, anti, lbord, hbord);
         (line(&c.name, &p), CENSUS.with(|c| *c.borrow()))
     }
