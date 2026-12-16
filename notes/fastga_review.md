@@ -160,15 +160,18 @@ same seeds and number of lines. 1.5.2 also refuses -T above an index's contig co
   and a 4 only after a contig exactly one base longer. In the 264,200 fuzz cases of jobs 106458
   and 106459 the best point's A position was past A's end 242 times (align.c reads it there
   unless B's base is a 4).
-- mmat now: `src/align/wave.rs` keeps a base (0) after A's closing 4, so it decides as FastGA
-  nearly always does. On the FG-22 case FastGA gives the same answer with a base or a 4 there;
-  where the read leads into FG-23, a 4 makes it stop and a base can make it read outside the
-  matrix, loop or crash (`fastga_wave.sh repro`).
-- Recommendation: start besty from the tube's top diagonal (`(mida-hgh+1)>>1` for odd parity),
-  or skip the check when nothing has moved.
-- Repro: `bash bench/fastga_wave.sh FASTGA_SRC repro` (case FG-22 of
+- FastGA 1.5 fixed it: its waves start the best point on A, `bestx = (mida+hgh)>>1`
+  (align.c:420, 944), on diagonal hgh or hgh-1, inside the tube, so the check reads A's last
+  base at most. FastGA 1.5.2 answers the FG-22 case as 1.2 did, with no sanitizer report.
+- mmat now: since 2026-12-16 (2a0b8d5) its waves start from 1.5's point in both modes. Until
+  then it kept 1.2's start with a base (0) after A's closing 4, which matched FastGA 1.2 but put
+  43, 77 and 111 calls one diagonal or anti-diagonal off FastGA 1.5.2's on rapae x napi, napi
+  with itself and the bats (no PAF line; test `starts_from_fastga_15s_best_point`).
+- Recommendation (to 1.2): start besty from the tube's top diagonal (`(mida-hgh+1)>>1` for odd
+  parity), or skip the check when nothing has moved. 1.5 did the former.
+- Repro: `bash bench/fastga_wave.sh FASTGA_SRC repro` with 1.2's source (case FG-22 of
   `tests/data/align/fastga_wave_fg.fa`: A of 33 bases, tube 15..17 on anti-diagonal 50, so A[34]
-  is read); test `align::wave::tests::fg22_reads_one_past_a`.
+  is read); test `align::wave::tests::fg22_reads_nothing_past_a`.
 
 ### FG-23 A wave with no diagonals left goes on from outside the matrix, and can run forever
 - Where: align.c:556-583 and 840-880 (forward_wave; reverse_wave alike): the clip after a wave
@@ -197,8 +200,10 @@ same seeds and number of lines. 1.5.2 also refuses -T above an index's contig co
   the port's. Of the 61 set apart, 43 were unrelated pairs and 14 sequences under 60 bases, only
   4 homologues, so it may be rare where FastGA aligns, from inside seed chains.
 - mmat now: ends a wave when no diagonal is left (counted as `EmptiedGoesOn` in the tests, which
-  set such cases apart). In all three cases that is FastGA's answer when FG-22's byte is a 4, and
-  in the first also its answer with a base there.
+  set such cases apart). In all three cases that is FastGA 1.2's answer when FG-22's byte is a
+  4, and in the first also its answer with a base there. With 1.5's start (mmat's since
+  2026-12-16) none of the three empties its band; FastGA 1.5.2 and mmat both stop at once, with
+  1.2's answers and no sanitizer report.
 - Recommendation: stop the wave (`if (low > hgh) break;`) after each clip.
 - Repro: as FG-22 (case FG-23: A of 24 bases complemented, tube -17..-16 on anti-diagonal 65;
   case FG-23-loop: A of 25 bases complemented, B of 59, tube 7..8 on anti-diagonal 43, which
