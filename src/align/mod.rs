@@ -41,7 +41,9 @@
 //! 6. **Duplicates.** Of the alignments of a contig pair and strand, those
 //!    with the same start or end as another, fused with another where both
 //!    pass the same point on a multiple of 100 bases of A, or boxed in by
-//!    another, are dropped.
+//!    another, are dropped. Then, unless [`AlignOptions::fastga`] names a
+//!    release to copy, those under `align_min` bases or with more than
+//!    `1 - i` differences per base go too (the documented cut-offs, FG-05).
 //! 7. **Paths**, for CIGARs, `cs:Z:` tags and PSL. Each alignment keeps its
 //!    trace (the differences and B's bases in each 100 bases of A, two bytes
 //!    each), from which its path through the bases is found again between the
@@ -51,6 +53,7 @@
 mod chain;
 mod contig;
 mod dedup;
+mod fixes;
 mod hits;
 mod index;
 mod mask;
@@ -81,14 +84,16 @@ pub use to_sam::align_sam;
 use crate::paf::{CigarTag, CsTag};
 use crate::{Cigar, Error, Genome, Result, Span, par};
 use chain::{ChainParams, Frame, Placed};
-use contig::{Contig, contigs};
+use contig::Contig;
 use index::{Packing, PartPositions, gixmake_ktot, scan_index, table};
+use fixes::Fixes;
 use mask::ContigMasks;
 use seeds::SelfRaw;
 use spec::Spec;
 use store::{Block, Store};
 
-/// Which FastGA release [`align`] matches.
+/// Which FastGA release [`align`] copies exactly
+/// ([`AlignOptions::fastga`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FastgaVersion {
@@ -101,7 +106,7 @@ pub enum FastgaVersion {
     /// optional soft-masking (`-M` and/or BED interval masks), and ALNtoPAF
     /// 1.5's truncated `dv:f:` and `cs:Z:` tags (`-pafs` / `-pafS`).
     V1_5_1,
-    /// FastGA 1.5.2 (the default): 1.5.1's seeds and alignments, with the
+    /// FastGA 1.5.2 (what mmat follows): 1.5.1's seeds and alignments, with the
     /// paths of `-pafx`, `-pafm`, `-pafs`, `-pafS` and `-psl` found as its
     /// `Gap_Improver` finds them (FG-25 and FG-26 fixed), so their `df:i:`
     /// equals the CIGAR's differences.
@@ -136,15 +141,18 @@ pub struct AlignOptions {
     pub chain_min: u32,
     /// A seed this many bases past a chain starts a new chain (`-s`).
     pub chain_break: u32,
-    /// Minimum alignment length setting (`-l`, at least 51; 100 by default).
-    /// As in FastGA (FG-05), local alignments of at least `align_min - 50`
-    /// bases on the first genome are kept (`align_min <= 50` is refused, as
+    /// Minimum alignment length (`-l`, at least 51; 100 by default): local
+    /// alignments of at least this many bases on the first genome are kept.
+    /// FastGA itself keeps them from `align_min - 50` (FG-05), as
+    /// [`fastga`](Self::fastga) set does (`align_min <= 50` is refused, as
     /// `align_min - 50 <= 0` accepts empty alignments and crashes FastGA).
     pub align_min: u32,
     /// Minimum alignment similarity (`-i`, in `0.55..1.0`; `None` for
     /// FastGA's default without `-i`, where `ALIGN_RATE = 0.3`). Sets
     /// FastGA's wave scoring for `1 - (1 - i)` and keeps local alignments
-    /// with up to `(1 - i) + 0.05` differences per base (FG-05). Even
+    /// with up to `1 - i` differences per base of the first genome (FastGA
+    /// itself, and [`fastga`](Self::fastga) set, keep up to
+    /// `(1 - i) + 0.05`: FG-05). Even
     /// `Some(0.7)` differs by 1 ULP from `None`, matching C FastGA's
     /// `1.0 - 0.7` vs `0.3`.
     pub identity: Option<f64>,
@@ -186,8 +194,10 @@ pub struct AlignOptions {
     /// External `.bed` (or `.bed.gz`) mask files for the second (target)
     /// genome.
     pub mask_b: Vec<PathBuf>,
-    /// Which FastGA release to match (`FastgaVersion::V1_5_2` by default).
-    pub fastga: FastgaVersion,
+    /// A FastGA release to copy exactly, bugs and all (`--fastga`); `None`,
+    /// the default, for FastGA 1.5.2 with the bugs mmat knows of fixed
+    /// (`notes/fastga_fixes.md`).
+    pub fastga: Option<FastgaVersion>,
     /// A folder to keep each genome's index in, and to find it in later
     /// runs (`--index-dir`; `None`, the default, for none). A genome's index
     /// found there is read rather than made again, which saves its scan and
@@ -204,6 +214,14 @@ pub struct AlignOptions {
     /// the instrumented FastGA of `bench/fastga_calls.sh` writes them
     /// (`MMAT_CALLS` in the environment names one for the command).
     pub(crate) calls: Option<PathBuf>,
+}
+
+impl AlignOptions {
+    /// The FastGA release whose index, seeds and output formats a run
+    /// follows: the one copied, or 1.5.2.
+    pub(crate) fn base(&self) -> FastgaVersion {
+        self.fastga.unwrap_or(FastgaVersion::V1_5_2)
+    }
 }
 
 impl Default for AlignOptions {
@@ -223,7 +241,7 @@ impl Default for AlignOptions {
             soft_mask: false,
             mask_a: Vec::new(),
             mask_b: Vec::new(),
-            fastga: FastgaVersion::V1_5_2,
+            fastga: None,
             index_dir: None,
             implicit_mask: [false; 2],
             calls: None,
@@ -356,7 +374,7 @@ impl Counts {
         if self.index_b.is_none() {
             seeds = seeds.replace("per genome position", "per G1 position");
         }
-        let (ia, ib) = match opts.fastga {
+        let (ia, ib) = match opts.base() {
             FastgaVersion::V1_2 => (
                 self.index_a.fastga_lines(),
                 self.index_b.map(|b| b.fastga_lines()).unwrap_or_default(),
@@ -439,13 +457,14 @@ impl Side {
         g: &Genome,
         threads: usize,
         ver: FastgaVersion,
+        fix: Fixes,
         implicit_mask: bool,
         mask_beds: &[PathBuf],
         limit: u64,
         dir: &std::path::Path,
         index_dir: Option<&std::path::Path>,
     ) -> Result<Side> {
-        let contigs = contigs(g);
+        let contigs = contig::contigs_split(g, fix.fg04);
         let pack = Packing::new(&contigs)
             .filter(|_| contigs.len() < 1 << 28 && contigs.iter().all(|c| c.len < 1 << 32))
             .ok_or_else(|| Error::Invalid("too many contigs (2^28), or one of 4 Gb or more".into()))?;
@@ -602,7 +621,9 @@ pub(crate) enum Out<'o> {
 
 /// The counts, and the alignments as `out` asks.
 pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out) -> Result<(Counts, Diag)> {
-    match opts.fastga {
+    let ver = opts.base();
+    let fix = Fixes::new(opts.fastga.is_some());
+    match ver {
         FastgaVersion::V1_2 if !(1..=255).contains(&opts.freq) => {
             return Err(Error::Invalid(format!("the seed frequency cutoff must be 1 to 255, not {}", opts.freq)));
         }
@@ -631,7 +652,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     }
     // FastGA 1.2 has neither soft masks nor ALNtoPAF's cs:Z: tags (its usage
     // lists -paf[mx], -psl and no -M or #), so there is nothing to match
-    if opts.fastga == FastgaVersion::V1_2 {
+    if ver == FastgaVersion::V1_2 {
         let masked = opts.soft_mask || opts.implicit_mask.contains(&true) || !opts.mask_a.is_empty() || !opts.mask_b.is_empty();
         if masked {
             return Err(Error::Invalid(
@@ -642,7 +663,6 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             return Err(Error::Invalid("cs:Z: tags (-pafs, -pafS) are FastGA 1.5's: FastGA 1.2 writes none".into()));
         }
     }
-    let ver = opts.fastga;
     let threads = par::resolve(opts.threads);
     let mut clock = Clock::new();
     let bases = a.total_len() + b.map_or(0, |b| b.total_len());
@@ -661,9 +681,9 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     if let Some(d) = index_dir {
         std::fs::create_dir_all(d).map_err(|e| Error::io(d, e))?;
     }
-    let sa = Side::new(a, threads, ver, imp_a, &opts.mask_a, share(a), &dir, index_dir)?;
+    let sa = Side::new(a, threads, ver, fix, imp_a, &opts.mask_a, share(a), &dir, index_dir)?;
     let sb = match b {
-        Some(b) => Some(Side::new(b, threads, ver, imp_b, &opts.mask_b, share(b), &dir, index_dir)?),
+        Some(b) => Some(Side::new(b, threads, ver, fix, imp_b, &opts.mask_b, share(b), &dir, index_dir)?),
         None => None,
     };
     let use_mask = opts.soft_mask || sa.masks.is_some() || sb.as_ref().is_some_and(|s| s.masks.is_some());
@@ -683,7 +703,12 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         None => None,
     };
     let other = sb.as_ref().unwrap_or(&sa);
-    let frame = Frame { a_max: sa.longest, b_max: other.longest, a: sa.pack, b: other.pack };
+    // the offsets that keep diagonals non-negative: FastGA's are the longest
+    // contigs, so where bands of 64 diagonals start moves with them (FG-06);
+    // a multiple of 64 starts them where a - b (or a + b on the reverse
+    // strand) is one, whatever the other contigs
+    let offset = |x: u64| if fix.fg06 { x.next_multiple_of(64) } else { x };
+    let frame = Frame { a_max: offset(sa.longest), b_max: offset(other.longest), a: sa.pack, b: other.pack };
 
     // seeds go to buckets by strand and by the groups of contigs they are
     // in, of each genome, so that no bucket is much more than its share
@@ -855,7 +880,8 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         if spent[3].is_zero() { String::new() } else { format!(", saving {:.1}", spent[3].as_secs_f64()) }
     ));
     if selfish {
-        n.seeds = raw.counts(threads);
+        // FastGA halves each thread's count of seeds counted twice (FG-02)
+        n.seeds = raw.counts(if fix.fg02 { 1 } else { threads });
     }
     n.index_a.ktot = gixmake_ktot(&ca, threads);
     if let (Some(ib), Some(cb)) = (&mut n.index_b, &cb) {
@@ -877,10 +903,20 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         selfish,
         a_max,
         b_max,
+        a_off: frame.a_max as i64,
+        b_off: frame.b_max as i64,
         aln_min: i64::from(opts.align_min) - 50,
         aln_rate: align_rate + 0.05,
+        min_len: i64::from(opts.align_min),
+        max_rate: align_rate,
+        fix,
     };
-    let spec = Spec::new(1.0 - align_rate, spec::base_freq(a, &ca));
+    // FastGA scores by the first genome's base composition alone (FG-19)
+    let freq = match (b, &cb) {
+        (Some(b), Some(cb)) if fix.fg19 => spec::base_freq_both(a, &ca, b, cb),
+        _ => spec::base_freq(a, &ca),
+    };
+    let spec = Spec::new(1.0 - align_rate, freq);
     let (rank_a, rank_b) = (hits::ranks(g.ca), hits::ranks(g.cb));
     let calls_to = opts.calls.clone().or_else(|| std::env::var_os("MMAT_CALLS").map(PathBuf::from));
     let mut calls = match &calls_to {
@@ -1062,7 +1098,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     // left in; a stable sort keeps that
     par::sort_by_key(&mut found, threads, |x| (x.actg, x.abpos, x.bctg, x.comp));
     let cbs = cb.as_deref().unwrap_or(&ca);
-    let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists, opts.fastga == FastgaVersion::V1_5_2);
+    let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists, ver == FastgaVersion::V1_5_2);
     match out {
         Out::Counts => {}
         Out::Paf(out) if paths => {

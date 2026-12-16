@@ -1,4 +1,5 @@
-//! FastGA's contigs: the stretches of each sequence between Ns.
+//! FastGA's contigs: the stretches of each sequence between Ns (or, with
+//! FG-04 fixed, between any letters other than a, c, g and t).
 
 use crate::Genome;
 
@@ -17,7 +18,15 @@ pub(crate) struct Contig {
 
 /// The contigs of a genome, in order: sequence by sequence, left to right
 /// (FastGA's order in its genome database).
+#[cfg(test)]
 pub(crate) fn contigs(g: &Genome) -> Vec<Contig> {
+    contigs_split(g, false)
+}
+
+/// [`contigs`], split at every letter other than a, c, g and t if `all`
+/// (FG-04 fixed: FastGA reads R, Y and the rest as a, so they seed and
+/// match as a's), not at N alone.
+pub(crate) fn contigs_split(g: &Genome, all: bool) -> Vec<Contig> {
     let mut out = Vec::new();
     for s in 0..g.len() {
         let mut push = |start: u64, end: u64| {
@@ -26,7 +35,7 @@ pub(crate) fn contigs(g: &Genome) -> Vec<Contig> {
             }
         };
         let mut at = 0;
-        for r in g.runs(s).iter().filter(|r| r.letter == b'N') {
+        for r in g.runs(s).iter().filter(|r| all || r.letter == b'N') {
             push(at, r.start);
             at = r.end;
         }
@@ -45,5 +54,14 @@ mod tests {
         let c: Vec<_> = contigs(&g).iter().map(|c| (c.seq, c.start, c.len)).collect();
         // n splits as N does; R and Y stay inside a contig (read as a)
         assert_eq!(c, [(0, 2, 4), (0, 7, 6), (2, 0, 4)]);
+    }
+
+    /// FG-04 fixed: R, Y and other letters split contigs as N does.
+    #[test]
+    fn fg04_split_at_every_other_letter() {
+        let g = Genome::from_seqs([("a", "NNACGTnACRYGTN"), ("b", "NNNN"), ("c", "acgt"), ("d", "AwCGTkkA")]);
+        let c: Vec<_> = contigs_split(&g, true).iter().map(|c| (c.seq, c.start, c.len)).collect();
+        assert_eq!(c, [(0, 2, 4), (0, 7, 2), (0, 11, 2), (2, 0, 4), (3, 0, 1), (3, 2, 3), (3, 7, 1)]);
+        assert_eq!(contigs_split(&g, false), contigs(&g));
     }
 }

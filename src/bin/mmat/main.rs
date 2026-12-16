@@ -217,9 +217,10 @@ struct AlignArgs {
     /// the target genome (may be repeated; unioned)
     #[arg(long = "mask-target", value_name = "BED")]
     mask_target: Vec<PathBuf>,
-    /// FastGA release to match: 1.5.2 (or 1.5), 1.5.1 or 1.2
-    #[arg(long, default_value = "1.5", value_name = "VER", value_parser = parse_fastga_version)]
-    fastga: FastgaVersion,
+    /// Copy this FastGA release exactly, bugs and all: 1.5.2 (or 1.5), 1.5.1
+    /// or 1.2 [default: FastGA 1.5.2 with the bugs mmat knows of fixed]
+    #[arg(long, value_name = "VER", value_parser = parse_fastga_version)]
+    fastga: Option<FastgaVersion>,
     /// Hold this much of the index and seeds in memory (e.g. 2G), and write
     /// the rest to temp files; peak memory is about the genomes plus 1.5
     /// times this [default: a quarter of a byte per base of the genomes, at

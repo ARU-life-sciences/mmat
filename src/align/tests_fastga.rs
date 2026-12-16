@@ -39,7 +39,7 @@ fn spilled_seeds_count_the_same() {
             threads: t,
             memory,
             temp_dir: Some(dir.clone()),
-            fastga: FastgaVersion::V1_2,
+            fastga: Some(FastgaVersion::V1_2),
             ..Default::default()
         };
         let (n, d) = run(&ga, Some(&gb), &opts, Out::Counts).unwrap();
@@ -108,7 +108,7 @@ fn calls_match_fastga() {
             let opts = AlignOptions {
                 threads: t,
                 calls: Some(log.clone()),
-                fastga: FastgaVersion::V1_2,
+                fastga: Some(FastgaVersion::V1_2),
                 ..Default::default()
             };
             let (_, d) = run(&ga, gb.as_ref(), &opts, Out::Counts).unwrap();

@@ -133,7 +133,17 @@ pub(crate) fn base_counts(g: &Genome, contigs: &[Contig]) -> [u64; 4] {
 /// The base frequencies FAtoGDB stores (a, c, g, t): each count over all
 /// of them, divided in f64 and kept as f32 (NaN with no bases, as FastGA's).
 pub(crate) fn base_freq(g: &Genome, contigs: &[Contig]) -> [f32; 4] {
-    let n = base_counts(g, contigs);
+    freq(base_counts(g, contigs))
+}
+
+/// The base frequencies of two genomes together, as [`base_freq`] gives
+/// them for one (FG-19 fixed: FastGA scores by the first genome's alone).
+pub(crate) fn base_freq_both(a: &Genome, ca: &[Contig], b: &Genome, cb: &[Contig]) -> [f32; 4] {
+    let (x, y) = (base_counts(a, ca), base_counts(b, cb));
+    freq([x[0] + y[0], x[1] + y[1], x[2] + y[2], x[3] + y[3]])
+}
+
+fn freq(n: [u64; 4]) -> [f32; 4] {
     let total = n.iter().sum::<u64>() as f64;
     n.map(|x| (x as f64 / total) as f32)
 }
@@ -261,5 +271,27 @@ mod tests {
             seqs.iter().map(|(_, s)| s.bytes().filter(|b| !matches!(b, b'N' | b'n')).count()).sum();
         assert_eq!(want.iter().sum::<u64>() as usize, letters);
         assert!(base_freq(&g, &[])[0].is_nan());
+    }
+
+    /// FG-19 fixed: two genomes are scored by their bases together, as one
+    /// genome holding both would be, whichever is first.
+    #[test]
+    fn fg19_both_genomes_base_frequencies() {
+        let mut r = crate::genome::tests::Rng::new(19);
+        let mut seq = |n: usize, gc: u64| -> String {
+            (0..n).map(|_| if r.below(100) < gc { b"GC"[r.below(2) as usize] } else { b"AT"[r.below(2) as usize] } as char).collect()
+        };
+        let (x, y) = (seq(5000, 30), seq(3000, 60));
+        let ga = Genome::from_seqs([("x", x.as_str())]);
+        let gb = Genome::from_seqs([("y", y.as_str())]);
+        let gab = Genome::from_seqs([("x", x.as_str()), ("y", y.as_str())]);
+        let (ca, cb, cab) = (contigs(&ga), contigs(&gb), contigs(&gab));
+        let both = base_freq_both(&ga, &ca, &gb, &cb);
+        assert_eq!(both.map(f32::to_bits), base_freq(&gab, &cab).map(f32::to_bits));
+        assert_eq!(both.map(f32::to_bits), base_freq_both(&gb, &cb, &ga, &ca).map(f32::to_bits));
+        // A's alone and B's alone fall in different bias bins
+        let (sa, sb, s) = (Spec::new(0.7, base_freq(&ga, &ca)), Spec::new(0.7, base_freq(&gb, &cb)), Spec::new(0.7, both));
+        assert_ne!(sa.ave_path, sb.ave_path, "{both:?}");
+        assert!(s.ave_path == sa.ave_path || s.ave_path == sb.ave_path || (s.ave_path - sa.ave_path).signum() != (s.ave_path - sb.ave_path).signum());
     }
 }

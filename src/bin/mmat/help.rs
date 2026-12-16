@@ -149,7 +149,8 @@ input), less two FastGA bugs: a union of three or more masks on a contig loses s
 interval running into an N gap is not masked past it. -S seeds adaptamers in both directions
 between two genomes, -l (>= 51) keeps local alignments from l - 50 bases, and -i in [0.55, 1.0) sets
 wave scoring and keeps up to (1 - i) + 0.05 differences per base, matching FastGA. The lines are
-FastGA 1.5.1's once sorted (or FastGA 1.2's with --fastga=1.2), in FastGA's order at one thread.
+FastGA 1.5.2's once sorted, less the FastGA bugs mmat fixes (notes/fastga_fixes.md); --fastga=1.5.2,
+--fastga=1.5.1 or --fastga=1.2 copies that release exactly. In FastGA's order at one thread.
 Messages start 'mmat:', exit status 1.
 
 Refused, with a one-line error: -1: (FastGA's .1aln), .1ano mask files (give .bed instead), -k,

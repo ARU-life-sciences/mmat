@@ -19,6 +19,13 @@
 //!
 //! Traces are FastGA's bytes (`Compress_TraceTo8`): values over 255 would
 //! wrap (FG-15).
+//!
+//! With the fixes ([`Fixes`]), of two with the same ends the one with fewer
+//! differences is kept (FG-09; the first found on a tie), an alignment
+//! dropped as boxed in goes no further (FG-10), and [`entwine`]
+//! interpolates a partial trace interval by its true length (FG-11).
+
+use super::fixes::Fixes;
 
 /// FastGA's trace spacing on A (`TSPACE`).
 const TSPACE: i32 = 100;
@@ -111,7 +118,7 @@ pub(crate) fn log_left(log: &mut Vec<u8>, (actg, bctg, comp): (u32, u32, bool), 
 
 /// The alignments that are left, in FastGA's order (by A start, ties in
 /// the order found).
-pub(crate) fn dedup(mut recs: Vec<Rec>, ev: &mut Events) -> Vec<Rec> {
+pub(crate) fn dedup(mut recs: Vec<Rec>, ev: &mut Events, fix: Fixes) -> Vec<Rec> {
     // stable, as glibc's qsort (a merge sort) is
     recs.sort_by_key(|r| r.abpos);
     let n = recs.len();
@@ -133,7 +140,7 @@ pub(crate) fn dedup(mut recs: Vec<Rec>, ev: &mut Events) -> Vec<Rec> {
                         ev.fg09 += 1;
                     }
                     // FastGA compares o's differences with w's end (FG-09)
-                    o.diffs < w.aepos
+                    if fix.fg09 { o.diffs <= w.diffs } else { o.diffs < w.aepos }
                 } else {
                     o.aepos > w.aepos
                 }
@@ -168,7 +175,7 @@ pub(crate) fn dedup(mut recs: Vec<Rec>, ev: &mut Events) -> Vec<Rec> {
             if o.bepos <= w.bbpos || o.bbpos >= w.bepos {
                 continue;
             }
-            let (dist, at) = entwine(o, w);
+            let (dist, at) = entwine(o, w, fix.fg11);
             if let Some(at) = at {
                 // fuse at the last trace point the two share
                 ev.fused += 1;
@@ -206,6 +213,9 @@ pub(crate) fn dedup(mut recs: Vec<Rec>, ev: &mut Events) -> Vec<Rec> {
                     }
                     // and o goes on (FG-10)
                     gone[j] = true;
+                    if fix.fg10 {
+                        break;
+                    }
                 }
             }
         }
@@ -220,8 +230,9 @@ pub(crate) fn dedup(mut recs: Vec<Rec>, ev: &mut Events) -> Vec<Rec> {
 /// closest signed distance (0 if they meet or cross), and the last trace
 /// point inside, if any, where they are at the same B position. The
 /// overlap's ends are interpolated from 100-base intervals even where an
-/// alignment's interval is shorter (FG-11).
-fn entwine(j: &Rec, k: &Rec) -> (i32, Option<i32>) {
+/// alignment's interval is shorter (FG-11), unless `fg11`: then from each
+/// interval's true ends.
+fn entwine(j: &Rec, k: &Rec, fg11: bool) -> (i32, Option<i32>) {
     let (jt, kt) = (&j.trace, &k.trace);
     // the indices stay inside both traces (FastGA would read the next
     // record's bytes); 0 rather than a panic if one ever does not
@@ -242,7 +253,15 @@ fn entwine(j: &Rec, k: &Rec) -> (i32, Option<i32>) {
         y2 += at(jt, i);
         i += 2;
     }
-    let yp = if ji == 1 {
+    // B's bases over part of an interval of r's from `s` to `e` on A: from
+    // its start to `x`
+    let part = |t: &[u8], i: i32, r: &Rec, s: i32, x: i32| {
+        let (s, e) = (s.max(r.abpos), (s + TSPACE).min(r.aepos));
+        if e > s { (at(t, i) * (x - s)) / (e - s) } else { 0 }
+    };
+    let yp = if fg11 {
+        y2 + part(jt, ji, j, ac, k.abpos)
+    } else if ji == 1 {
         y2 + (at(jt, ji) * (k.abpos - j.abpos)) / (ac + TSPACE - j.abpos)
     } else {
         y2 + (at(jt, ji) * (k.abpos - ac)) / TSPACE
@@ -270,7 +289,15 @@ fn entwine(j: &Rec, k: &Rec) -> (i32, Option<i32>) {
         ac += TSPACE;
     }
     ac -= TSPACE;
-    if ae == j.aepos {
+    if fg11 {
+        if ae == j.aepos {
+            y2 = j.bepos;
+            b2 += part(kt, ki, k, ac, ae);
+        } else {
+            b2 = k.bepos;
+            y2 += part(jt, ji, j, ac, ae);
+        }
+    } else if ae == j.aepos {
         y2 = j.bepos;
         b2 += if k.aepos >= ac {
             (at(kt, ki) * (ae - ac)) / TSPACE
@@ -305,10 +332,56 @@ mod tests {
         let a = rec(0, 150, 0, 150, 9, &[5, 100, 4, 50]);
         let b = rec(0, 150, 0, 150, 7, &[3, 100, 4, 50]);
         let mut ev = Events::default();
-        assert_eq!(dedup(vec![a.clone(), b.clone()], &mut ev), vec![a]);
+        assert_eq!(dedup(vec![a.clone(), b.clone()], &mut ev, Fixes::NONE), vec![a]);
         assert_eq!(ev, Events { same: 1, fg09: 1, ..Default::default() });
         let mut ev = Events::default();
-        assert_eq!(dedup(vec![b.clone(), rec(0, 150, 0, 150, 9, &[5, 100, 4, 50])], &mut ev), vec![b]);
+        assert_eq!(dedup(vec![b.clone(), rec(0, 150, 0, 150, 9, &[5, 100, 4, 50])], &mut ev, Fixes::NONE), vec![b]);
+    }
+
+    /// FG-09 fixed: of two alignments with the same ends the one with fewer
+    /// differences is kept, the first found on a tie.
+    #[test]
+    fn fg09_same_ends_keep_fewer_differences() {
+        let a = rec(0, 150, 0, 150, 9, &[5, 100, 4, 50]);
+        let b = rec(0, 150, 0, 150, 7, &[3, 100, 4, 50]);
+        let mut ev = Events::default();
+        assert_eq!(dedup(vec![a.clone(), b.clone()], &mut ev, Fixes::ALL), vec![b.clone()]);
+        assert_eq!(dedup(vec![b.clone(), a.clone()], &mut ev, Fixes::ALL), vec![b.clone()]);
+        let c = rec(0, 150, 0, 150, 7, &[4, 100, 3, 50]);
+        assert_eq!(dedup(vec![b.clone(), c.clone()], &mut ev, Fixes::ALL), vec![b.clone()]);
+        assert_eq!(dedup(vec![c.clone(), b], &mut ev, Fixes::ALL), vec![c]);
+    }
+
+    /// FG-10: o (A 95..300) lies within w (A 100..400) and goes; FastGA's o
+    /// then still boxes in x (A 101..290), which w does not (x starts 14
+    /// bases before w on B). Fixed, x stays.
+    #[test]
+    fn fg10_boxed_alignment_goes_no_further() {
+        let o = rec(95, 300, 990, 1195, 0, &[0, 5, 0, 100, 0, 100]);
+        let w = rec(100, 400, 1000, 1300, 0, &[0, 100, 0, 100, 0, 100]);
+        let x = rec(101, 290, 986, 1175, 0, &[0, 99, 0, 90]);
+        let mut ev = Events::default();
+        assert_eq!(dedup(vec![o.clone(), w.clone(), x.clone()], &mut ev, Fixes::NONE), vec![w.clone()]);
+        assert_eq!(ev, Events { boxed: 2, fg10: 1, ..Default::default() });
+        let mut ev = Events::default();
+        assert_eq!(dedup(vec![o, w.clone(), x.clone()], &mut ev, Fixes::ALL), vec![w, x]);
+        assert_eq!(ev, Events { boxed: 1, ..Default::default() });
+    }
+
+    /// FG-11: k (A 210..259) runs one base above j (A 0..250) on B, within
+    /// j's last, half-length interval. FastGA interpolates j's position at
+    /// k's start and k's at j's end as if the interval were 100 bases from
+    /// 200, finds them crossing and keeps both; by the intervals' true ends
+    /// they never meet, so k is boxed in and goes.
+    #[test]
+    fn fg11_partial_intervals_by_their_true_length() {
+        let j = rec(0, 250, 0, 250, 0, &[0, 100, 0, 100, 0, 50]);
+        let k = rec(210, 259, 211, 260, 0, &[0, 49]);
+        assert_eq!(entwine(&j, &k, false), (0, None));
+        assert_eq!(entwine(&j, &k, true), (1, None));
+        let mut ev = Events::default();
+        assert_eq!(dedup(vec![j.clone(), k.clone()], &mut ev, Fixes::NONE).len(), 2);
+        assert_eq!(dedup(vec![j.clone(), k], &mut ev, Fixes::ALL), vec![j]);
     }
 
     /// Two alignments at the same B position on a multiple of 100 of A are
@@ -322,7 +395,7 @@ mod tests {
         let o = rec(50, 350, 1000, 1300, 6, &[1, 50, 2, 100, 2, 100, 1, 50]);
         let w = rec(120, 480, 1070, 1440, 9, &[3, 80, 2, 110, 3, 100, 1, 80]);
         let mut ev = Events::default();
-        let left = dedup(vec![w, o], &mut ev);
+        let left = dedup(vec![w, o], &mut ev, Fixes::NONE);
         assert_eq!(ev, Events { fused: 1, ..Default::default() });
         assert_eq!(left, vec![rec(50, 480, 1000, 1440, 1 + 2 + 2 + 3 + 1, &[1, 50, 2, 100, 2, 110, 3, 100, 1, 80])]);
     }
@@ -379,7 +452,7 @@ mod tests {
             for (name, key, recs, want) in lists(&gz(file)) {
                 let before = recs.len();
                 let mut ev = Events::default();
-                let left = dedup(recs, &mut ev);
+                let left = dedup(recs, &mut ev, Fixes::NONE);
                 let mut got = Vec::new();
                 log_left(&mut got, key, before, &left, &ev);
                 assert_eq!(String::from_utf8(got).unwrap(), want, "{file} {name} {key:?}");

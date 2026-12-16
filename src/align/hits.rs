@@ -32,6 +32,7 @@
 use super::chain::{ChainParams, Hit, Placed, pair_chains};
 use super::contig::Contig;
 use super::dedup::{Events, Rec, dedup, log_left};
+use super::fixes::Fixes;
 use super::spec::Spec;
 use super::wave::{Path, Seq, Work, local_alignment};
 use crate::Genome;
@@ -117,10 +118,21 @@ pub(crate) struct Genomes<'g> {
     /// the longest contig of each (`AMXPOS`, `BMXPOS`)
     pub a_max: i64,
     pub b_max: i64,
+    /// the seeds' diagonal offsets ([`Frame`](super::chain::Frame)): the
+    /// longest contigs, or with FG-06 fixed those rounded up to multiples
+    /// of 64
+    pub a_off: i64,
+    pub b_off: i64,
     /// FastGA's effective local-alignment cut-offs (`ALIGN_MIN - 50` and
     /// `ALIGN_RATE + 0.05`, FG-05).
     pub aln_min: i64,
     pub aln_rate: f64,
+    /// the documented cut-offs (`-l` and `1 - i`), applied once duplicates
+    /// are gone when FG-05 is fixed
+    pub min_len: i64,
+    pub max_rate: f64,
+    /// the FastGA bugs fixed
+    pub fix: Fixes,
 }
 
 /// One thread's search state, as FastGA keeps it per thread and strand.
@@ -281,7 +293,14 @@ impl<'g> Searcher<'g> {
         let found = std::mem::take(&mut self.found);
         let nlas = found.len();
         let mut ev = Events::default();
-        let left = dedup(found, &mut ev);
+        let mut left = dedup(found, &mut ev, self.g.fix);
+        if self.g.fix.fg05 {
+            let (min_len, max_rate) = (self.g.min_len, self.g.max_rate);
+            left.retain(|r| {
+                let rlen = i64::from(r.aepos) - i64::from(r.abpos);
+                rlen >= min_len && max_rate * rlen as f64 >= f64::from(r.diffs)
+            });
+        }
         self.live += left.len() as u64;
         self.cover += left.iter().map(|r| (r.aepos - r.abpos) as u64).sum::<u64>();
         self.events.add(&ev);
@@ -320,14 +339,14 @@ impl<'g> Searcher<'g> {
         let (mut alow, mut ahgh) = (h.alow, h.ahgh);
         if comp {
             // diagonal a' - b and anti-diagonal a' + b on A complemented
-            let doffset = alen - (self.g.a_max + self.g.b_max);
+            let doffset = alen - (self.g.a_off + self.g.b_off);
             dgmin += doffset;
             dgmax += doffset;
-            alow += alen - self.g.a_max;
-            ahgh += alen - self.g.a_max;
+            alow += alen - self.g.a_off;
+            ahgh += alen - self.g.a_off;
         } else {
-            dgmin -= self.g.b_max;
-            dgmax -= self.g.b_max;
+            dgmin -= self.g.b_off;
+            dgmax -= self.g.b_off;
         }
         if let Some(log) = &mut self.log {
             let _ = writeln!(
