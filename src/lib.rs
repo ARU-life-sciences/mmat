@@ -19,13 +19,14 @@
 //!
 //! Both jobs work:
 //!
-//! - [`align::align`] writes FastGA 1.5.2's PAF (or 1.5.1's or 1.2's, as
-//!   [`align::FastgaVersion`] says), with or without CIGARs (`-pafx`, `-pafm`
+//! - [`align::align`] writes FastGA 1.5.2's PAF with FastGA's bugs fixed (or
+//!   exactly FastGA 1.5.2's, 1.5.1's or 1.2's, as
+//!   [`align::AlignOptions::fastga`] says), with or without CIGARs (`-pafx`, `-pafm`
 //!   or `-paf`, as [`align::AlignOptions::cigar`] says), `cs:Z:` tags (`-pafs`,
 //!   `-pafS`, [`align::AlignOptions::cs`]), and soft-masking from FASTA
 //!   lower-case stretches and/or standard `.bed` files,
-//!   and [`align::align_psl`] its PSL (`-psl`), the same lines as FastGA's
-//!   once sorted; [`align::align_each`] gives the same alignments as values,
+//!   and [`align::align_psl`] its PSL (`-psl`), copying a release the same
+//!   lines as FastGA's once sorted; [`align::align_each`] gives the same alignments as values,
 //!   [`align::align_sam`] (and `align::align_cram`) writes them as SAM (and
 //!   CRAM) records, and [`align::counts`] the counts FastGA's `-v` prints.
 //! - [`search::search`] finds what blastn finds with `-task dc-megablast`,

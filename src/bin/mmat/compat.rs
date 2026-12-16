@@ -10,7 +10,7 @@
 //! files, `-k`, and `-l` at or below 50 where FastGA fails) is refused in
 //! one line.
 //!
-//! Two deliberate differences, both where FastGA 1.5.1 drops masks it was
+//! Two deliberate differences, both where FastGA 1.5 drops masks it was
 //! given: on FASTA input FastGA builds its indexes without masks, so its `-M`
 //! and `#` change nothing there (FastGA.c:4771, 4815: GIXmake's `#` arguments
 //! go to the shell unquoted), while mmat masks as FastGA does through indexes

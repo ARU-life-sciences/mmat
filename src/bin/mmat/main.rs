@@ -52,7 +52,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum CompatCmd {
-    /// FastGA 1.5.1: align two genomes, or one with itself
+    /// FastGA 1.5.2: align two genomes, or one with itself
     #[command(name = "FastGA", disable_help_flag = true, after_help = help::COMPAT_AFTER)]
     Fastga(CompatArgs),
 }
@@ -191,13 +191,15 @@ struct AlignArgs {
     /// A seed this far past a chain starts a new one (FastGA -s)
     #[arg(short = 's', long, default_value_t = 1000, value_name = "BASES")]
     chain_break: u32,
-    /// Minimum alignment length setting, at least 51: as FastGA -l, local
-    /// alignments of at least BASES - 50 on the query are kept
+    /// Minimum alignment length, at least 51: alignments of at least BASES
+    /// (the mean of their query and target spans) are kept (FastGA -l, which
+    /// keeps them from BASES - 50 on the query, as --fastga does)
     #[arg(short = 'l', long, default_value_t = 100, value_name = "BASES")]
     align_min: u32,
     /// Minimum alignment similarity in [0.55, 1.0): sets FastGA's wave
-    /// scoring and keeps local alignments up to (1 - FRAC) + 0.05
-    /// differences per base [default: 0.7] (FastGA -i)
+    /// scoring and keeps alignments with up to 1 - FRAC differences per
+    /// base [default: 0.7] (FastGA -i, which keeps up to (1 - FRAC) + 0.05
+    /// per query base, as --fastga does)
     #[arg(short = 'i', long, value_name = "FRAC")]
     identity: Option<f64>,
     /// Seed adaptamers from the target genome back to the query as well

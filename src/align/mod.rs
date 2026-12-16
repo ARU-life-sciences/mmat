@@ -1,5 +1,8 @@
 //! Genome alignment as [FastGA](https://github.com/thegenemyers/FASTGA)
-//! 1.5.2 (or 1.5.1 or 1.2, with [`FastgaVersion`]) makes it.
+//! 1.5.2 makes it, with the FastGA bugs mmat knows of fixed (`fixes`,
+//! `notes/fastga_fixes.md`), or exactly as FastGA 1.5.2, 1.5.1 or 1.2 makes
+//! it, bugs and all, with [`AlignOptions::fastga`]. Below, "fixed" is the
+//! default's way where it differs, with the finding's number.
 //!
 //! [`align`] writes FastGA's PAF, with or without CIGARs (`-pafx`, `-pafm`,
 //! `-paf`), and [`align_psl`] its PSL (`-psl`): the same lines once sorted
@@ -13,7 +16,7 @@
 //! beyond it in temp files, and sorts and merges a part at a time:
 //!
 //! 1. **Contigs.** Each sequence is split at every N; other letters that
-//!    are not a, c, g or t count as a.
+//!    are not a, c, g or t count as a (fixed: split there too, FG-04).
 //! 2. **Index.** The 40-mers that start or end at a (12,8) closed syncmer
 //!    (ordered by GIXmake 1.5's `TMap` table, or 1.2's hash), on each
 //!    strand, sorted. FastGA 1.5 keeps every sampled 40-mer in the index;
@@ -27,27 +30,39 @@
 //!    of positions is a seed (or, when soft-masking is on, every pair where
 //!    neither position's `pbg` covers the seed's length). With `-S`
 //!    (`symmetric`), the second genome's 40-mers are also matched back to
-//!    the first genome's forward 40-mers in the same way.
-//! 4. **Chains.** Seeds are put in bands of 64 diagonals and chained along
+//!    the first genome's forward 40-mers in the same way. A genome against
+//!    itself is seeded for both orders of each pair of positions (fixed:
+//!    once, the lower position as the first genome's, FG-07, FG-08, FG-14).
+//! 4. **Chains.** Seeds are put in bands of 64 diagonals (counted from
+//!    offsets set by each genome's longest contig; fixed: rounded up to a
+//!    multiple of 64, so the bands do not move with it, FG-06) and chained along
 //!    each pair of neighbouring bands, a chain ending where the next seed
 //!    starts 1,000 bases (`-s`) past it; a chain covering 85 bases (`-c`)
 //!    is a hit, where FastGA then looks for an alignment.
 //! 5. **Alignments.** Along each hit, a local alignment from every 128
 //!    anti-diagonals not yet passed (FastGA's waves, with its scoring for
-//!    the first genome's base composition and `-i`); those of `align_min - 50`
+//!    the first genome's base composition (fixed: both genomes', FG-19) and
+//!    `-i`; fixed: each tube clipped to both contigs, and nothing read past
+//!    a contig's end, FG-22, FG-24; in 64 bits for contigs too long for 32,
+//!    FG-16, in every mode); those of `align_min - 50`
 //!    bases or more (50 by default for `-l 100`) with at most `(1 - i) + 0.05`
 //!    differences per base (0.35 by default) are kept (FastGA's real
 //!    cut-offs, FG-05).
 //! 6. **Duplicates.** Of the alignments of a contig pair and strand, those
 //!    with the same start or end as another, fused with another where both
 //!    pass the same point on a multiple of 100 bases of A, or boxed in by
-//!    another, are dropped. Then, unless [`AlignOptions::fastga`] names a
+//!    another, are dropped (fixed: of two with the same ends, the one with
+//!    fewer differences is kept, a boxed-in one goes no further, and fusion
+//!    interpolates by the true interval, FG-09, FG-10, FG-11). Then, unless
+//!    [`AlignOptions::fastga`] names a
 //!    release to copy, those under `align_min` bases or with more than
 //!    `1 - i` differences per base go too (the documented cut-offs, on the
 //!    mean of the two spans, FG-05).
+//!    A genome against itself (fixed) has each alignment written with its
+//!    mirror image, the two intervals swapped (FG-14).
 //! 7. **Paths**, for CIGARs, `cs:Z:` tags and PSL. Each alignment keeps its
-//!    trace (the differences and B's bases in each 100 bases of A, two bytes
-//!    each), from which its path through the bases is found again between the
+//!    trace (the differences and B's bases in each 100 bases of A, a byte
+//!    each as FastGA keeps them; fixed: 16 bits, FG-15), from which its path through the bases is found again between the
 //!    trace points and improved where gaps can move, as FastGA's ALNtoPAF
 //!    and ALNtoPSL find it.
 

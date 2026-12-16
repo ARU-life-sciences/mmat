@@ -30,6 +30,13 @@ Inputs are FASTA, FASTQ or GenBank/EMBL, plain, gzip, BGZF or zstd (detected fro
 Errors go to stderr as one line starting 'mmat: ', with exit status 1 (2 for a bad command line).";
 
 pub const ALIGN_AFTER: &str = "\
+The alignments are FastGA 1.5.2's with the FastGA bugs mmat knows of fixed (notes/fastga_fixes.md
+in the source): seeds, chains and tubes that do not depend on the longest contig or the thread
+count, duplicates removed as meant, the -l and -i cut-offs as documented (on the mean of the query
+and target spans), contigs over 1 Gb aligned without overflow, and a genome against itself searched
+once per pair of positions, each alignment written with its mirror image (the query's and target's
+intervals swapped). --fastga 1.5.2, 1.5.1 or 1.2 copies that FastGA release exactly, bugs and all.
+
 Output (-F): FastGA's lines, or for sam and cram records of the same alignments, in FastGA's order
 at one thread at any -t (by the query's contig, then start, the target's contig and strand). Writes
 nothing if there are no alignments (FastGA fails; SAM and CRAM: the header alone).
@@ -132,7 +139,7 @@ Examples:
   mmat place --format cram -o placed.cram pieces.fa genome.fa";
 
 pub const COMPAT_AFTER: &str = "\
-FastGA 1.5.1's command line (with .bed files after '#' in place of FastGA's .1ano):
+FastGA 1.5.2's command line (with .bed files after '#' in place of FastGA's .1ano):
   mmat compat FastGA [-vMS] [-L:<log>] [-T<int(8)>] [-P<dir($TMPDIR)>] [-paf[mxsS]*|-psl]
                      [-f<int(10)>] [-c<int(85)>] [-s<int(1000)>] [-l<int(100)>] [-i<float(.7)>]
                      <source1> (#[<mask>[.bed]])* [<source2> (#[<mask>[.bed]])*]
@@ -147,10 +154,11 @@ masks are unioned. Quote '#' arguments in a shell, where a word starting # begin
 are FastGA's through indexes made with GIXmake -T1 '#MASK' (FastGA itself ignores -M and # on FASTA
 input), less two FastGA bugs: a union of three or more masks on a contig loses some, and a BED
 interval running into an N gap is not masked past it. -S seeds adaptamers in both directions
-between two genomes, -l (>= 51) keeps local alignments from l - 50 bases, and -i in [0.55, 1.0) sets
-wave scoring and keeps up to (1 - i) + 0.05 differences per base, matching FastGA. The lines are
-FastGA 1.5.2's once sorted, less the FastGA bugs mmat fixes (notes/fastga_fixes.md); --fastga=1.5.2,
---fastga=1.5.1 or --fastga=1.2 copies that release exactly. In FastGA's order at one thread.
+between two genomes, -l (>= 51) keeps alignments of l bases or more, and -i in [0.55, 1.0) sets wave
+scoring and keeps up to 1 - i differences per base (both on the mean of the two spans; FastGA keeps
+them from l - 50 query bases and up to (1 - i) + 0.05). The lines are FastGA 1.5.2's once sorted,
+less the FastGA bugs mmat fixes (mmat align --help); --fastga=1.5.2, --fastga=1.5.1 or --fastga=1.2
+copies that release exactly. In FastGA's order at one thread.
 Messages start 'mmat:', exit status 1.
 
 Refused, with a one-line error: -1: (FastGA's .1aln), .1ano mask files (give .bed instead), -k,
