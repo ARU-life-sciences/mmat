@@ -68,6 +68,11 @@ and they went on 2026-12-16 (phase 3).
    (its dropped 40-mers and their counts), its self merge and its rounded `dv:f:`; mmat 0.2.1 has
    1.2. The default is 2.7 to 3.7 times faster than FastGA 1.5.2 in wall time.
 
+   Its waves run in 32 bits with AVX2 where a contig pair allows (src/align/wave/core.rs), and
+   that is much of the speed: forced to 64 bits (`MMAT_WIDE=1`), the same PAF took 1.9 times
+   the user CPU on the butterflies (310 s against 166, two runs each) and 1.5 times on napi with
+   itself (308 against 200), on one EPYC 7713 (job 805289).
+
 ## Checks
 
 Exact mode: the fixtures (`bench/fastga15_paf.sh`) and the real pairs (`bench/masks_real.sh`)
