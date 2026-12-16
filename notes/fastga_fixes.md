@@ -73,6 +73,14 @@ and they went on 2026-12-16 (phase 3).
    the user CPU on the butterflies (310 s against 166, two runs each) and 1.5 times on napi with
    itself (308 against 200), on one EPYC 7713 (job 805289).
 
+   On the bat's two haplotypes (mVesMur1 hap1 against hap2, `-F pafx`, 8 threads, job 812130,
+   two runs each) the default took 239 and 203 s wall, 1,013 and 1,055 user s, 4.1 to 4.2 GB,
+   against FastGA 1.5.2's 521 s, 1,694 s and 4.5 GB (854,765 lines against 861,957). Its chain
+   phase kept only 56 to 59% of the threads busy: the memory budget (a quarter of the bases, 0.95
+   GB for these 3.81 Gb) runs the biggest buckets alone. With `--memory 2G` the phase used 99% of them and the
+   run took 165 and 160 s (peak 5.5 GB); with `--memory 4G` 187 and 164 s (8.0 GB); the PAF is the
+   same in all. Scalar waves took 331 and 314 s.
+
 ## Checks
 
 Exact mode: the fixtures (`bench/fastga15_paf.sh`) and the real pairs (`bench/masks_real.sh`)
