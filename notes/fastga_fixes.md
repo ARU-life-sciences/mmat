@@ -6,7 +6,8 @@ output, the design quirks included (FG-05, FG-06, FG-07, FG-14, FG-19). `--fastg
 exact copy of FastGA 1.5.2, bugs and all, which the tests check against FastGA itself; each fix is a
 switch that the exact mode turns off, with a regression test named after its FG number and its
 effect on the fixtures and the real pairs measured and explained. The `--fastga 1.2` and `1.5.1`
-modes go once the fixed version is shown to be faster (than them and than FastGA 1.5.2).
+modes go once the fixed version is shown to be faster (than them and than FastGA 1.5.2): it was,
+and they went on 2026-12-16 (phase 3).
 
 ## Phases
 
@@ -15,8 +16,8 @@ modes go once the fixed version is shown to be faster (than them and than FastGA
    changes the paths of `-pafx`, `-pafm`, `-pafs`, `-pafS` and `-psl`; seeds and plain PAF are
    1.5.1's. Its other changes are outside what mmat copies (`check_GIX_threads`, ANOtoBED,
    BEDtoANO's score column, ALNchain, PAFtoALN) or already mmat's (a sequence's length counts its
-   trailing Ns). `tests/data/align/fastga15.txt.gz` is 1.5.2's; `fastga151_paths.txt.gz` keeps
-   1.5.1's differing blocks while `--fastga 1.5.1` exists.
+   trailing Ns). `tests/data/align/fastga15.txt.gz` is 1.5.2's (`fastga151_paths.txt.gz` kept
+   1.5.1's differing blocks until `--fastga 1.5.1` went).
 2. **The fixes**, as `Fixes` switches, all on unless `--fastga` names a release (`MMAT_UNFIX`
    turns some off again, to measure each one's effect). In order of size:
 
@@ -40,9 +41,30 @@ modes go once the fixed version is shown to be faster (than them and than FastGA
    those outside what mmat does (FG-01, FG-03, FG-12, FG-13, FG-17, FG-18, FG-20, FG-21, FG-29,
    FG-32). With FG-07, FG-08 and FG-24 fixed, no pair depends on the pairs before it, so the fixed
    mode needs neither `hits::settle` nor the buffer replay.
-3. **Speed and the old modes.** Fixed against `--fastga 1.2`, `--fastga 1.5.2` and FastGA 1.5.2 on
-   the real pairs (pieris, napi, napiself, bats), in one job per pair. Then the old modes go if the
-   fixed version is faster, and the docs, `compat` and the CHANGELOG (0.3.0) follow.
+3. **Speed and the old modes.** `bench/fixed_speed.sh` (jobs 721333, 721335, 721338, frozen binary
+   `mmat-fixE`, one EPYC 7713 node per pair, 8 threads, `-F pafx`): FastGA 1.5.2 once, then the
+   default and the exact copies of 1.5.2, 1.5.1 and 1.2, then the same in reverse order. Wall and
+   user seconds (mean of the two runs) and peak memory:
+
+| Pair | FastGA 1.5.2 | default | `--fastga 1.5.2` | `1.5.1` | `1.2` |
+|---|---|---|---|---|---|
+| _P. rapae_ x _P. napi_ (wall s) | 88.5 | 24.2 | 24.8 | 24.4 | 24.4 |
+| (user s) | 317 | 172 | 174 | 173 | 172 |
+| _P. napi_ x itself (wall s) | 100.6 | 37.0 | 40.9 | 40.4 | 50.6 |
+| (user s) | 525 | 205 | 287 | 284 | 357 |
+| two bats (wall s) | 403.6 | 145.2 | 142.5 | 133.0 | 142.9 |
+| (user s) | 1,620 | 962 | 1,009 | 941 | 1,016 |
+| peak GB (rapae, napi self, bats) | 0.71, 1.17, 3.43 | 0.83-0.89, 0.85-0.87, 3.32-3.35 | | | |
+
+   The default is never slower beyond the runs' noise: the bats' two runs of one build differ by
+   up to 11%; over four runs (with job 713377, on a slower node) the user seconds were 1,017 for
+   the default, 1,041, 1,016 and 1,097 for the exact copies of 1.5.2, 1.5.1 and 1.2. With a
+   genome against itself the default is faster than every exact mode: half the seeds (FG-07)
+   outweigh writing mirror images, once a mirror's path is found on its own piece of A and not
+   its whole contig (commit 6cef6fe: napi with itself with `-F pafx` took 413 to 448 s before it,
+   33 to 41 s after, in one job). So `--fastga 1.2` and `--fastga 1.5.1` went, with 1.2's index
+   (its dropped 40-mers and their counts), its self merge and its rounded `dv:f:`; mmat 0.2.1 has
+   1.2. The default is 2.7 to 3.7 times faster than FastGA 1.5.2 in wall time.
 
 ## Checks
 

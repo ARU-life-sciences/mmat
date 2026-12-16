@@ -1,7 +1,8 @@
 # mmat
 
 My minimal alignment toolkit: a Rust library and command for two jobs, aligning two genomes as
-[FastGA](https://github.com/thegenemyers/FASTGA) does (the same alignments, faster, with no index files),
+[FastGA](https://github.com/thegenemyers/FASTGA) does (its alignments with its bugs fixed, or exactly its own,
+faster, with no index files),
 and placing pieces of sequence in a genome with e-values as blastn does (without a database step).
 
 Five commands:
@@ -15,25 +16,29 @@ Five commands:
 - `mmat place QUERIES GENOME`: each query's best place (blastn's best for 99.55% of those
   pieces), the best elsewhere and how many places it has, 18 times faster than blastn. As a table,
   or as SAM or CRAM with one record per query (unplaced queries unmapped).
-- `mmat align GENOME_A [GENOME_B]`: FastGA 1.5.1's PAF between two genomes, or a genome and
-  itself, without its index files, in FastGA's one-thread order at any thread count (`--fastga 1.2`
-  for FastGA 1.2's: on four genome pairs up to two bat genomes, 1.23 million lines, the same lines
-  once sorted, 2.5 to 4.3 times faster at 8 threads).
+- `mmat align GENOME_A [GENOME_B]`: FastGA 1.5.2's PAF between two genomes, or a genome and
+  itself, without its index files, in FastGA's one-thread order at any thread count, with the
+  FastGA bugs that touch its output fixed (`notes/fastga_fixes.md`): the `-l` and `-i` cut-offs as
+  documented, duplicates removed as meant, seeds and bands that do not depend on the longest contig
+  or the thread count, contigs over 1 Gb aligned without overflow, and a genome against itself
+  searched once per pair of positions, with each alignment written with its mirror image.
+  `--fastga 1.5.2` gives FastGA 1.5.2's own lines, bugs and all: with `-M`, the same 262,180
+  (_P. rapae_ against _P. napi_) and 993,265 (two bats) `-pafx` lines as FastGA 1.5.2 once
+  sorted, and on the test genomes the same hits and local alignments, call by call. With CIGARs
+  (`-F pafx`) at 8 threads on an EPYC 7713, the default took 24 s on _P. rapae_ against _P. napi_,
+  37 s on _P. napi_ against itself and 145 s on the bats, where FastGA 1.5.2 took 89, 101 and 404 s.
   `-F pafx` and `-F pafm` add FastGA's CIGARs (`-pafx`, `-pafm`), `-F pafs` and `-F pafS` add
   `cs:Z:` base-difference tags (`-pafs`, `-pafS`, or combined as `-F pafxs`), and `-F psl` writes
-  its PSL (`-psl`; for FastGA 1.2 on the same four pairs, the same lines once sorted, at 16 threads
-  2.3 to 4.5 times faster than FastGA and its converter together, and 1 to 19 seconds slower than
-  without).
+  its PSL (`-psl`).
   `-F sam` and `-F cram` write the same alignments as SAM or CRAM records, with the second genome
   as the reference (PAF's target) and the -pafx paths as CIGARs (`--eqx` for = and X), primary,
   supplementary and secondary as minimap2 marks them (FastGA writes no SAM).
   `-M` soft-masks adaptive seeds in lower-case FASTA stretches, `--mask-query` / `--mask-target`
-  apply `.bed` (or `.bed.gz`) interval masks (unioned, as FastGA 1.5.1's `GIXmake -T1` + `FastGA
+  apply `.bed` (or `.bed.gz`) interval masks (unioned, as FastGA 1.5's `GIXmake -T1` + `FastGA
   -M` do on prebuilt masked indexes: the same lines once sorted on two soft-masked genome pairs up
   to the bats, less two FastGA bugs that drop masking, listed in `bench/fastga15_paf.sh`), and `-f`,
   `-c`, `-s`, `-l`, `-i` and `-S` match FastGA's seeding, chaining and wave-alignment parameters
-  (the same lines on the same pairs). Masks and `cs:Z:` tags are FastGA 1.5's, so `--fastga 1.2`
-  refuses them.
+  (the same lines on the same pairs).
   `--counts` gives the counts FastGA's `-v` prints, `--counts=tsv` the same as a table.
   `--index-dir DIR` (off by default) keeps each genome's index in DIR, named after a hash of its
   bases, and reads it there in later runs rather than making it again, whatever the masks or `-f`;
@@ -41,8 +46,8 @@ Five commands:
   against 122 and 138 s without (103 s against 125 s with `-M`), the run saving them 135 s, and
   the files are 7.2 and 8.0 GB (about 5 bytes per index position); on the butterflies (0.8 and
   1.0 GB) the gain is within the runs' noise.
-- `mmat compat FastGA ARGS...`: FastGA 1.5.1's command line (`-pafx -T16 A.fa B.fa`, or FastGA
-  1.2's with `--fastga=1.2`; `#FILE.bed` takes standard BED masks as an extension where FastGA takes
+- `mmat compat FastGA ARGS...`: FastGA 1.5.2's command line (`-pafx -T16 A.fa B.fa`; with
+  `--fastga=1.5.2`, FastGA 1.5.2's own lines; `#FILE.bed` takes standard BED masks as an extension where FastGA takes
   `.1ano`), run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb`, `.gix` and
   `.1ano` files) is refused in one line. Unlike FastGA, it applies `-M` and `#` masks to FASTA
   input, where FastGA's own front end builds its indexes without them (it passes `#` to the shell
@@ -82,7 +87,8 @@ output.
 ## More
 
 In the repository, `PLAN.md` has the stages and their results, `bench/` the comparisons with
-FastGA and blastn, `notes/` a review of FastGA 1.2's bugs, and `docs/scope.pdf` the design.
+FastGA and blastn, `notes/` reviews of FastGA's bugs and what mmat fixes (`notes/fastga_fixes.md`),
+and `docs/scope.pdf` the design.
 
 ## Licence
 

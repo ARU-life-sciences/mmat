@@ -2,20 +2,48 @@
 
 ## Unreleased
 
-FastGA 1.5.1's alignments by default, with its masks, `cs:Z:` tags and `-l`, `-i` and `-S`
-(pull request #2, xiekunwhy). The default output changes; `--fastga 1.2` keeps 0.2.1's.
+FastGA 1.5.2's alignments with FastGA's bugs fixed, by default; `--fastga 1.5.2` gives FastGA
+1.5.2's own. Also FastGA 1.5's masks, `cs:Z:` tags and `-l`, `-i` and `-S` (pull request #2,
+xiekunwhy). The default output changes, and `--fastga 1.2` is gone (0.2.1 gives FastGA 1.2's).
 
-- `mmat align` writes FastGA 1.5.1's alignments: on four genome pairs, up to two bats, the same
-  lines as FastGA 1.5.1's once sorted (301,629 to 1,365,573 lines), 2.6 to 4.1 times faster than
-  it at 8 threads. 13.5 to 26% of them are not among FastGA 1.2's, leaving `dv:f:` aside.
-  `--fastga 1.2` (`AlignOptions::fastga`) gives 0.2.1's output byte for byte, `-v` counts
-  included, at about 0.2.1's speed (bats 198 and 202 s at 8 threads, 0.2.1 187 and 208 s).
+- `mmat align` writes FastGA 1.5.2's alignments with the FastGA bugs that touch its output fixed,
+  each with a test named after it (`tests/fixes.rs`) and its effect on three genome pairs measured
+  and explained (`notes/fastga_fixes.md`; the numbers are those of `notes/fastga_review.md` and
+  `notes/fastga_code_review.md`): the `-l` and `-i` cut-offs applied as documented, on the mean of
+  the two spans (FG-05); of two alignments with the same ends, the one with fewer differences kept
+  (FG-09); bands at fixed diagonals whatever the longest contigs (FG-06); a genome against itself
+  searched once per pair of positions, inside both contigs, and written with each alignment's
+  mirror image, so that its PAF is symmetric (FG-07, FG-08, FG-14, FG-22, FG-24); alignments boxed
+  in no longer compared, and partial trace intervals measured by their length (FG-10, FG-11); trace
+  values over 255 kept (FG-15); 64-bit positions, and 64-bit waves for contig pairs whose
+  anti-diagonals pass 2^31, as two contigs of 1.07 Gb do (FG-16); letters other than a, c, g, t and
+  n split contigs as n does (FG-04); the scoring's base frequencies from both genomes (FG-19); and
+  the self seed count halved once (FG-02). `--fastga 1.5.2` (`AlignOptions::fastga`) turns them off.
+  On _P. rapae_ against _P. napi_ the default writes 288,103 lines where FastGA 1.5.2 writes 301,629
+  (35,868 of FastGA's lines are not among them, 22,342 of the default's not among FastGA's); _P.
+  napi_ against itself 1,380,315 (1,365,573; 154,004 and 168,746); two bats 1,169,508 (1,188,088;
+  96,475 and 77,895). With CIGARs (`-F pafx`) at 8 threads, 24, 37 and 145 s against FastGA
+  1.5.2's 89, 101 and 404 s. Its peak memory is FastGA's, give or take a quarter (0.83 to 0.89 GB on
+  the butterflies against 0.71, 0.85 to 0.87 GB on napi with itself against 1.17, 3.3 GB on the bats
+  against 3.4).
+- `--fastga 1.5.2` gives FastGA 1.5.2's alignments exactly: on _P. rapae_ against _P. napi_ and on
+  the bats, with `-M`, the same 262,180 and 993,265 `-pafx` lines as FastGA 1.5.2 once sorted, and
+  on the test genomes the same hits, local alignments and removals of duplicates as an instrumented
+  FastGA 1.5.2, call by call (`bench/fastga_calls.sh`). FastGA 1.5.2 changed only `Gap_Improver` for
+  mmat's purposes (FG-25 and FG-26 fixed): the paths of `-pafx`, `-pafm`, `-pafs`, `-pafS` and
+  `-psl` change, and `df:i:` is now the CIGAR's differences; seeds and plain PAF are 1.5.1's.
+- `--fastga 1.2` is gone, with `FastgaVersion::V1_2` and `V1_5_1`, the index's dropped 40-mers
+  (`IndexCounts::kmers_dropped`, `positions_dropped`, and their `--counts=tsv` columns) and 1.2's
+  rounded `dv:f:`: the default was as fast or faster on every pair (at 8 threads with CIGARs, user
+  CPU s: 172 against 1.2's 172 on the butterflies, 205 against 357 on napi with itself, 1,017
+  against 1,097 on the bats). FastGA 1.2's syncmers and self merge went with it. `--fastga 1.2` and
+  `--fastga 1.5.1` say so. The tests' FastGA fixtures are FastGA 1.5.2's.
 - `-F pafs` and `-F pafS` (with `x` or `m` too, as `pafxs`) add FastGA 1.5's `cs:Z:` tags
   (`-pafs`, `-pafS`). Library: `AlignOptions::cs`, `paf::CsTag`.
 - `-M`, `--mask-query` and `--mask-target` soft-mask seeds in lower-case stretches and BED
-  intervals: on two soft-masked pairs the same lines as FastGA 1.5.1 run through indexes made
+  intervals: on two soft-masked pairs the same lines as FastGA 1.5.2 run through indexes made
   with `GIXmake -T1`, except where two FastGA bugs drop masking (`bench/fastga15_paf.sh` lists
-  them). FastGA 1.2 has no masks or `cs:Z:`, so `--fastga 1.2` refuses them. Masks cost little:
+  them). Masks cost little:
   the bats take 124 and 128 s with `-M` at 8 threads (130 and 131 s without, fewer seeds to
   chain), where looking up masked bases in each contig's list of intervals took 182 and 194 s.
   A bitmap of masked bases replaced the lists; the bats' peak memory with `-M` is 3.8 GB, 0.1 GB
@@ -26,13 +54,13 @@ FastGA 1.5.1's alignments by default, with its masks, `cs:Z:` tags and `-l`, `-i
   output is the same. Bats at 8 threads: 103 and 117 s reading both indexes, 122 and 138 s
   without; the saving run 135 s; files of 7.2 and 8.0 GB. On the butterflies the gain is within
   the runs' noise. `Counts::index_files` lists the files read and written.
-- `-l`, `-i` and `-S`, as FastGA's (1.5.1 and 1.2): the same lines as FastGA on the same pairs.
+- `-l`, `-i` and `-S`, as FastGA 1.5.2's: the same lines as FastGA on the same pairs.
   Library: `AlignOptions::align_min`, `identity`, `symmetric`.
-- `mmat compat FastGA` takes FastGA 1.5.1's command line (FastGA 1.2's with `--fastga=1.2`):
+- `mmat compat FastGA` takes FastGA 1.5.2's command line:
   `-paf` letters combine across arguments as FastGA's do, and `#`, `#ROOT` and `#FILE.bed` masks
   (BED in place of FastGA's `.1ano`) apply to FASTA input, where FastGA's own front end drops them.
-- `bench/fastga15_paf.sh` makes the FastGA 1.5.1 reference outputs the tests read.
-- mmft 0.8 (FASTA reading) and mmst 0.2.6 (CRAM writing), now on one mm-io (0.2.1). Output is
+- `bench/fastga15_paf.sh` makes the FastGA 1.5.2 reference outputs the tests read.
+- mmft 0.8 (FASTA reading) and mmst 0.2.7 (CRAM writing), now on one mm-io (0.2.1). Output is
   unchanged: CRAM and SAM byte for byte from `align`, `search` and `place`.
 
 ## 0.2.1 (Alexfloydia)
