@@ -1,6 +1,7 @@
 #!/bin/bash
-# FastGA 1.2's local aligner (align.c's Local_Alignment) on random cases from fastga_wave.py, run
-# by FastGA's own C through fastga_wave.c: the oracle for mmat's src/align/wave.rs.
+# FastGA's local aligner (align.c's Local_Alignment; 1.5.2's, which answers the fixture's 300 cases
+# as 1.2's did) on random cases from fastga_wave.py, run by FastGA's own C through fastga_wave.c:
+# the oracle for mmat's src/align/wave.rs.
 #
 #   bash bench/fastga_wave.sh FASTGA_SRC fixture
 #       writes tests/data/align/fastga_wave.fa.gz (300 cases from seed 1, lengths at 0.3)
@@ -24,7 +25,8 @@
 #       OUT/undefined.SEED.fa.gz. KINDS=long (say) draws only those kinds of case. Run under LSF with TMPDIR=/tmp
 #       (see bench/README.md).
 #
-# FASTGA_SRC: FastGA v1.2's source (only align.c, gene_core.c and their headers are used).
+# FASTGA_SRC: FastGA v1.5.2's source (only align.c, gene_core.c and their headers are used; 1.2's
+# Local_Alignment returned a Path *, so fastga_wave.c before 2026-12-16 builds against 1.2).
 set -euo pipefail
 SRC=$(realpath "$1")
 MODE=$2

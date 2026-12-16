@@ -28,15 +28,22 @@ xiekunwhy). The default output changes, and `--fastga 1.2` is gone (0.2.1 gives 
   against 3.4).
 - `--fastga 1.5.2` gives FastGA 1.5.2's alignments exactly: on _P. rapae_ against _P. napi_ and on
   the bats, with `-M`, the same 262,180 and 993,265 `-pafx` lines as FastGA 1.5.2 once sorted, and
-  on the test genomes the same hits, local alignments and removals of duplicates as an instrumented
-  FastGA 1.5.2, call by call (`bench/fastga_calls.sh`). FastGA 1.5.2 changed only `Gap_Improver` for
-  mmat's purposes (FG-25 and FG-26 fixed): the paths of `-pafx`, `-pafm`, `-pafs`, `-pafS` and
+  on the test genomes and on the whole of those two pairs and _P. napi_ with itself the same hits,
+  local alignments and removals of duplicates as an instrumented FastGA 1.5.2, call by call
+  (`bench/fastga_calls.sh`: 323,209, 1,443,233 and 1,456,338 hits). FastGA 1.5 changed two things
+  mmat copies: the waves start from a best point on A, `(anti + hgh) >> 1`, where 1.2's on B lay
+  one diagonal further where `anti - hgh` is odd and could read past A's end (FG-22); mmat kept
+  1.2's start until now, which changed 43 calls on _P. rapae_ against _P. napi_, 77 on napi with
+  itself and 111 on the bats (empty local alignments one diagonal over, and steps after them one
+  anti-diagonal over) but no PAF line; and 1.5.2's
+  `Gap_Improver` (FG-25 and FG-26 fixed): the paths of `-pafx`, `-pafm`, `-pafs`, `-pafS` and
   `-psl` change, and `df:i:` is now the CIGAR's differences; seeds and plain PAF are 1.5.1's.
 - `--fastga 1.2` is gone, with `FastgaVersion::V1_2` and `V1_5_1`, the index's dropped 40-mers
   (`IndexCounts::kmers_dropped`, `positions_dropped`, and their `--counts=tsv` columns) and 1.2's
-  rounded `dv:f:`: the default was as fast or faster on every pair (at 8 threads with CIGARs, user
-  CPU s: 172 against 1.2's 172 on the butterflies, 205 against 357 on napi with itself, 1,017
-  against 1,097 on the bats). FastGA 1.2's syncmers and self merge went with it. `--fastga 1.2` and
+  rounded `dv:f:`: the default was no slower than any of them on any pair, beyond the runs'
+  noise, and faster with a genome against itself (at 8 threads with CIGARs, mean user CPU s: 172
+  against 172 to 174 on the butterflies; 205 against 284, 287 and 357 for 1.5.1, 1.5.2 and 1.2 on
+  napi with itself; 1,158 against 1,141, 1,155 and 1,233 on the bats over eight runs). FastGA 1.2's syncmers and self merge went with it. `--fastga 1.2` and
   `--fastga 1.5.1` say so. The tests' FastGA fixtures are FastGA 1.5.2's.
 - `-F pafs` and `-F pafS` (with `x` or `m` too, as `pafxs`) add FastGA 1.5's `cs:Z:` tags
   (`-pafs`, `-pafS`). Library: `AlignOptions::cs`, `paf::CsTag`.

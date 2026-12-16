@@ -84,8 +84,10 @@ directory given as `FG`) come from `fastga15_paf.sh` (`fixtures`: sorted PAF and
 without masks, and `-v` counts; `counts`: the `-v` counts at 1, 2 and 4 threads and with `-f4 -c60
 -s400`), `fastga_paf.sh` (each alignment's record with its PAF, `-pafx`, `-pafm` and PSL lines) and
 `fastga_calls.sh` (each hit and local alignment). `fastga_spec.sh`, `fastga_wave.sh` and
-`dedup_fixture.py` made theirs from FastGA 1.2's C; mmat has one scoring, one wave and one removal
-of duplicates, which pass those tests and match FastGA 1.5.2's call by call.
+`dedup_fixture.py` made theirs from FastGA 1.2's C; FastGA 1.5.2's gives the same scoring tables,
+the same base frequencies on the four genomes of the real pairs (job 811822) and the same answers
+on the 300 wave cases, and mmat matches it call by call. Its waves start from 1.5's initial best
+point (a case of `fastga_wave_fg.fa`, `start-parity`), which 1.2's 300 cases never reached.
 
 Until 2026-12-16 mmat also copied FastGA 1.2 and 1.5.1 (`--fastga 1.2`, `--fastga 1.5.1`; mmat 0.2.1
 has 1.2), and `counts.sh`, `fastga_pairs.sh`, `fastga_expected.py`, `fastga_e2e.sh` and
@@ -94,7 +96,7 @@ before then (PLAN.md has their results).
 
 ## fastga_spec.sh: FastGA's alignment scoring, from its own C
 
-`bash bench/fastga_spec.sh FASTGA_SRC` builds `fastga_spec.c` against FastGA v1.2's source (its
+`bash bench/fastga_spec.sh FASTGA_SRC` builds `fastga_spec.c` against FastGA v1.5.2's source (its
 `align.c`, `GDB.c` and helpers, with FastGA's compiler flags), runs `New_Align_Spec` on 572 cases
 and writes `tests/data/align/fastga_spec.tsv`. The cases are every bias bin at every `-i`, a few
 ulps either side of each bin edge, no bases, random frequencies, and the test genomes' base
@@ -106,7 +108,7 @@ and a larger random count (third argument), it writes a file for the ignored tes
 
 ## fastga_wave.sh: FastGA's local aligner, from its own C
 
-`bash bench/fastga_wave.sh FASTGA_SRC fixture` builds `fastga_wave.c` against FastGA v1.2's `align.c`
+`bash bench/fastga_wave.sh FASTGA_SRC fixture` builds `fastga_wave.c` against FastGA v1.5.2's `align.c`
 (FastGA's compiler flags) and writes `tests/data/align/fastga_wave.fa.gz` and `fastga_wave.tsv`:
 300 random cases from `fastga_wave.py` (seed 1, lengths at 0.3) and FastGA's answer to each, the
 A path's end points, differences and trace, which `src/align/wave.rs`'s tests must reproduce. Each

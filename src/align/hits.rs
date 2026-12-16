@@ -22,7 +22,7 @@
 //! packed position as A, so that a contig's tubes with itself lie below
 //! its main diagonal (FG-07), each alignment written with its mirror image
 //! (FG-14); and a tube is clipped to both contigs at each step, with 4s
-//! past a contig's closing 4 (FG-22, FG-24). No pair then depends on those
+//! past a contig's closing 4 (FG-24). No pair then depends on those
 //! before it.
 //!
 //! So a search's answers depend on the pairs before it only through those

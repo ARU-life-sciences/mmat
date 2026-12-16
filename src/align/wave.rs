@@ -56,10 +56,10 @@ const PATH_M: u64 = (PATH_TOP << 1) - 1;
 /// A sequence as the waves read it: codes 0 to 3, with 4 just before the
 /// first base and just after the last, where the waves stop, as in FastGA's
 /// contig buffers. A tail follows: what FastGA's buffer holds past the
-/// closing 4, where align.c reads one past A's (FG-22) and, from a tube that
-/// starts beyond a contig's end, many (FG-24); FastGA's buffer holds there
-/// what earlier contigs left, or fresh memory (0s). [`Seq::new`] gives a
-/// tail of one base (0), nearly always what is there for FG-22; the hit
+/// closing 4, where FastGA 1.2 read one past A's (FG-22; 1.5 starts its
+/// waves inside A) and, from a tube that starts beyond a contig's end, many
+/// (FG-24); FastGA's buffer holds there what earlier contigs left, or fresh
+/// memory (0s). [`Seq::new`] gives a tail of one base (0); the hit
 /// search gives what FastGA's buffer would hold (`hits::Buffer`), or no
 /// tail when it does not know it yet. Reads past the tail, or before the
 /// first 4, give 4, and a read past the closing 4 that finds no tail is
@@ -356,7 +356,8 @@ pub(crate) enum Branch {
     ClipB,
     /// ... but its best point was not at an end, so it went on.
     MoreAgain,
-    /// That check read one past A's end (FG-22).
+    /// That check read past A's end: FG-22 with FastGA 1.2's start; with
+    /// 1.5's, only from a tube that starts past it (FG-24).
     PastEndOfA,
     /// The tube's borders (`lbord`, `hbord`) stopped the band growing.
     Border,
@@ -828,48 +829,65 @@ mod tests {
         (line(&c.name, &p), CENSUS.with(|c| *c.borrow()))
     }
 
-    /// FG-22: with no point past the start and a diagonal at an end, align.c
-    /// checks the initial best point, which lies on diagonal hgh + 1, and
-    /// reads one past A's closing 4 when the tube's top diagonal starts at
-    /// A's end (A of 33 bases, anti-diagonal 50, top diagonal 17: A[34]).
-    /// mmat reads a base there, as FastGA nearly always does; the answer is
-    /// fastga_wave.c's (with a base, and with a 4).
+    /// FG-22 (FastGA 1.2; fixed in 1.5): with no point past the start and a
+    /// diagonal at an end, align.c checks the initial best point. 1.2's lay
+    /// on diagonal hgh + 1 and read one past A's closing 4 when the tube's
+    /// top diagonal starts at A's end (A of 33 bases, anti-diagonal 50, top
+    /// diagonal 17: A[34]); 1.5's lies on A's last base, so nothing is read
+    /// past A. The answer is FastGA 1.5.2's (`fastga_wave.sh repro`, with no
+    /// sanitizer report, and the same with a base or a 4 after A).
     #[test]
-    fn fg22_reads_one_past_a() {
+    fn fg22_reads_nothing_past_a() {
         let (got, census) = run_one("fastga_wave_fg.fa", "FG-22");
         assert_eq!(got, "FG-22\t31\t31\t14\t14\t1\t0\t-");
-        assert!(census[Branch::PastEndOfA as usize] > 0);
+        assert_eq!(census[Branch::PastEndOfA as usize], 0);
     }
 
-    /// FG-23: the first wave loses every diagonal at A's end, FG-22's byte
-    /// says to go on, and align.c starts the next wave from its sentinels on
-    /// anti-diagonal 1, reading A 8 bytes before its start. mmat stops the
-    /// wave, which is FastGA's answer when that byte is a 4.
+    /// FG-23 (FastGA 1.2): the first wave loses every diagonal at A's end,
+    /// FG-22's byte says to go on, and align.c starts the next wave from its
+    /// sentinels on anti-diagonal 1, reading A 8 bytes before its start. With
+    /// 1.5's start the check reads A's last base and the wave stops, which is
+    /// FastGA 1.5.2's answer (with no sanitizer report); mmat's way on from
+    /// the sentinels is now reached only through FG-24's stale bytes.
     #[test]
     fn fg23_stops_with_no_diagonals() {
         let (got, census) = run_one("fastga_wave_fg.fa", "FG-23");
         assert_eq!(got, "FG-23\t0\t0\t41\t41\t0\t0\t-");
-        assert!(census[Branch::EmptiedGoesOn as usize] > 0);
+        assert_eq!(census[Branch::EmptiedGoesOn as usize], 0);
     }
 
-    /// FG-23 again: here align.c's waves from the sentinels read B before its
-    /// start and never end (FastGA hangs). mmat stops, which is FastGA's
-    /// answer when FG-22's byte is a 4.
+    /// FG-23 again: there FastGA 1.2's waves from the sentinels read B before
+    /// its start and never ended; 1.5.2 stops, as mmat does.
     #[test]
     fn fg23_loop_stops() {
         let (got, census) = run_one("fastga_wave_fg.fa", "FG-23-loop");
         assert_eq!(got, "FG-23-loop\t0\t0\t42\t42\t0\t0\t-");
-        assert!(census[Branch::EmptiedGoesOn as usize] > 0);
+        assert_eq!(census[Branch::EmptiedGoesOn as usize], 0);
     }
 
-    /// FG-23 a third time: align.c reads A far outside it (a sanitizer build
-    /// crashes; FastGA's own build loops). mmat stops, as FastGA does when
-    /// FG-22's byte is a 4.
+    /// FG-23 a third time: there FastGA 1.2 read A far outside it (a
+    /// sanitizer build crashed, FastGA's own build looped); 1.5.2 stops, as
+    /// mmat does.
     #[test]
     fn fg23_crash_stops() {
         let (got, census) = run_one("fastga_wave_fg.fa", "FG-23-crash");
         assert_eq!(got, "FG-23-crash\t0\t0\t106\t106\t0\t0\t-");
-        assert!(census[Branch::EmptiedGoesOn as usize] > 0);
+        assert_eq!(census[Branch::EmptiedGoesOn as usize], 0);
+    }
+
+    /// FastGA 1.5's initial best point (align.c:420, 944): on A's
+    /// (anti + hgh) >> 1, so where anti - hgh is odd it lies on diagonal
+    /// hgh - 1, where 1.2's lay on hgh + 1. It is the answer when neither
+    /// wave gets past the start. 400 bases of each of _P. rapae_'s and _P.
+    /// napi_'s contigs around a tube where `mmat --fastga 1.5.2` answered
+    /// (200, 198) and FastGA 1.5.2 (199, 199), in a call of
+    /// `bench/fastga_calls.sh run` on the two (2026-12-16); the answer is
+    /// fastga_wave.c's on FastGA 1.5.2.
+    #[test]
+    fn starts_from_fastga_15s_best_point() {
+        let (got, census) = run_one("fastga_wave_fg.fa", "start-parity");
+        assert_eq!(got, "start-parity\t199\t199\t199\t199\t0\t0\t-");
+        assert!(census[Branch::BothShort as usize] > 0);
     }
 
     /// FG-24: a tube that starts past B's end (B of 200 bases, A's first 200

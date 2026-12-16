@@ -1,10 +1,10 @@
 #!/bin/bash
-# Writes tests/data/align/fastga_spec.tsv: FastGA 1.2's alignment scoring (New_Align_Spec) on a set
+# Writes tests/data/align/fastga_spec.tsv: FastGA's alignment scoring (New_Align_Spec; 1.2 and 1.5.2 agree) on a set
 # of base frequencies and -i values, computed by FastGA's own align.c through bench/fastga_spec.c,
 # plus the base frequencies FAtoGDB stores for the align test genomes. mmat's src/align/spec.rs
 # must give the same integers and tables (its tests read the file).
 #   bash bench/fastga_spec.sh FASTGA_SRC [OUT] [NRANDOM]
-# FASTGA_SRC: FastGA v1.2's source, with FAtoGDB built in it (make FAtoGDB). Runs in seconds;
+# FASTGA_SRC: FastGA v1.5.2's (or v1.2's) source, with FAtoGDB built in it (make FAtoGDB). Runs in seconds;
 # NRANDOM (default 100) random frequency vectors are added to the fixed cases. GENOMES="x.fa.gz
 # ..." adds those genomes' frequencies (by absolute path; FAtoGDB writes a quarter of a byte per
 # base to TMPDIR), which `MMAT_SPEC_CASES=OUT cargo test --release --lib spec -- --ignored` checks.

@@ -31,7 +31,7 @@ and they went on 2026-12-16 (phase 3).
 | 04 | letters other than a, c, g, t (and n) split contigs as N does |
 | 02 | the self seed count halved once, not per thread |
 | 06 | the offsets that keep diagonals non-negative rounded up to multiples of 64, so bands start at fixed diagonals whatever the longest contigs |
-| 22, 24 | nothing is read past a contig's closing 4 (no stale bytes), and each step's tube is clipped to both contigs |
+| 24 | each step's tube is clipped to both contigs, so nothing is read past a contig's closing 4 (no stale bytes). FG-22's read went with FastGA 1.5's start, which mmat took on 2026-12-16 |
 | 07, 08, 14 | a genome against itself: each pair of positions seeded once (the lower packed position first), so a contig's tubes lie on one side of its main diagonal and stay there; each alignment written with its mirror image (A and B swapped, the CIGAR's I and D swapped, reversed on the reverse strand) |
 | 15 | trace values kept whole, not wrapped at 255 |
 | 16 | 64-bit positions everywhere, and 64-bit waves for a contig pair whose anti-diagonals would pass 2^31 (two contigs of about 1.07 Gb); the 32-bit waves (with AVX2) for all others. In every mode, as there is no FastGA output to copy there. mmat still refuses a contig of 4 Gb or more (the 48-bit index positions and the 33-bit anti-diagonals of the seed chains), with an error |
@@ -56,10 +56,12 @@ and they went on 2026-12-16 (phase 3).
 | (user s) | 1,620 | 962 | 1,009 | 941 | 1,016 |
 | peak GB (rapae, napi self, bats) | 0.71, 1.17, 3.43 | 0.83-0.89, 0.85-0.87, 3.32-3.35 | | | |
 
-   The default is never slower beyond the runs' noise: the bats' two runs of one build differ by
-   up to 11%; over four runs (with job 713377, on a slower node) the user seconds were 1,017 for
-   the default, 1,041, 1,016 and 1,097 for the exact copies of 1.5.2, 1.5.1 and 1.2. With a
-   genome against itself the default is faster than every exact mode: half the seeds (FG-07)
+   The default is never slower beyond the runs' noise, but on the bats it is not faster than the
+   1.5 copies either: two runs of one build differ by up to 11% within a job, and over eight runs
+   each (jobs 713377, 721335 and 799220 twice, on three nodes) the mean user seconds were 1,158
+   for the default, 1,155 and 1,141 for the exact copies of 1.5.2 and 1.5.1, and 1,233 for 1.2.
+   On the butterflies all four are level. With a genome against itself the default is faster
+   than every exact mode: half the seeds (FG-07)
    outweigh writing mirror images, once a mirror's path is found on its own piece of A and not
    its whole contig (commit 6cef6fe: napi with itself with `-F pafx` took 413 to 448 s before it,
    33 to 41 s after, in one job). So `--fastga 1.2` and `--fastga 1.5.1` went, with 1.2's index
@@ -69,7 +71,11 @@ and they went on 2026-12-16 (phase 3).
 ## Checks
 
 Exact mode: the fixtures (`bench/fastga15_paf.sh`) and the real pairs (`bench/masks_real.sh`)
-line for line against FastGA 1.5.2. Each fix: a regression test, and the lines it changes on the
+line for line against FastGA 1.5.2, and call by call (`bench/fastga_calls.sh run`): on rapae x
+napi, napi with itself and the bats every hit, local alignment and removal of duplicates is FastGA
+1.5.2's (3,703, 9,637 and 123,157 contig pairs, jobs 800740 and 814680), once mmat's waves start
+from 1.5's initial best point (before, 43, 77 and 111 calls differed: empty local alignments one
+diagonal over, and steps after them one anti-diagonal over; no PAF line changed). Each fix: a regression test, and the lines it changes on the
 fixtures and the real pairs counted (fixed with and without it, `MMAT_UNFIX`), each kind
 explained.
 

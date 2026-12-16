@@ -24,7 +24,8 @@ Five commands:
   searched once per pair of positions, with each alignment written with its mirror image.
   `--fastga 1.5.2` gives FastGA 1.5.2's own lines, bugs and all: with `-M`, the same 262,180
   (_P. rapae_ against _P. napi_) and 993,265 (two bats) `-pafx` lines as FastGA 1.5.2 once
-  sorted, and on the test genomes the same hits and local alignments, call by call. With CIGARs
+  sorted, and on the test genomes, those two pairs and _P. napi_ against itself the same hits
+  and local alignments as FastGA 1.5.2, call by call. With CIGARs
   (`-F pafx`) at 8 threads on an EPYC 7713, the default took 24 s on _P. rapae_ against _P. napi_,
   37 s on _P. napi_ against itself and 145 s on the bats, where FastGA 1.5.2 took 89, 101 and 404 s.
   `-F pafx` and `-F pafm` add FastGA's CIGARs (`-pafx`, `-pafm`), `-F pafs` and `-F pafS` add

@@ -322,7 +322,11 @@ fn forward(
     let mut more = true;
     let (mut aclip, mut bclip) = (C::MAX, -C::MAX);
     let (mut besta, mut trima, mut lasta) = (mida, mida, mida);
-    let (mut besty, mut trimy) = ((mida - hgh) >> 1, (mida - hgh) >> 1);
+    // FastGA 1.5's start (align.c:420): A's (mida + hgh) >> 1, on the tube's
+    // top diagonal or, where mida - hgh is odd, the one below; 1.2 started
+    // from B's (mida - hgh) >> 1, the diagonal above, past A's end where the
+    // top diagonal starts there (FG-22)
+    let (mut besty, mut trimy) = (mida - ((mida + hgh) >> 1), mida - ((mida + hgh) >> 1));
     let (mut trimd, mut trimha) = (0, 0);
 
     // the 0-wave from the mid-line
@@ -514,7 +518,8 @@ fn reverse(
     let mut more = true;
     let (mut aclip, mut bclip) = (-C::MAX, C::MAX);
     let (mut besta, mut trima, mut lasta) = (mida, mida, mida);
-    let (mut besty, mut trimy) = ((mida - hgh) >> 1, (mida - hgh) >> 1);
+    // FastGA 1.5's start, as the forward wave's (align.c:944)
+    let (mut besty, mut trimy) = (mida - ((mida + hgh) >> 1), mida - ((mida + hgh) >> 1));
     let (mut trimd, mut trimha) = (0, 0);
 
     for k in low..=hgh {

@@ -1,4 +1,5 @@
-/* FastGA 1.2's local aligner (align.c, Local_Alignment with its forward and reverse waves), as
+/* FastGA's local aligner (align.c, Local_Alignment with its forward and reverse waves; 1.5.2 since
+   2026-12-16, which gives 1.2's answers on the 300 cases of tests/data/align/fastga_wave.tsv), as
    the oracle for mmat's src/align/wave.rs. Built against FastGA's own source by
    bench/fastga_wave.sh; bench/fastga_wave.py writes the cases. Reads cases on stdin, each as
    two FASTA records with one-line sequences:
@@ -11,9 +12,9 @@
    F0..F3 are the a c g t frequencies as f32 bit patterns and AVE_CORR an f64 bit pattern (as
    in fastga_spec.c). Each sequence sits in a buffer of exactly its length plus the two 4s
    FastGA's Get_Contig puts around a contig, so an AddressSanitizer build reports any read
-   beyond them, except that A's has one byte more, a base (0): forward_wave can read one past
-   A's closing 4 (FG-22, notes/fastga_review.md), where FastGA's buffer holds what an earlier
-   contig left, nearly always a base. A sequence line may go on after a '|' with the bases its
+   beyond them, except that A's has one byte more, a base (0): FastGA 1.2's forward_wave could
+   read one past A's closing 4 (FG-22, notes/fastga_review.md; 1.5 starts inside A), where
+   FastGA's buffer holds what an earlier contig left, nearly always a base. A sequence line may go on after a '|' with the bases its
    buffer holds after its closing 4 (in place of A's extra byte): what earlier contigs left
    there, which align.c reads from a tube that starts past a contig's end (FG-24). One
    Work_Data serves every case, as one serves a thread in FastGA. Prints, for
@@ -147,7 +148,7 @@ int main(void)
       struct timespec t0, t1;
       clock_gettime(CLOCK_MONOTONIC, &t0);
       alarm(limit);
-      if (Local_Alignment(&align, work, spec, low, hgh, anti, lbord, hbord) == NULL)
+      if (Local_Alignment(&align, work, spec, low, hgh, anti, lbord, hbord) != 0)   //  1.5: 0 on success (1.2: a Path *)
         { fprintf(stderr, "fastga_wave: Local_Alignment failed on %s\n", name);
           return 1;
         }

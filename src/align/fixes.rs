@@ -39,8 +39,8 @@ pub(crate) struct Fixes {
     pub fg15: bool,
     /// FG-19: the scoring's base frequencies from both genomes
     pub fg19: bool,
-    /// FG-22, FG-24: nothing read past a contig's end, and each step's tube
-    /// clipped to both contigs
+    /// FG-24: each step's tube clipped to both contigs, so that nothing is
+    /// read past a contig's end (FG-22's read went with FastGA 1.5's start)
     pub fg24: bool,
 }
 

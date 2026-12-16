@@ -43,7 +43,7 @@
 //!    anti-diagonals not yet passed (FastGA's waves, with its scoring for
 //!    the first genome's base composition (fixed: both genomes', FG-19) and
 //!    `-i`; fixed: each tube clipped to both contigs, and nothing read past
-//!    a contig's end, FG-22, FG-24; in 64 bits for contigs too long for 32,
+//!    a contig's end, FG-24; in 64 bits for contigs too long for 32,
 //!    FG-16, in every mode); those of `align_min - 50`
 //!    bases or more (50 by default for `-l 100`) with at most `(1 - i) + 0.05`
 //!    differences per base (0.35 by default) are kept (FastGA's real
