@@ -1,6 +1,6 @@
 //! `mmat compat FastGA ARGS...`: a FastGA 1.5.2 command line, run as
 //! `mmat align` (FastGA's bugs fixed, or a release copied exactly with
-//! `--fastga=1.5.2`, `1.5.1` or `1.2`): FastGA's options, defaults (8 threads, temp files in
+//! `--fastga=1.5.2`): FastGA's options, defaults (8 threads, temp files in
 //! `$TMPDIR` or `.`), `-M` and `#` soft masks (with standard `.bed` files
 //! after `#` as an extension in place of FastGA's `.1ano`; `#` or `#ROOT`,
 //! the genome's own root, for its lower-case stretches), `-L:<logfile>`,
@@ -159,10 +159,9 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     for a in args {
         if let Some(v) = a.strip_prefix("--fastga=") {
             opts.fastga = Some(match v {
-                "1.2" => FastgaVersion::V1_2,
                 "1.5" | "1.5.2" => FastgaVersion::V1_5_2,
-                "1.5.1" => FastgaVersion::V1_5_1,
-                _ => bail!("--fastga={v}: unknown FastGA version (expected 1.5.2, 1.5.1 or 1.2)"),
+                "1.2" | "1.5.1" => bail!("--fastga={v}: --fastga 1.2 and 1.5.1 are gone in mmat 0.3 (mmat 0.2.1 copies FastGA 1.2); mmat copies FastGA 1.5.2"),
+                _ => bail!("--fastga={v}: unknown FastGA version (expected 1.5.2)"),
             });
             continue;
         }
@@ -254,9 +253,8 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
     if sources.is_empty() || sources.len() > 2 {
         bail!("FastGA takes one or two genomes: mmat compat FastGA [options] GENOME1 [GENOME2] ('mmat compat FastGA --help')");
     }
-    if opts.fastga == Some(FastgaVersion::V1_2) && opts.freq > 255 {
-        bail!("The maximum allowable frequency cutoff is 255");
-    }
+    // (FastGA 1.5.2 refuses -f over 255 only for 1.2's .gix files, FastGA.c:4991, which mmat
+    // does not read; mmat 0.2's --fastga=1.2 refused it, as FastGA 1.2 did)
     if opts.freq == 0 {
         bail!("the seed frequency cutoff must be at least 1, not 0");
     }

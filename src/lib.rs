@@ -20,8 +20,7 @@
 //! Both jobs work:
 //!
 //! - [`align::align`] writes FastGA 1.5.2's PAF with FastGA's bugs fixed (or
-//!   exactly FastGA 1.5.2's, 1.5.1's or 1.2's, as
-//!   [`align::AlignOptions::fastga`] says), with or without CIGARs (`-pafx`, `-pafm`
+//!   exactly FastGA 1.5.2's, as [`align::AlignOptions::fastga`] says), with or without CIGARs (`-pafx`, `-pafm`
 //!   or `-paf`, as [`align::AlignOptions::cigar`] says), `cs:Z:` tags (`-pafs`,
 //!   `-pafS`, [`align::AlignOptions::cs`]), and soft-masking from FASTA
 //!   lower-case stretches and/or standard `.bed` files,

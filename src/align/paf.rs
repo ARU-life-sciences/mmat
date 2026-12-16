@@ -19,7 +19,6 @@
 //! (reversed on the reverse strand). The PSL line comes from the same path,
 //! less any gaps it ends with.
 
-use super::FastgaVersion;
 use super::contig::Contig;
 use super::hits::Aln;
 use crate::paf::{CigarTag, CsTag};
@@ -46,32 +45,25 @@ impl<'g> Side<'g> {
     }
 }
 
-/// Writes `\tdv:f:...`: rounded float in FastGA 1.2, truncated 4-digit
-/// integer quotient in FastGA 1.5.1 (`ALNtoPAF.c:612-617`).
+/// Writes `\tdv:f:...`: FastGA 1.5's truncated 4-digit integer quotient
+/// (`ALNtoPAF.c:612-617`; FastGA 1.2 rounded).
 #[inline]
-fn write_dv(out: &mut Vec<u8>, la: i64, matches: i64, ver: FastgaVersion) {
-    match ver {
-        FastgaVersion::V1_2 => {
-            let _ = write!(out, "\tdv:f:{:.4}", (la - matches) as f64 / la as f64);
-        }
-        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => {
-            let x = 10000 + (10000 * (la - matches)) / la;
-            let d = |k: i64| b'0' + ((x / k) % 10).unsigned_abs() as u8;
-            out.extend_from_slice(b"\tdv:f:0.");
-            out.extend_from_slice(&[d(1000), d(100), d(10), d(1)]);
-        }
-    }
+fn write_dv(out: &mut Vec<u8>, la: i64, matches: i64) {
+    let x = 10000 + (10000 * (la - matches)) / la;
+    let d = |k: i64| b'0' + ((x / k) % 10).unsigned_abs() as u8;
+    out.extend_from_slice(b"\tdv:f:0.");
+    out.extend_from_slice(&[d(1000), d(100), d(10), d(1)]);
 }
 
 /// Appends the PAF line of an alignment of `a` with `b`.
 #[inline]
-pub(crate) fn line(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln, ver: FastgaVersion) {
+pub(crate) fn line(out: &mut Vec<u8>, a: &Side, b: &Side, r: &Aln) {
     ends(out, a, b, r);
     let la = r.aepos - r.abpos;
     let block = la + (r.bepos - r.bbpos);
     let matches = (block - r.diffs) / 2;
     let _ = write!(out, "\t{matches}\t{}\t255", block / 2);
-    write_dv(out, la, matches, ver);
+    write_dv(out, la, matches);
     let _ = writeln!(out, "\tdf:i:{}", r.diffs);
 }
 
@@ -120,7 +112,6 @@ pub(crate) fn line_path(
     cigar: &Cigar,
     tag: CigarTag,
     cs: CsTag,
-    ver: FastgaVersion,
     q_buf: &mut Vec<u8>,
     t_buf: &mut Vec<u8>,
 ) {
@@ -130,7 +121,7 @@ pub(crate) fn line_path(
     let block = la + cigar.counts().deletions as i64;
     let matches = block - diffs;
     let _ = write!(out, "\t{matches}\t{block}\t255");
-    write_dv(out, la, matches, ver);
+    write_dv(out, la, matches);
     let _ = write!(out, "\tdf:i:{diffs}");
     match tag {
         CigarTag::None => {}
@@ -373,7 +364,7 @@ mod tests {
             mirror: false,
         };
         let mut out = Vec::new();
-        line(&mut out, a, b, &r, FastgaVersion::V1_2);
+        line(&mut out, a, b, &r);
         let got = String::from_utf8(out).unwrap();
         assert_eq!(got.trim_end(), f[8], "{line_}");
         true
@@ -409,8 +400,8 @@ mod tests {
                 n += check(x, y, l) as usize;
             }
         }
-        // 106 + 112 + 512 + 572 + 127 + 456 alignments
-        assert_eq!(n, 1885);
+        // 97 + 149 + 501 + 566 + 126 + 419 alignments
+        assert_eq!(n, 1858);
     }
 
     /// The same on a pair of genomes or a genome with itself: set

@@ -1,4 +1,4 @@
-//! Checks against FastGA 1.2 that need what the library keeps to itself:
+//! Checks against FastGA 1.5.2 that need what the library keeps to itself:
 //! the log of each hit and local alignment (bench/fastga_calls.sh), and how
 //! much of the index and seeds went to the temp files. The rest are in
 //! tests/align.rs, on the same genomes (tests/data/align).
@@ -39,7 +39,7 @@ fn spilled_seeds_count_the_same() {
             threads: t,
             memory,
             temp_dir: Some(dir.clone()),
-            fastga: Some(FastgaVersion::V1_2),
+            fastga: Some(FastgaVersion::V1_5_2),
             ..Default::default()
         };
         let (n, d) = run(&ga, Some(&gb), &opts, Out::Counts).unwrap();
@@ -77,7 +77,7 @@ fn by_pair(text: &str, flags: bool) -> BTreeMap<(u32, u32, u8), Vec<String>> {
 /// Each hit, its tube and every local alignment along it (with its end
 /// points, differences, trace and whether it is kept), then the alignments
 /// left once duplicates are removed and what the removal did, as FastGA
-/// 1.2's instrumented build logs them at one thread, for each contig pair,
+/// 1.5.2's instrumented build logs them at one thread, for each contig pair,
 /// in order: FG-07's skipped steps and FG-08's stale end points included.
 #[test]
 fn calls_match_fastga() {
@@ -108,7 +108,7 @@ fn calls_match_fastga() {
             let opts = AlignOptions {
                 threads: t,
                 calls: Some(log.clone()),
-                fastga: Some(FastgaVersion::V1_2),
+                fastga: Some(FastgaVersion::V1_5_2),
                 ..Default::default()
             };
             let (_, d) = run(&ga, gb.as_ref(), &opts, Out::Counts).unwrap();

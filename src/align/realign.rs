@@ -208,11 +208,9 @@ impl Realign {
     /// pairs: differences and B bases per interval), between contigs of
     /// `alen` and `blen` bases, into [`Realign::path`]; returns its
     /// differences.
-    /// `v152`: FastGA 1.5.2's `Gap_Improver`, not 1.5.1's.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn find(&mut self, a: Bases, alen: i64, b: Bases, blen: i64, e: Ends, trace: &[u16], v152: bool) -> Result<i64, Fail> {
+    pub(crate) fn find(&mut self, a: Bases, alen: i64, b: Bases, blen: i64, e: Ends, trace: &[u16]) -> Result<i64, Fail> {
         let d = self.trace_pts(a, alen, b, blen, e, trace)?;
-        Ok(d + self.gap_improver(a, alen, b, blen, e, v152))
+        Ok(d + self.gap_improver(a, alen, b, blen, e))
     }
 
     /// `Compute_Trace_PTS`: the path between each two trace points.
@@ -401,10 +399,11 @@ impl Realign {
 
     /// `Gap_Improver`: each run of gaps of one kind, with others of the same
     /// kind less than 50 bases on, is a box, realigned to the fewest gaps
-    /// and mismatches; returns the change in differences. `v152`: as FastGA
-    /// 1.5.2 does it, counting the mismatches each box's extension steps
-    /// over and starting no snake past the box's end.
-    fn gap_improver(&mut self, a: Bases, alen: i64, b: Bases, blen: i64, e: Ends, v152: bool) -> i64 {
+    /// and mismatches; returns the change in differences. As FastGA 1.5.2
+    /// does it, counting the mismatches each box's extension steps over and
+    /// starting no snake past the box's end (FG-25 and FG-26: 1.5.1 and 1.2
+    /// did neither).
+    fn gap_improver(&mut self, a: Bases, alen: i64, b: Bases, blen: i64, e: Ends) -> i64 {
         // align.c reads both from 1
         let a1 = |i: i64| a.at(i - 1);
         let b1 = |i: i64| b.at(i - 1);
@@ -537,7 +536,7 @@ impl Realign {
                                 g = u;
                             }
                         }
-                        if v152 && pp > lpos {
+                        if pp > lpos {
                             pp = lpos;
                         }
                         pp += $snake(pp, mm);
@@ -561,7 +560,7 @@ impl Realign {
                         break;
                     }
                     fpos -= 1;
-                    hamm += v152 as i64;
+                    hamm += 1;
                 }
                 let lim = if x >= tn {
                     alen
@@ -574,7 +573,7 @@ impl Realign {
                         break;
                     }
                     lpos += 1;
-                    hamm += v152 as i64;
+                    hamm += 1;
                 }
                 f.push(fpos + snake(fpos, fpos - fdag));
                 for _ in d..fdag {
@@ -622,7 +621,7 @@ impl Realign {
                         break;
                     }
                     fpos -= 1;
-                    hamm += v152 as i64;
+                    hamm += 1;
                 }
                 let lim = if x >= tn {
                     blen
@@ -635,7 +634,7 @@ impl Realign {
                         break;
                     }
                     lpos += 1;
-                    hamm += v152 as i64;
+                    hamm += 1;
                 }
                 f.push(fpos + snake(fpos + fdag, fpos));
                 for _ in fdag..d {
@@ -760,8 +759,6 @@ pub(crate) struct Paths<'g> {
     lists: &'g [Vec<u16>],
     /// per-contig slot so threads on distinct A contigs never block each other
     loaded: Vec<Mutex<Weak<Vec<u8>>>>,
-    /// FastGA 1.5.2's `Gap_Improver` (1.5.1's and 1.2's otherwise)
-    v152: bool,
 }
 
 /// One thread's memory for finding paths.
@@ -806,10 +803,9 @@ impl<'g> Paths<'g> {
         b: &'g Genome,
         cb: &'g [Contig],
         lists: &'g [Vec<u16>],
-        v152: bool,
     ) -> Paths<'g> {
         let loaded = (0..ca.len()).map(|_| Mutex::new(Weak::new())).collect();
-        Paths { a, ca, b, cb, lists, loaded, v152 }
+        Paths { a, ca, b, cb, lists, loaded }
     }
 
     /// A's contig `actg`, loaded once while any thread is on it, without
@@ -858,7 +854,7 @@ impl<'g> Paths<'g> {
             None => Bases::new(w.a.as_ref().map_or(&[][..], |y| &y.1[..]), A_ZERO, &w.miss),
         };
         let b = Bases::new(&w.b, w.bzero, &w.miss);
-        w.re.find(a, ca.len as i64, b, cb.len as i64, ends(x), trace, self.v152)
+        w.re.find(a, ca.len as i64, b, cb.len as i64, ends(x), trace)
     }
 
     /// The path of alignment `x`, once [`Paths::find`] has found it, as a
@@ -960,8 +956,8 @@ mod tests {
             want.push((f[..9].join("\t"), f[9..24].join("\t"), f[24..39].join("\t"), f[39..].join("\t")));
         }
         let lists = [list];
-        // FastGA 1.2's lines
-        let paths = Paths::new(ga, &ca, gb, &cb, &lists, false);
+        // FastGA 1.5.2's lines
+        let paths = Paths::new(ga, &ca, gb, &cb, &lists);
         let (mut w, mut wp) = (Worker::default(), Worker::default());
         let mut bad = Vec::new();
         let mut missed = 0;
@@ -991,7 +987,6 @@ mod tests {
                 &c,
                 CigarTag::Eqx,
                 crate::paf::CsTag::None,
-                crate::align::FastgaVersion::V1_2,
                 &mut qb,
                 &mut tb,
             );
@@ -1004,7 +999,6 @@ mod tests {
                 &c,
                 CigarTag::M,
                 crate::paf::CsTag::None,
-                crate::align::FastgaVersion::V1_2,
                 &mut qb,
                 &mut tb,
             );
@@ -1050,6 +1044,7 @@ mod tests {
             eprintln!("{name} {rec}\n  FastGA {want}\n  mmat   {got}");
         }
         assert_eq!(bad.len(), 0, "{} lines differ", bad.len());
-        assert_eq!(n, 1885);
+        // 97 + 149 + 501 + 566 + 126 + 419 alignments
+        assert_eq!(n, 1858);
     }
 }

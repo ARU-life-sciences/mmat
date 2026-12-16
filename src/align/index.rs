@@ -1,12 +1,10 @@
 //! FastGA's genome index (GIXmake): the 40-mers that start or end at a
 //! (12,8) closed syncmer, on both strands, sorted.
 //!
-//! In FastGA 1.5.1 (the default), s-mers are ordered by GIXmake's `TMap`
-//! permutation, every syncmer 40-mer is kept in the index (with frequency
-//! filtering deferred to the adaptive seed merge), and each position carries
-//! its soft-mask prefix length (`pbg`, 0..=40); in FastGA 1.2 mode, s-mers
-//! use GIXmake 1.2's `hash` and 40-mers seen `freq` or more times in one
-//! genome are dropped from its index.
+//! As in FastGA 1.5, s-mers are ordered by GIXmake's `TMap` permutation,
+//! every syncmer 40-mer is kept in the index (with frequency filtering
+//! deferred to the adaptive seed merge), and each position carries its
+//! soft-mask prefix length (`pbg`, 0..=40).
 //!
 //! As FastGA does, mmat scans each genome once and keeps the index in
 //! parts by first 6-mer ([`PARTS`] of them), in memory up to a limit and beyond
@@ -18,7 +16,6 @@
 
 use std::ops::Range;
 
-use super::FastgaVersion;
 use super::contig::Contig;
 use super::mask::ContigMasks;
 use super::store::{Block, Store};
@@ -47,19 +44,7 @@ pub(crate) const PARTS: usize = 1 << 12;
 /// first 6 bases are the part index).
 pub(crate) const META: u128 = (1u128 << 60) - 1;
 
-/// GIXmake 1.2's `hash`: a shuffle of the 256 4-mers, used to order s-mers.
-const HASH: [u32; 256] = {
-    let mut h = [0u32; 256];
-    let mut x = 0;
-    while x < 256 {
-        let (i1, i2, i3, i4) = (x >> 6, (x >> 4) & 3, (x >> 2) & 3, x & 3);
-        h[x] = ((i1 << 6) | (((i2 + 1) & 3) << 4) | (((i3 + 2) & 3) << 2) | ((i4 + 3) & 3)) as u32;
-        x += 1;
-    }
-    h
-};
-
-/// GIXmake 1.5.1's `TMap`: 256-entry permutation of 4-mers used to order s-mers.
+/// GIXmake 1.5's `TMap`: 256-entry permutation of 4-mers used to order s-mers.
 const TMAP: [u32; 256] = [
     0xff, 0xd4, 0xf5, 0xfd, 0xe4, 0xad, 0x21, 0xa5, 0xed, 0x64, 0xbf, 0xa9, 0xf3, 0x70, 0xd6, 0xf0,
     0xca, 0x89, 0xcb, 0xc9, 0x82, 0x9d, 0x13, 0x79, 0x0a, 0x0f, 0x25, 0x19, 0x3e, 0x47, 0xa3, 0xa8,
@@ -265,10 +250,9 @@ pub(crate) fn scan_index(
     contigs: &[Contig],
     pack: Packing,
     threads: usize,
-    ver: FastgaVersion,
     parts: &Store<u64>,
 ) -> Result<()> {
-    scan_index_in(g, contigs, pack, threads, ver, parts, STRETCH)
+    scan_index_in(g, contigs, pack, threads, parts, STRETCH)
 }
 
 fn scan_index_in(
@@ -276,14 +260,12 @@ fn scan_index_in(
     contigs: &[Contig],
     pack: Packing,
     threads: usize,
-    ver: FastgaVersion,
     parts: &Store<u64>,
     stretch: u64,
 ) -> Result<()> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let v15 = ver.is_v15();
     // the stretches are about the same size, and each gives nothing back
     let items = stretches(contigs, stretch);
     let workers = par::resolve(threads).min(items.len().max(1));
@@ -315,11 +297,7 @@ fn scan_index_in(
                                 sc.put(b, pack.post(ci, j, true), parts);
                             }
                         };
-                        if v15 {
-                            scan_contig_with::<true>(c.len, sp.lo, codes, put);
-                        } else {
-                            scan_contig_with::<false>(c.len, sp.lo, codes, put);
-                        }
+                        scan_contig_with(c.len, sp.lo, codes, put);
                     }
                     if let Some(e) = sc.failed.take() {
                         stop.store(true, Ordering::Relaxed);
@@ -434,15 +412,11 @@ pub(crate) fn entries(
 /// s-mer's value is at most those of the three inside it, or its last
 /// s-mer's value is at most those of the other four.
 #[inline]
-fn smer_val<const V15: bool>(hi: usize, lo8: usize) -> u32 {
-    if V15 {
-        ((TMAP[hi] << 8) | TMAP[lo8]).min((TMAP[RC4[lo8] as usize] << 8) | TMAP[RC4[hi] as usize])
-    } else {
-        (HASH[hi] * 251 + HASH[lo8]).min(HASH[RC4[hi] as usize] * 251 + HASH[RC4[lo8] as usize])
-    }
+fn smer_val(hi: usize, lo8: usize) -> u32 {
+    ((TMAP[hi] << 8) | TMAP[lo8]).min((TMAP[RC4[lo8] as usize] << 8) | TMAP[RC4[hi] as usize])
 }
 
-pub(crate) fn scan_contig_with<const V15: bool>(
+pub(crate) fn scan_contig_with(
     len: u64,
     lo: u64,
     codes: impl Iterator<Item = u8>,
@@ -483,7 +457,7 @@ pub(crate) fn scan_contig_with<const V15: bool>(
         // the s-mer starting at i is complete
         let i = lo + q - 7;
         let (hi, lo8) = (((e >> 8) & 0xff) as usize, (e & 0xff) as usize);
-        let v = smer_val::<V15>(hi, lo8);
+        let v = smer_val(hi, lo8);
         if i >= lo + SOFF {
             let inner = w1.min(w2).min(w3);
             let syncmer = (v <= w4.min(inner)) | (w4 <= inner);
@@ -503,7 +477,7 @@ pub(crate) fn scan_contig_with<const V15: bool>(
 /// [`scan_contig`] as it was, one syncmer at a time: the reference for
 /// its test.
 #[cfg(test)]
-fn scan_contig_ref<const V15: bool>(
+fn scan_contig_ref(
     len: u64,
     lo: u64,
     codes: impl Iterator<Item = u8>,
@@ -524,7 +498,7 @@ fn scan_contig_ref<const V15: bool>(
         // the s-mer starting at i is complete
         let i = lo + q - 7;
         let (hi, lo8) = ((e8 >> 8) as usize, (e8 & 0xff) as usize);
-        let v = smer_val::<V15>(hi, lo8);
+        let v = smer_val(hi, lo8);
         val[(i & 7) as usize] = v;
         first[(i & 7) as usize] = hi as u8;
         if i < lo + SOFF {
@@ -618,13 +592,6 @@ impl Table<'_> {
         self.start[i + 1] - self.start[i]
     }
 
-    /// The index of the `i`th 40-mer's first position among all the
-    /// part's positions (`len()` for the end).
-    #[inline]
-    pub fn first(&self, i: usize) -> u32 {
-        self.start[i]
-    }
-
     /// The entries of 40-mers `r` (their positions through [`post`]).
     #[inline]
     pub fn entries(&self, r: Range<usize>) -> &[u128] {
@@ -663,15 +630,11 @@ pub(crate) fn mask_len(entry: u128) -> u32 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IndexCounts {
-    /// Distinct 40-mers kept in the index (in FastGA 1.5, all sampled
-    /// distinct 40-mers; in FastGA 1.2, those seen fewer than `freq` times).
+    /// Distinct 40-mers in the index (all those sampled: FastGA 1.5's
+    /// GIXmake drops none).
     pub kmers_kept: u64,
-    /// Distinct 40-mers dropped while building the index (0 in FastGA 1.5).
-    pub kmers_dropped: u64,
-    /// Positions of every 40-mer, kept or dropped.
+    /// Positions of every 40-mer.
     pub positions: u64,
-    /// Positions of the dropped 40-mers (0 in FastGA 1.5).
-    pub positions_dropped: u64,
     /// GIXmake 1.5's `ktot` denominator (`seqtot - 39 * ncontig`, after
     /// `short_GDB_fix`), for its `-v` `Sampled:` percentage.
     pub(crate) ktot: i64,
@@ -680,27 +643,9 @@ pub struct IndexCounts {
 impl IndexCounts {
     pub(crate) fn add(&mut self, o: &IndexCounts) {
         self.kmers_kept += o.kmers_kept;
-        self.kmers_dropped += o.kmers_dropped;
         self.positions += o.positions;
-        self.positions_dropped += o.positions_dropped;
     }
 
-    /// GIXmake's two lines. Its "kept" positions are all positions less
-    /// twice the dropped ones, as a share of all less the dropped (so the
-    /// two shares add up to 100%); this gives the same numbers.
-    pub fn fastga_lines(&self) -> String {
-        let (e, d) = (self.positions as i64, self.positions_dropped as i64);
-        let base = (e - d) as f64;
-        format!(
-            "  Kept:    {:11} kmers, {:11}({:5.1}%) positions\n  Dropped: {:11} kmers, {:11}({:5.1}%) positions\n",
-            self.kmers_kept,
-            e - 2 * d,
-            (e - 2 * d) as f64 * 100.0 / base,
-            self.kmers_dropped,
-            d,
-            d as f64 * 100.0 / base
-        )
-    }
 }
 
 /// Computes GIXmake 1.5's `ktot` (`gdb->seqtot - (KMER - 1) * gdb->ncontig`
@@ -717,8 +662,8 @@ pub(crate) fn gixmake_ktot(contigs: &[Contig], threads: usize) -> i64 {
 }
 
 impl IndexCounts {
-    /// GIXmake 1.5.1's `Sampled:` line.
-    pub(crate) fn fastga_lines_v15(&self) -> String {
+    /// GIXmake 1.5's `-v` line (`Sampled:`).
+    pub fn fastga_lines(&self) -> String {
         let pct = if self.ktot != 0 {
             (100.0 * self.positions as f64) / self.ktot as f64
         } else {
@@ -728,45 +673,24 @@ impl IndexCounts {
     }
 }
 
-/// Sorts one part's entries and builds its lookup [`Table`]. In FastGA 1.2
-/// mode, 40-mers seen `freq` or more times are dropped in place; in FastGA
-/// 1.5 mode, all 40-mers are kept (`GIXmake` has no `-f`).
-pub(crate) fn table<'a>(
-    part: usize,
-    keys: &'a mut [u128],
-    freq: u32,
-    ver: FastgaVersion,
-    n: &mut IndexCounts,
-) -> Table<'a> {
+/// Sorts one part's entries and builds its lookup [`Table`]; all 40-mers
+/// are kept (FastGA 1.5's `GIXmake` has no `-f`).
+pub(crate) fn table<'a>(part: usize, keys: &'a mut [u128], n: &mut IndexCounts) -> Table<'a> {
     keys.sort_unstable();
     n.positions += keys.len() as u64;
-    let drop_at = match ver {
-        FastgaVersion::V1_2 => freq as usize,
-        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => usize::MAX,
-    };
     let mut start = vec![0u32];
-    let (mut i, mut w) = (0, 0);
+    let mut i = 0;
     while i < keys.len() {
         let k = keys[i] >> 60;
         let mut j = i + 1;
         while j < keys.len() && keys[j] >> 60 == k {
             j += 1;
         }
-        let c = j - i;
-        if c >= drop_at {
-            n.kmers_dropped += 1;
-            n.positions_dropped += c as u64;
-        } else {
-            n.kmers_kept += 1;
-            if w != i {
-                keys.copy_within(i..j, w);
-            }
-            w += c;
-            start.push(w as u32);
-        }
+        n.kmers_kept += 1;
+        start.push(j as u32);
         i = j;
     }
-    Table { part, keys: &keys[..w], start }
+    Table { part, keys, start }
 }
 
 #[cfg(test)]
@@ -776,9 +700,6 @@ mod tests {
     #[test]
     fn tables_match_gixmake() {
         // GIXmake's printed table starts and ends so
-        assert_eq!(&HASH[..4], &[0x1b, 0x18, 0x19, 0x1a]);
-        assert_eq!(HASH[255], 0xc6);
-        assert_eq!(HASH[0x40], 0x5b);
         assert_eq!(&TMAP[..4], &[0xff, 0xd4, 0xf5, 0xfd]);
         assert_eq!(TMAP[255], 0xfe);
         // aacg -> cgtt
@@ -829,7 +750,7 @@ mod tests {
         let g = Genome::from_seqs([("s1", s1.as_str()), ("s2", s2.as_str()), ("s3", s3.as_str())]);
         let c = super::super::contig::contigs(&g);
         let p = Packing::new(&c).unwrap();
-        for ver in [FastgaVersion::V1_2, FastgaVersion::V1_5_2] {
+        {
             // one scan of each contig
             let mut want = Vec::new();
             for (ci, ct) in c.iter().enumerate() {
@@ -843,17 +764,13 @@ mod tests {
                         want.push((b, p.post(ci as u32, j, true)));
                     }
                 };
-                if ver.is_v15() {
-                    scan_contig_with::<true>(ct.len, 0, codes, push);
-                } else {
-                    scan_contig_with::<false>(ct.len, 0, codes, push);
-                }
+                scan_contig_with(ct.len, 0, codes, push);
             }
             want.sort_unstable();
             // stretches of any size, and the parts in memory or spilled
             for (stretch, limit) in [(64, 1 << 30), (100, 4096), (640, 1 << 30), (STRETCH, 0)] {
                 let parts = Store::new("test", PARTS, limit, &std::env::temp_dir());
-                scan_index_in(&g, &c, p, 3, ver, &parts, stretch).unwrap();
+                scan_index_in(&g, &c, p, 3, &parts, stretch).unwrap();
                 let mut got = Vec::new();
                 for b in 0..PARTS {
                     for k in entries(&g, &c, p, None, &parts, b).unwrap() {
@@ -870,7 +787,7 @@ mod tests {
                     }
                 }
                 got.sort_unstable();
-                assert_eq!(got, want, "{ver:?} stretch {stretch}");
+                assert_eq!(got, want, "stretch {stretch}");
                 assert_eq!(parts.spilled() > 0, limit < 1 << 20, "stretch {stretch}");
             }
             assert!(want.len() > 1500, "{} entries", want.len());
@@ -895,14 +812,9 @@ mod tests {
                     continue;
                 }
                 let (mut a, mut b) = (Vec::new(), Vec::new());
-                scan_contig_with::<false>(len, lo, codes[lo as usize..].iter().copied(), |j, f, r| a.push((j, f, r)));
-                scan_contig_ref::<false>(len, lo, codes[lo as usize..].iter().copied(), |j, f, r| b.push((j, f, r)));
-                assert_eq!(a, b, "v1.2 len {len} lo {lo}");
-
-                let (mut a15, mut b15) = (Vec::new(), Vec::new());
-                scan_contig_with::<true>(len, lo, codes[lo as usize..].iter().copied(), |j, f, r| a15.push((j, f, r)));
-                scan_contig_ref::<true>(len, lo, codes[lo as usize..].iter().copied(), |j, f, r| b15.push((j, f, r)));
-                assert_eq!(a15, b15, "v1.5 len {len} lo {lo}");
+                scan_contig_with(len, lo, codes[lo as usize..].iter().copied(), |j, f, r| a.push((j, f, r)));
+                scan_contig_ref(len, lo, codes[lo as usize..].iter().copied(), |j, f, r| b.push((j, f, r)));
+                assert_eq!(a, b, "len {len} lo {lo}");
             }
         }
     }

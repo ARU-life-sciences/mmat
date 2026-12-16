@@ -131,9 +131,8 @@ fn parse_align_format(s: &str) -> Result<AlignFormat, String> {
 fn parse_fastga_version(s: &str) -> Result<FastgaVersion, String> {
     match s {
         "1.5" | "1.5.2" => Ok(FastgaVersion::V1_5_2),
-        "1.5.1" => Ok(FastgaVersion::V1_5_1),
-        "1.2" => Ok(FastgaVersion::V1_2),
-        _ => Err(format!("'{s}' is not a supported FastGA version (expected 1.5.2, 1.5.1 or 1.2)")),
+        "1.2" | "1.5.1" => Err(format!("'{s}': --fastga 1.2 and 1.5.1 are gone in mmat 0.3 (mmat 0.2.1 copies FastGA 1.2); mmat copies FastGA 1.5.2")),
+        _ => Err(format!("'{s}' is not a supported FastGA version (expected 1.5.2)")),
     }
 }
 
@@ -219,8 +218,8 @@ struct AlignArgs {
     /// the target genome (may be repeated; unioned)
     #[arg(long = "mask-target", value_name = "BED")]
     mask_target: Vec<PathBuf>,
-    /// Copy this FastGA release exactly, bugs and all: 1.5.2 (or 1.5), 1.5.1
-    /// or 1.2 [default: FastGA 1.5.2 with the bugs mmat knows of fixed]
+    /// Copy this FastGA release exactly, bugs and all: 1.5.2 (or 1.5)
+    /// [default: FastGA 1.5.2 with the bugs mmat knows of fixed]
     #[arg(long, value_name = "VER", value_parser = parse_fastga_version)]
     fastga: Option<FastgaVersion>,
     /// Hold this much of the index and seeds in memory (e.g. 2G), and write
@@ -635,12 +634,12 @@ fn place_tsv(queries: &Genome, target: &Target, opts: &SearchOptions, mut w: imp
 /// target's index when a genome is aligned with itself.
 fn counts_tsv(n: &Counts) -> String {
     let index = |x: Option<&IndexCounts>| match x {
-        Some(i) => format!("{}\t{}\t{}\t{}", i.kmers_kept, i.kmers_dropped, i.positions, i.positions_dropped),
-        None => "*\t*\t*\t*".to_string(),
+        Some(i) => format!("{}\t{}", i.kmers_kept, i.positions),
+        None => "*\t*".to_string(),
     };
     let mut head = String::from("#");
     for side in ["query", "target"] {
-        for f in ["kmers_kept", "kmers_dropped", "positions", "positions_dropped"] {
+        for f in ["kmers_kept", "positions"] {
             head += &format!("{side}_{f}\t");
         }
     }

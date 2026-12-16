@@ -27,7 +27,6 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use super::FastgaVersion;
 use super::contig::Contig;
 use super::index::{KMER, PARTS, Packing, PartPositions, TMER};
 use crate::{Error, Genome, Result};
@@ -104,23 +103,13 @@ pub(crate) fn fingerprint(g: &Genome, contigs: &[Contig]) -> u64 {
 }
 
 /// Where the saved index of a genome with this hash is, in `dir`.
-pub(crate) fn path(dir: &Path, hash: u64, ver: FastgaVersion) -> PathBuf {
-    dir.join(format!("{hash:016x}.{}.mmai", tag(ver)))
+/// (`v15`: FastGA 1.5's index; mmat 0.2's `--fastga 1.2` saved `v12` ones.)
+pub(crate) fn path(dir: &Path, hash: u64) -> PathBuf {
+    dir.join(format!("{hash:016x}.v15.mmai"))
 }
 
-fn tag(ver: FastgaVersion) -> &'static str {
-    match ver {
-        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => "v15",
-        FastgaVersion::V1_2 => "v12",
-    }
-}
-
-fn release(ver: FastgaVersion) -> u32 {
-    match ver {
-        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => 15,
-        FastgaVersion::V1_2 => 12,
-    }
-}
+/// The FastGA release whose index a file holds, in its header.
+const RELEASE: u32 = 15;
 
 /// The bytes a position takes for these contigs.
 pub(crate) fn width(contigs: &[Contig], pack: Packing) -> usize {
@@ -178,7 +167,7 @@ impl Saved {
     /// Opens the saved index at `path`, if there is one, for a genome with
     /// this hash, these contigs and this packing; a file there that is not
     /// one, or not this genome's, is an error.
-    pub(crate) fn open(path: &Path, hash: u64, ver: FastgaVersion, contigs: &[Contig], pack: Packing) -> Result<Option<Saved>> {
+    pub(crate) fn open(path: &Path, hash: u64, contigs: &[Contig], pack: Packing) -> Result<Option<Saved>> {
         let file = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -201,7 +190,7 @@ impl Saved {
         }
         let want = Header {
             hash,
-            ver: release(ver),
+            ver: RELEASE,
             width: width(contigs, pack),
             contigs: contigs.len() as u64,
             bases: contigs.iter().map(|c| c.len).sum(),
@@ -306,7 +295,6 @@ impl Writer {
         path: &Path,
         side: usize,
         hash: u64,
-        ver: FastgaVersion,
         contigs: &[Contig],
         pack: Packing,
         counts: &[u64],
@@ -318,7 +306,7 @@ impl Writer {
         }
         let h = Header {
             hash,
-            ver: release(ver),
+            ver: RELEASE,
             width: width(contigs, pack),
             contigs: contigs.len() as u64,
             bases: contigs.iter().map(|c| c.len).sum(),

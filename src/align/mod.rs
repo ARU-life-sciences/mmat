@@ -113,28 +113,15 @@ use store::{Block, Store};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FastgaVersion {
-    /// FastGA 1.2: `(12,8)` syncmers under GIXmake 1.2's hash, 40-mers seen
-    /// `freq` or more times dropped from each genome's index before merging,
-    /// and rounded `dv:f:` values.
-    V1_2,
-    /// FastGA 1.5.1: GIXmake 1.5's `TMap` syncmers, all syncmer 40-mers kept
-    /// in the index and filtered by `freq` during the adaptive seed merge,
-    /// optional soft-masking (`-M` and/or BED interval masks), and ALNtoPAF
-    /// 1.5's truncated `dv:f:` and `cs:Z:` tags (`-pafs` / `-pafS`).
-    V1_5_1,
-    /// FastGA 1.5.2 (what mmat follows): 1.5.1's seeds and alignments, with the
-    /// paths of `-pafx`, `-pafm`, `-pafs`, `-pafS` and `-psl` found as its
-    /// `Gap_Improver` finds them (FG-25 and FG-26 fixed), so their `df:i:`
-    /// equals the CIGAR's differences.
+    /// FastGA 1.5.2 (tag v1.5.2, 7b3e108): GIXmake 1.5's `TMap` syncmers,
+    /// all syncmer 40-mers kept in the index and filtered by `freq` during
+    /// the adaptive seed merge, optional soft-masking (`-M` and/or BED
+    /// interval masks), ALNtoPAF 1.5's truncated `dv:f:` and `cs:Z:` tags
+    /// (`-pafs` / `-pafS`), and the paths of `-pafx`, `-pafm`, `-pafs`,
+    /// `-pafS` and `-psl` found as its `Gap_Improver` finds them. (mmat 0.2
+    /// also copied FastGA 1.2 and 1.5.1.)
     #[default]
     V1_5_2,
-}
-
-impl FastgaVersion {
-    /// GIXmake and FastGA 1.5's index and seeds (1.5.1 and 1.5.2).
-    pub(crate) fn is_v15(self) -> bool {
-        self != FastgaVersion::V1_2
-    }
 }
 
 /// Settings for aligning two genomes. Each is the FastGA option named.
@@ -219,8 +206,8 @@ pub struct AlignOptions {
     /// A folder to keep each genome's index in, and to find it in later
     /// runs (`--index-dir`; `None`, the default, for none). A genome's index
     /// found there is read rather than made again, which saves its scan and
-    /// sort; one not found is made and saved there. A file is named after a hash of the genome's bases and
-    /// contigs, and of the FastGA release, and serves any masks and `-f`. It
+    /// sort; one not found is made and saved there. A file is named after a
+    /// hash of the genome's bases and contigs, and serves any masks and `-f`. It
     /// takes about 5 bytes a position: some 7 GB for a 2 Gb mammal.
     /// [`Counts::index_files`] says which were read and which written.
     pub index_dir: Option<PathBuf>,
@@ -232,14 +219,6 @@ pub struct AlignOptions {
     /// the instrumented FastGA of `bench/fastga_calls.sh` writes them
     /// (`MMAT_CALLS` in the environment names one for the command).
     pub(crate) calls: Option<PathBuf>,
-}
-
-impl AlignOptions {
-    /// The FastGA release whose index, seeds and output formats a run
-    /// follows: the one copied, or 1.5.2.
-    pub(crate) fn base(&self) -> FastgaVersion {
-        self.fastga.unwrap_or(FastgaVersion::V1_5_2)
-    }
 }
 
 impl Default for AlignOptions {
@@ -392,16 +371,7 @@ impl Counts {
         if self.index_b.is_none() {
             seeds = seeds.replace("per genome position", "per G1 position");
         }
-        let (ia, ib) = match opts.base() {
-            FastgaVersion::V1_2 => (
-                self.index_a.fastga_lines(),
-                self.index_b.map(|b| b.fastga_lines()).unwrap_or_default(),
-            ),
-            FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => (
-                self.index_a.fastga_lines_v15(),
-                self.index_b.map(|b| b.fastga_lines_v15()).unwrap_or_default(),
-            ),
-        };
+        let (ia, ib) = (self.index_a.fastga_lines(), self.index_b.map(|b| b.fastga_lines()).unwrap_or_default());
         format!(
             "{ia}{ib}{seeds}  Total hits over {}bp = {}, {} aln's, {} non-redundant aln's of ave len {}\n",
             opts.chain_min,
@@ -474,7 +444,6 @@ impl Side {
     fn new(
         g: &Genome,
         threads: usize,
-        ver: FastgaVersion,
         fix: Fixes,
         implicit_mask: bool,
         mask_beds: &[PathBuf],
@@ -491,14 +460,14 @@ impl Side {
         let mut save = None;
         if let Some(d) = index_dir {
             let hash = saved::fingerprint(g, &contigs);
-            let path = saved::path(d, hash, ver);
-            if let Some(s) = saved::Saved::open(&path, hash, ver, &contigs, pack)? {
+            let path = saved::path(d, hash);
+            if let Some(s) = saved::Saved::open(&path, hash, &contigs, pack)? {
                 return Ok(Side { contigs, pack, longest, masks, parts: Positions::Saved(s), save });
             }
             save = Some((path, hash));
         }
         let parts = Store::new("index", index::PARTS, limit, dir);
-        scan_index(g, &contigs, pack, threads, ver, &parts)?;
+        scan_index(g, &contigs, pack, threads, &parts)?;
         Ok(Side { contigs, pack, longest, masks, parts: Positions::Scan(parts), save })
     }
 
@@ -520,10 +489,10 @@ impl Side {
 
     /// A writer for its saved index, if it is to be saved; `side` keeps the
     /// two genomes' temp files apart.
-    fn writer(&self, side: usize, ver: FastgaVersion) -> Result<Option<saved::Writer>> {
+    fn writer(&self, side: usize) -> Result<Option<saved::Writer>> {
         let Some((path, hash)) = &self.save else { return Ok(None) };
         let counts: Vec<u64> = (0..index::PARTS).map(|p| self.parts.len(p) as u64).collect();
-        saved::Writer::create(path, side, *hash, ver, &self.contigs, self.pack, &counts).map(Some)
+        saved::Writer::create(path, side, *hash, &self.contigs, self.pack, &counts).map(Some)
     }
 
     /// The saved index it was read from, as [`Counts::index_files`] has it.
@@ -668,16 +637,9 @@ fn path_of(found: &realign::Paths, w: &mut realign::Worker, x: &hits::Aln, ca: &
 
 /// The counts, and the alignments as `out` asks.
 pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out) -> Result<(Counts, Diag)> {
-    let ver = opts.base();
     let fix = Fixes::new(opts.fastga.is_some());
-    match ver {
-        FastgaVersion::V1_2 if !(1..=255).contains(&opts.freq) => {
-            return Err(Error::Invalid(format!("the seed frequency cutoff must be 1 to 255, not {}", opts.freq)));
-        }
-        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 if opts.freq == 0 => {
-            return Err(Error::Invalid("the seed frequency cutoff must be at least 1, not 0".into()));
-        }
-        _ => {}
+    if opts.freq == 0 {
+        return Err(Error::Invalid("the seed frequency cutoff must be at least 1, not 0".into()));
     }
     if opts.align_min <= 50 {
         return Err(Error::Invalid(format!(
@@ -697,19 +659,6 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     if b.is_none() && !opts.mask_b.is_empty() {
         return Err(Error::Invalid("mask_b cannot be set when aligning a genome with itself (use mask_a)".into()));
     }
-    // FastGA 1.2 has neither soft masks nor ALNtoPAF's cs:Z: tags (its usage
-    // lists -paf[mx], -psl and no -M or #), so there is nothing to match
-    if ver == FastgaVersion::V1_2 {
-        let masked = opts.soft_mask || opts.implicit_mask.contains(&true) || !opts.mask_a.is_empty() || !opts.mask_b.is_empty();
-        if masked {
-            return Err(Error::Invalid(
-                "soft masks (-M, --mask-query, --mask-target, #) are FastGA 1.5's: FastGA 1.2 has none".into(),
-            ));
-        }
-        if opts.cs != CsTag::None {
-            return Err(Error::Invalid("cs:Z: tags (-pafs, -pafS) are FastGA 1.5's: FastGA 1.2 writes none".into()));
-        }
-    }
     let threads = par::resolve(opts.threads);
     let mut clock = Clock::new();
     let bases = a.total_len() + b.map_or(0, |b| b.total_len());
@@ -728,9 +677,9 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     if let Some(d) = index_dir {
         std::fs::create_dir_all(d).map_err(|e| Error::io(d, e))?;
     }
-    let sa = Side::new(a, threads, ver, fix, imp_a, &opts.mask_a, share(a), &dir, index_dir)?;
+    let sa = Side::new(a, threads, fix, imp_a, &opts.mask_a, share(a), &dir, index_dir)?;
     let sb = match b {
-        Some(b) => Some(Side::new(b, threads, ver, fix, imp_b, &opts.mask_b, share(b), &dir, index_dir)?),
+        Some(b) => Some(Side::new(b, threads, fix, imp_b, &opts.mask_b, share(b), &dir, index_dir)?),
         None => None,
     };
     let use_mask = opts.soft_mask || sa.masks.is_some() || sb.as_ref().is_some_and(|s| s.masks.is_some());
@@ -744,9 +693,9 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     }
     clock.lap("index scan");
     // the saved indexes to write, each part as it is sorted
-    let wa = sa.writer(0, ver)?;
+    let wa = sa.writer(0)?;
     let wb = match &sb {
-        Some(s) => s.writer(1, ver)?,
+        Some(s) => s.writer(1)?,
         None => None,
     };
     let other = sb.as_ref().unwrap_or(&sa);
@@ -825,9 +774,8 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
                 _ => Vec::new(),
             };
             out.spent[0] = t.elapsed();
-            // a part to save is sorted first, then written before table()
-            // drops any 40-mers (FastGA 1.2's -f): table()'s sort of it is
-            // then one pass
+            // a part to save is sorted and written first: table()'s sort of
+            // it is then one pass
             let t = Instant::now();
             if wa.is_some() {
                 ka.sort_unstable();
@@ -847,8 +795,8 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let t = Instant::now();
             let mut seeds = pending[slot].lock().unwrap();
             let mut failed = None;
-            let ta = table(part, &mut ka, opts.freq, ver, &mut out.index_a);
-            let tb = sb.is_some().then(|| table(part, &mut kb, opts.freq, ver, &mut out.index_b));
+            let ta = table(part, &mut ka, &mut out.index_a);
+            let tb = sb.is_some().then(|| table(part, &mut kb, &mut out.index_b));
             out.spent[1] = sorting + t.elapsed();
             let t = Instant::now();
             let mut put = |x: u64, y: u64, len: u32| {
@@ -868,12 +816,12 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
                 }
             };
             if let Some(tb) = &tb {
-                seeds::merge(&ta, tb, opts.freq, use_mask, ver, &mut out.counts, &mut put);
+                seeds::merge(&ta, tb, opts.freq, use_mask, &mut out.counts, &mut put);
                 if opts.symmetric {
-                    seeds::merge_symmetric(tb, &ta, opts.freq, use_mask, ver, &mut out.counts, &mut put);
+                    seeds::merge_symmetric(tb, &ta, opts.freq, use_mask, &mut out.counts, &mut put);
                 }
             } else {
-                seeds::merge_self(&ta, opts.freq, use_mask, ver, &mut raws[slot].lock().unwrap(), &mut put);
+                seeds::merge_self(&ta, opts.freq, use_mask, &mut raws[slot].lock().unwrap(), &mut put);
             }
             if let Some(e) = failed {
                 return Err(e);
@@ -941,9 +889,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     if let (Some(ib), Some(cb)) = (&mut n.index_b, &cb) {
         ib.ktot = gixmake_ktot(cb, threads);
     }
-    if ver.is_v15() {
-        n.seeds.positions = ca.iter().map(|c| c.len).sum();
-    }
+    n.seeds.positions = ca.iter().map(|c| c.len).sum();
     diag.seeds_spilled = store.spilled();
 
     // the buckets, as many at once as the budget holds: the index is gone
@@ -1163,7 +1109,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         par::sort_by_key(&mut found, threads, |x| (x.actg, x.abpos, x.bctg, x.comp));
     }
     let cbs = cb.as_deref().unwrap_or(&ca);
-    let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists, ver == FastgaVersion::V1_5_2);
+    let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists);
     match out {
         Out::Counts => {}
         Out::Paf(out) if paths => {
@@ -1174,7 +1120,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let cs = opts.cs;
             let misses = with_paths(&found, threads, |w, x, buf: &mut Vec<u8>| {
                 let (diffs, c) = path_of(&found_paths, w, x, &ca, cbs)?;
-                paf::line_path(buf, &sa, sb, x, diffs, &c, tag, cs, ver, &mut w.q_buf, &mut w.t_buf);
+                paf::line_path(buf, &sa, sb, x, diffs, &c, tag, cs, &mut w.q_buf, &mut w.t_buf);
                 Ok(())
             }, |buf: Vec<u8>| Ok(out.write_all(&buf)?))?;
             diag.path_misses = misses;
@@ -1218,7 +1164,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let sb = sb.as_ref().unwrap_or(&sa);
             let mut buf = Vec::with_capacity(1 << 20);
             for x in &found {
-                paf::line(&mut buf, &sa, sb, x, ver);
+                paf::line(&mut buf, &sa, sb, x);
                 if buf.len() >= 1 << 20 {
                     out.write_all(&buf)?;
                     buf.clear();

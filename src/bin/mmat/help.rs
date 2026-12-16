@@ -35,7 +35,7 @@ in the source): seeds, chains and tubes that do not depend on the longest contig
 count, duplicates removed as meant, the -l and -i cut-offs as documented (on the mean of the query
 and target spans), contigs over 1 Gb aligned without overflow, and a genome against itself searched
 once per pair of positions, each alignment written with its mirror image (the query's and target's
-intervals swapped). --fastga 1.5.2, 1.5.1 or 1.2 copies that FastGA release exactly, bugs and all.
+intervals swapped). --fastga 1.5.2 copies FastGA 1.5.2 exactly, bugs and all.
 
 Output (-F): FastGA's lines, or for sam and cram records of the same alignments, in FastGA's order
 at one thread at any -t (by the query's contig, then start, the target's contig and strand). Writes
@@ -67,10 +67,10 @@ nothing if there are no alignments (FastGA fails; SAM and CRAM: the header alone
          the query's order, as for sam: samtools sort puts them in the reference's, for an index.
 
 --counts prints FastGA's -v lines instead of the alignments, and --counts=tsv the same counts as a
-header and one row: for the query's index and then the target's, its 40-mers kept and dropped and
-their positions (query_kmers_kept, query_kmers_dropped, query_positions, query_positions_dropped,
-then target_..., all '*' for a genome with itself, which has one index); then seeds, seed_length
-(their lengths added up), seed_positions (query positions with a seed), hits (chains covering -c
+header and one row: for the query's index and then the target's, its 40-mers and their positions
+(query_kmers_kept, query_positions, then target_..., '*' for a genome with itself, which has one
+index); then seeds, seed_length
+(their lengths added up), seed_positions (the query's bases), hits (chains covering -c
 bases), alignments (before duplicates are removed), non_redundant (the PAF's lines) and
 non_redundant_bases (their length on the query).
 
@@ -157,8 +157,8 @@ interval running into an N gap is not masked past it. -S seeds adaptamers in bot
 between two genomes, -l (>= 51) keeps alignments of l bases or more, and -i in [0.55, 1.0) sets wave
 scoring and keeps up to 1 - i differences per base (both on the mean of the two spans; FastGA keeps
 them from l - 50 query bases and up to (1 - i) + 0.05). The lines are FastGA 1.5.2's once sorted,
-less the FastGA bugs mmat fixes (mmat align --help); --fastga=1.5.2, --fastga=1.5.1 or --fastga=1.2
-copies that release exactly. In FastGA's order at one thread.
+less the FastGA bugs mmat fixes (mmat align --help); --fastga=1.5.2 copies FastGA 1.5.2 exactly.
+In FastGA's order at one thread.
 Messages start 'mmat:', exit status 1.
 
 Refused, with a one-line error: -1: (FastGA's .1aln), .1ano mask files (give .bed instead), -k,

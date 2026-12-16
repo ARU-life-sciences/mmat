@@ -66,7 +66,7 @@ type Placed = (u64, u64, u64, u64, u16);
 
 fn opts(threads: usize) -> AlignOptions {
     let mut o = AlignOptions::default();
-    o.fastga = Some(FastgaVersion::V1_2);
+    o.fastga = Some(FastgaVersion::V1_5_2);
     o.threads = threads;
     o
 }
