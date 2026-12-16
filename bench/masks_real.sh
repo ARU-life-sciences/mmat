@@ -1,10 +1,10 @@
 #!/bin/bash
-# Masks and FastGA 1.5.1's -S, -l, -i on real genome pairs (pieris, bats, as speed_ab.sh; napiself
+# Masks and FastGA 1.5.2's -S, -l, -i on real genome pairs (pieris, bats, as speed_ab.sh; napiself
 # for `ab`), on copies of the genomes in node-local temp space, at 8 threads.
 #
-#   bq -n 8 -m 8G -t 6h -J mfg -- bash masks_real.sh fastga OUT MMAT CASE PART
-#       mmat against FastGA 1.5.1, its lines sorted, and the seed totals of -v. FG is a FastGA
-#       1.5.1 build (tag v1.5.1, 178afcb; FastGA calls its own GIXmake and ALNtoPAF, so FG goes on
+#   bq -n 8 -m 8G -t 6h -J mfg -- bash masks_real.sh fastga OUT MMAT CASE PART      (mmat --fastga 1.5.2)
+#       mmat against FastGA 1.5.2, its lines sorted, and the seed totals of -v. FG is a FastGA
+#       1.5.2 build (tag v1.5.2, 7b3e108; FastGA calls its own GIXmake and ALNtoPAF, so FG goes on
 #       PATH). Masks reach FastGA only through prebuilt indexes (FAtoGDB, BEDtoANO, GIXmake '#M',
 #       FastGA -M a.gix b.gix), made at -T1 (fastga15_paf.sh, quirks 1 and 2). PART:
 #         M      -M (lower case on both genomes); FastGA also on -T8 indexes, which differ (quirk 2)
@@ -28,6 +28,8 @@
 # 2026-12-14, on the bats: masks as FastGA's in every part (bed with stock FastGA, union with
 # quirk 4 fixed; 993,265 -M lines); `ab` of the mask bitmap against e0dc8da the same in 18 of 18,
 # -M 182-194 s before and 124-128 s after (unmasked 129-140 s).
+# 2026-12-16, mmat --fastga 1.5.2 against FastGA 1.5.2: the same -pafx lines and seed totals on
+# pieris M (262,180 lines), pieris opts (all four) and bats M (993,265), with -T1 indexes.
 set -uo pipefail
 D=/lustre/scratch122/tol/data
 NA=$D/6/7/3/5/c/1/Pieris_napi/assembly/release/ilPieNapi1.2/insdc/GCA_905475465.2.fa.gz
@@ -53,7 +55,7 @@ windows() { $MMFT windows -W 100k -b "$1" 2>/dev/null | awk -v OFS='\t' 'NR%5==0
 case $mode in
 fastga)
   O=$(realpath -m "$1") MM=$(realpath "$2") CASE=$3 PART=$4
-  [ -x "${FG:-}/FastGA" ] || { echo "FG must be a FastGA 1.5.1 build" >&2; exit 2; }
+  [ -x "${FG:-}/FastGA" ] || { echo "FG must be a FastGA 1.5.2 build" >&2; exit 2; }
   export PATH=$FG:$PATH; genomes $CASE; mkdir -p "$O"
   OUT=$O/$CASE.$PART.tsv TM=$O/$CASE.$PART.time; : > $OUT; : > $TM; cd $W
   cp $A a.fa.gz; cp $B b.fa.gz
@@ -74,7 +76,7 @@ fastga)
   # gix GENOME THREADS [MASK...]: (re)build GENOME's index with these masks
   gix() { local g=$1 t=$2; shift 2; rm -f $g.gix .$g.ktab* .$g.post*; tm "gixmake_${g}_T$t" GIXmake -T$t -P$W $g "$@"; }
   fg() { local n=$1; shift; tm "fastga_$n" FastGA -v -T$T -P$W -pafx "$@" a.gix b.gix > fg_$n.paf 2> fg_$n.v; }
-  mm() { local n=$1; shift; tm "mmat_$n" $MM align -v -t $T -F pafx "$@" a.fa.gz b.fa.gz > mm_$n.paf 2> mm_$n.v; }
+  mm() { local n=$1; shift; tm "mmat_$n" $MM align --fastga 1.5.2 -v -t $T -F pafx "$@" a.fa.gz b.fa.gz > mm_$n.paf 2> mm_$n.v; }
   beds() {
     command -v "$BEDTOOLS" > /dev/null || { echo "masks_real.sh: no $BEDTOOLS (set BEDTOOLS)" >&2; exit 2; }
     $MMFT dust a.fa.gz > dust.bed 2>/dev/null
