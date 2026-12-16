@@ -90,4 +90,6 @@ scoring bin), and change lines on the test genomes (FG-04: 14 lost, 18 gained wi
 against itself; FG-19: 6 moved ends with `b.fa.gz` against `a.fa.gz`). FG-15, FG-16 and FG-24 change
 nothing on any of them; their tests build the cases (`src/align/dedup.rs`, `src/align/wave.rs`,
 `tests/fixes.rs`). FastGA 1.5.2 itself against the default: 35,868 and 22,342 lines on the
-butterflies, 154,004 and 168,746 on napi, 96,475 and 77,895 on the bats, the sums of the above.
+butterflies, 154,004 and 168,746 on napi, 96,475 and 77,895 on the bats: near the sums of the
+above, not equal to them, as the fixes interact (on the butterflies 38,082 lines lost one fix at a
+time, 35,868 all together).
