@@ -8,6 +8,7 @@
 #       faults of each run in OUT/CASE.times, with whether NEW's sorted PAF is BASE's; each build's
 #       last log (its phases) in OUT/CASE.{base,new}.err. An EPYC node, and 16 slots for the 8
 #       threads: on the Intel nodes one build's wall times were 40% apart within a job.
+#       MMARGS adds options to both builds' runs (MMARGS='-F pafx' for CIGARs).
 #   bq -m 3G -t 1h -J counters -- bash speed_ab.sh counters OUT FASTA BIN...
 #       hardware counters of each BIN aligning FASTA with itself at one thread (perf stat: cycles,
 #       instructions, branches, branch misses, L1 data misses), in turn, a line each in OUT. PLAN.md
@@ -16,6 +17,7 @@
 #       and branch misses do not. Give the builds alternately (A B A B) and compare neighbours.
 set -uo pipefail
 FG=${FG:-1}
+read -ra MMARGS <<< "${MMARGS:-}"
 FGBIN=/software/treeoflife/shpc/0.1.26/wrapper/quay.io/sanger-tol/fastga/1.2-c1/bin
 D=/lustre/scratch122/tol/data
 NA=$D/6/7/3/5/c/1/Pieris_napi/assembly/release/ilPieNapi1.2/insdc/GCA_905475465.2.fa.gz
@@ -47,7 +49,7 @@ ab)
       for v in base new; do
         B=$BASE; [ $v = new ] && B=$NEW
         fresh
-        (cd "$W/r" && MMAT_TIMES=1 TMPDIR=$W/r /usr/bin/time -f "$F" -o "$W/t" "$B" align -v -t 8 -P "$W/r" "${args[@]}" > "$W/$v.paf" 2> "$O/$c.$v.err")
+        (cd "$W/r" && MMAT_TIMES=1 TMPDIR=$W/r /usr/bin/time -f "$F" -o "$W/t" "$B" align -v -t 8 "${MMARGS[@]}" -P "$W/r" "${args[@]}" > "$W/$v.paf" 2> "$O/$c.$v.err")
         echo "$v r$r: $(cat "$W/t")" >> "$O/$c.times"
       done
     done

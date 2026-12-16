@@ -8,6 +8,10 @@
 #            napiself (the genomes of masks_real.sh, copied to node-local temp space)
 #     ARGS   more mmat align options for every run, e.g. -F pafx or -M
 #     FIXES  the fixes to turn off one at a time (default: every one Fixes knows)
+#     REPO   the mmat checkout with tests/data (default: this script's), for a copy run elsewhere
+#     DIFFS  set: keep the default's sorted PAF (OUT/CASE.PAIR.fixed.paf.gz) and each run's lines that
+#            differ from it (OUT/CASE.PAIR.RUN.diff.gz, `comm -3`: the run's alone, then the default's
+#            after a tab), from which bench/fixes_diffs.py sorts each fix's differences into kinds
 #
 # One line per run in OUT/CASE.tsv: case, pair, run (fixed, exact, or -NN for the default less
 # fix NN), PAF lines, lines only in this run, lines only in the default, -v's total seeds, wall s
@@ -15,10 +19,10 @@
 set -uo pipefail
 [ $# -ge 3 ] || { sed -n '2,15p' "$0" >&2; exit 2; }
 O=$(realpath -m "$1") MM=$(realpath "$2") CASE=$3; shift 3
-FIXES=${FIXES:-02 04 05 06 09 10 11 14 15 16 19 24}
+FIXES=${FIXES:-02 04 05 06 09 10 11 14 15 19 24}
 D=/lustre/scratch122/tol/data
 NA=$D/6/7/3/5/c/1/Pieris_napi/assembly/release/ilPieNapi1.2/insdc/GCA_905475465.2.fa.gz
-REPO=$(cd "$(dirname "$0")/.." && pwd)
+REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}
 export TMPDIR=/tmp
 W=$(mktemp -d /tmp/fixes_effect.XXXXXX); trap 'rm -rf "$W"' EXIT
 mkdir -p "$O"; OUT=$O/$CASE.tsv; : > "$OUT"
@@ -34,6 +38,7 @@ case $CASE in
         PAIRS="a:b" ;;
   *) echo "fixes_effect.sh: CASE is test, pieris, bats or napiself" >&2; exit 2 ;;
 esac
+[ -s a.fa.gz ] || { echo "fixes_effect.sh: no genomes for $CASE" >&2; exit 2; }
 "$MM" --version >> "$O/$CASE.version"
 # run NAME PAIR [env...]: the PAF sorted in NAME.paf, the seeds and time on stdout
 run() {
@@ -42,17 +47,20 @@ run() {
   env "$@" /usr/bin/time -f '%e %M' -o "$name.time" "$MM" align "${copy[@]}" -t 8 -v "${ARGS[@]}" $x.fa.gz ${y:+$y.fa.gz} \
     2> "$name.err" | LC_ALL=C sort > "$name.paf"
   local rc=${PIPESTATUS[0]}
-  [ "$rc" = 0 ] || { echo "fixes_effect.sh: $name $x:$y exit $rc" >&2; tail -3 "$name.err" >&2; }
+  [ "$rc" = 0 ] || { echo "fixes_effect.sh: $name $x:$y exit $rc" >&2; tail -3 "$name.err" >&2; exit 1; }
   printf '%s\t%s' "$(tr '\r' '\n' < "$name.err" | grep -m1 -o 'Total seeds = [0-9,]*' | tr -dc '0-9')" "$(tail -1 "$name.time" | tr ' ' '\t')"
 }
 ARGS=("$@")
 for p in $PAIRS; do
-  s=$(run fixed $p)
+  s=$(run fixed $p) || exit 1
+  pp=${p/:/_}
+  [ -n "${DIFFS:-}" ] && gzip -c fixed.paf > "$O/$CASE.$pp.fixed.paf.gz"
   printf '%s\t%s\tfixed\t%s\t0\t0\t%s\n' "$CASE" "$p" "$(wc -l < fixed.paf)" "$s" >> "$OUT"
   for r in exact $FIXES; do
-    if [ $r = exact ]; then f=exact; s=$(run exact $p); else f=u$r; s=$(run u$r $p MMAT_UNFIX=$r); fi
+    if [ $r = exact ]; then f=exact; s=$(run exact $p); else f=u$r; s=$(run u$r $p MMAT_UNFIX=$r); fi || exit 1
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$CASE" "$p" "${f/#u/-}" "$(wc -l < $f.paf)" \
       "$(LC_ALL=C comm -23 $f.paf fixed.paf | wc -l)" "$(LC_ALL=C comm -13 $f.paf fixed.paf | wc -l)" "$s" >> "$OUT"
+    [ -n "${DIFFS:-}" ] && LC_ALL=C comm -3 $f.paf fixed.paf | gzip > "$O/$CASE.$pp.${f/#u/-}.diff.gz"
   done
 done
 column -t "$OUT"
