@@ -100,6 +100,32 @@ pub(crate) fn a_contig(g: &Genome, c: Contig) -> Vec<u8> {
 /// Index of A's position 0 in [`a_contig`]'s bases.
 pub(crate) const A_ZERO: isize = A_FRONT.len() as isize;
 
+/// Bases on each side of an alignment that [`a_piece`] loads too.
+const A_PAD: i64 = 1000;
+
+/// A's bases `abpos..aepos`, with [`A_PAD`] on each side, as [`a_contig`]
+/// has them (its front at the contig's start, its closing 4 and 0s at the
+/// end), into `v`; the index of position 0. A read outside them is a miss.
+fn a_piece(g: &Genome, c: Contig, abpos: i64, aepos: i64, v: &mut Vec<u8>) -> isize {
+    let len = c.len as i64;
+    let (lo, hi) = ((abpos - A_PAD).max(0), (aepos + A_PAD).min(len));
+    v.clear();
+    let zero = if lo == 0 {
+        v.extend_from_slice(&A_FRONT);
+        A_ZERO
+    } else {
+        -lo as isize
+    };
+    g.codes(c.seq as usize, c.start + lo as u64, c.start + hi as u64, v);
+    if hi == len {
+        v.push(4);
+        while (v.len() as isize) < zero + (c.len.div_ceil(4) * 4) as isize {
+            v.push(0);
+        }
+    }
+    zero
+}
+
 /// B's bases `bbpos..bepos` as ALNtoPAF loads them into `v`, and the index
 /// of position 0. `Get_Contig_Piece` decodes the bytes of 4 bases that
 /// hold the piece, forward bases `bmin..bmax`, from the start of the first
@@ -744,6 +770,10 @@ pub(crate) struct Worker {
     pub re: Realign,
     /// the A contig it is on, as [`a_contig`] loads it
     a: Option<(u32, Arc<Vec<u8>>)>,
+    /// or a piece of an A contig, as [`a_piece`] loads it, and the index of
+    /// position 0, if the last path was found on one
+    apiece: Vec<u8>,
+    azero: Option<isize>,
     /// the alignment's B bases, as [`b_piece`] loads them
     b: Vec<u8>,
     bzero: isize,
@@ -761,8 +791,11 @@ pub(crate) struct Worker {
 impl Worker {
     /// The bases of the alignment last found.
     fn bases(&self) -> (Bases<'_>, Bases<'_>) {
-        let a = self.a.as_ref().map_or(&[][..], |x| &x.1[..]);
-        (Bases::new(a, A_ZERO, &self.miss), Bases::new(&self.b, self.bzero, &self.miss))
+        let a = match self.azero {
+            Some(z) => Bases::new(&self.apiece, z, &self.miss),
+            None => Bases::new(self.a.as_ref().map_or(&[][..], |x| &x.1[..]), A_ZERO, &self.miss),
+        };
+        (a, Bases::new(&self.b, self.bzero, &self.miss))
     }
 }
 
@@ -792,21 +825,40 @@ impl<'g> Paths<'g> {
     }
 
     /// The path of alignment `x`, into `w.re.path`; returns its
-    /// differences.
-    pub(crate) fn find(&self, w: &mut Worker, x: &Aln) -> Result<i64, Fail> {
+    /// differences. With `piece`, on the A bases around it alone (for the
+    /// mirror images of a genome against itself, whose A contigs change from
+    /// line to line, so that each does not load a whole contig), unless the
+    /// path reads outside them: then, as without, on the whole contig.
+    pub(crate) fn find(&self, w: &mut Worker, x: &Aln, piece: bool) -> Result<i64, Fail> {
+        if piece {
+            w.azero = Some(a_piece(self.a, self.ca[x.actg as usize], x.abpos, x.aepos, &mut w.apiece));
+            let r = self.run(w, x);
+            if w.miss.get() == 0 {
+                return r;
+            }
+        }
+        w.azero = None;
         if w.a.as_ref().map(|y| y.0) != Some(x.actg) {
             w.a = None;
             w.a = Some((x.actg, self.contig(x.actg)));
         }
+        let r = self.run(w, x);
+        w.misses += (w.miss.get() > 0) as u64;
+        r
+    }
+
+    /// [`Paths::find`] on the A bases loaded.
+    fn run(&self, w: &mut Worker, x: &Aln) -> Result<i64, Fail> {
         let (ca, cb) = (self.ca[x.actg as usize], self.cb[x.bctg as usize]);
         w.bzero = b_piece(self.b, cb, x.comp, x.bbpos, x.bepos, &mut w.b);
         let trace = hits::trace(&self.lists[x.list as usize], x.at);
         w.miss.set(0);
-        let a = w.a.as_ref().map_or(&[][..], |y| &y.1[..]);
-        let (a, b) = (Bases::new(a, A_ZERO, &w.miss), Bases::new(&w.b, w.bzero, &w.miss));
-        let r = w.re.find(a, ca.len as i64, b, cb.len as i64, ends(x), trace, self.v152);
-        w.misses += (w.miss.get() > 0) as u64;
-        r
+        let a = match w.azero {
+            Some(z) => Bases::new(&w.apiece, z, &w.miss),
+            None => Bases::new(w.a.as_ref().map_or(&[][..], |y| &y.1[..]), A_ZERO, &w.miss),
+        };
+        let b = Bases::new(&w.b, w.bzero, &w.miss);
+        w.re.find(a, ca.len as i64, b, cb.len as i64, ends(x), trace, self.v152)
     }
 
     /// The path of alignment `x`, once [`Paths::find`] has found it, as a
@@ -853,6 +905,28 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/align").join(f)
     }
 
+    /// A piece of A holds a_contig's bytes for the same positions: at the
+    /// contig's start (its front), in the middle, and at its end (its 4 and
+    /// 0s), and nothing else.
+    #[test]
+    fn a_piece_is_a_contig_s() {
+        let g = Genome::open(data("a.fa.gz")).unwrap();
+        for c in contigs(&g) {
+            let whole = a_contig(&g, c);
+            let len = c.len as i64;
+            let mut v = Vec::new();
+            for (ab, ae) in [(0, len.min(50)), (len / 2, len / 2 + 10), (len - len.min(30), len), (0, len)] {
+                let z = a_piece(&g, c, ab, ae, &mut v);
+                let (lo, hi) = ((ab - A_PAD).max(0), (ae + A_PAD).min(len));
+                let first = if lo == 0 { -A_ZERO } else { lo as isize };
+                let last = if hi == len { whole.len() as isize - A_ZERO } else { hi as isize };
+                assert_eq!(v.len() as isize, last - first, "{c:?} {ab}..{ae}");
+                assert_eq!(&v[..], &whole[(A_ZERO + first) as usize..(A_ZERO + last) as usize], "{c:?} {ab}..{ae}");
+                assert_eq!(z + first, 0);
+            }
+        }
+    }
+
     /// The alignments of `lines` (`bench/fastga_paf.sh cigars`: a record
     /// with its trace, then ALNtoPAF's `-x` and `-m` lines and ALNtoPSL's)
     /// between `ga` and `gb`; returns how many there were and the lines
@@ -888,17 +962,21 @@ mod tests {
         let lists = [list];
         // FastGA 1.2's lines
         let paths = Paths::new(ga, &ca, gb, &cb, &lists, false);
-        let mut w = Worker::default();
+        let (mut w, mut wp) = (Worker::default(), Worker::default());
         let mut bad = Vec::new();
         let mut missed = 0;
         for (x, (rec, px, pm, ps)) in alns.iter().zip(&want) {
             let before = w.misses;
-            let diffs = paths.find(&mut w, x).unwrap();
+            let diffs = paths.find(&mut w, x, false).unwrap();
             if w.misses > before {
                 missed += 1;
                 eprintln!("missed {rec}");
             }
             let mut c = paths.cigar(&w, x).unwrap();
+            // on a piece of A (the mirrors' way): the same path, or the whole
+            // contig's where it reads outside the piece
+            assert_eq!(paths.find(&mut wp, x, true).unwrap(), diffs, "{rec}");
+            assert_eq!((&wp.re.path, paths.cigar(&wp, x).unwrap()), (&w.re.path, paths.cigar(&w, x).unwrap()), "{rec}");
             if x.comp {
                 c.reverse();
             }

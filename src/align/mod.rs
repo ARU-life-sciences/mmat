@@ -642,7 +642,7 @@ pub(crate) enum Out<'o> {
 /// swapped, so I and D are, and read along the other genome.
 fn path_of(found: &realign::Paths, w: &mut realign::Worker, x: &hits::Aln, ca: &[Contig], cb: &[Contig]) -> Result<(i64, Cigar)> {
     let y = if x.mirror { x.mirrored(ca[x.actg as usize].len as i64, cb[x.bctg as usize].len as i64) } else { *x };
-    let diffs = found.find(w, &y).map_err(|e| no_path(&y, e))?;
+    let diffs = found.find(w, &y, x.mirror).map_err(|e| no_path(&y, e))?;
     let mut c = found.cigar(w, &y).map_err(|e| no_path(&y, e))?;
     // read along A, and on the reverse strand along B's reverse
     // complement: the original's along B's forward strand; a mirror's B is
@@ -1187,13 +1187,13 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
             let misses = with_paths(&found, threads, |w, x, buf: &mut Vec<u8>| {
                 if x.mirror {
                     let y = x.mirrored(ca[x.actg as usize].len as i64, cbs[x.bctg as usize].len as i64);
-                    let diffs = found_paths.find(w, &y).map_err(|e| no_path(&y, e))?;
+                    let diffs = found_paths.find(w, &y, true).map_err(|e| no_path(&y, e))?;
                     let mut line = Vec::new();
                     paf::psl(&mut line, &sa, sb, &y, &w.re.path, diffs);
                     paf::psl_mirror(buf, &line);
                     return Ok(());
                 }
-                let diffs = found_paths.find(w, x).map_err(|e| no_path(x, e))?;
+                let diffs = found_paths.find(w, x, false).map_err(|e| no_path(x, e))?;
                 paf::psl(buf, &sa, sb, x, &w.re.path, diffs);
                 Ok(())
             }, |buf: Vec<u8>| Ok(out.write_all(&buf)?))?;
