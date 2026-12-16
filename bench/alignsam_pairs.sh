@@ -12,7 +12,7 @@
 #
 #   MMST_TIMEOUT=1800 bq -n 8 -m 32G -t 4h -l 'samtools/1.20--h50ea8bc_0' -J as_bats -- \
 #      bash alignsam_pairs.sh MMAT CHECKER OUT CASE...
-# with a frozen binary; CASE is napi, pieris, napiself or bats (as cigar_pairs.sh), or
+# with a frozen binary; CASE is napi, pieris, napiself or bats, or
 # fixtures:A.fa.gz:B.fa.gz for a pair of small files (fixtures:A.fa.gz: for one with itself).
 set -uo pipefail
 export TMPDIR=/tmp

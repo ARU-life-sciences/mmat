@@ -25,7 +25,7 @@
 #       FastGA works in a folder made in WORK (default $TMPDIR), whose path FastGA's -P needs
 #       under 75 characters (FG-21)
 #   bq -n 8 -m 16G -t 4h -J calls -- bash fastga_calls.sh run DIR MMAT OUT CASE...
-#       for each case (napi pieris napiself bats, as counts.sh), DIR's FastGA -v and the frozen
+#       for each case (napi pieris napiself bats), DIR's FastGA -v and the frozen
 #       binary MMAT on the same node, each with its call log, then the comparison: OUT/CASE.cmp
 #       (totals, pairs the same, the first differing line of the first pairs that differ),
 #       OUT/CASE.counts (the -v counts side by side), the FG flags, times; the logs are kept

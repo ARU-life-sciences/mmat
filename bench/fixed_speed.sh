@@ -1,6 +1,7 @@
 #!/bin/bash
-# mmat's default (FastGA 1.5.2 with its bugs fixed) against its exact copies of FastGA 1.5.2, 1.5.1
-# and 1.2 and against FastGA 1.5.2 itself, on real genome pairs (notes/fastga_fixes.md, phase 3).
+# mmat's default (FastGA 1.5.2 with its bugs fixed) against its exact copy of FastGA 1.5.2 and
+# against FastGA 1.5.2 itself, on real genome pairs (notes/fastga_fixes.md, phase 3; MODES adds
+# other releases MMAT's `--fastga` takes, for builds before mmat 0.3: 1.5.1 1.2).
 #
 #   bq -n 16 -m 24G -t 12h -J fspeed -B '-R select[model==EPYC7713]' -- \
 #       bash fixed_speed.sh OUT MMAT CASE [FORMAT]
@@ -10,7 +11,7 @@
 #             FG=0 leaves FastGA out
 #
 # On one node, 8 threads each (16 slots: on Intel nodes one build's wall times were 40% apart within
-# a job): FastGA once, then the four mmat modes, then the four again in reverse order. One line per
+# a job): FastGA once, then the mmat modes, then the same again in reverse order. One line per
 # run in OUT/CASE.tsv: run, wall s, user s, sys s, peak kB, PAF lines.
 set -uo pipefail
 [ $# -ge 3 ] || { sed -n '2,13p' "$0" >&2; exit 2; }
@@ -49,7 +50,7 @@ if [ -n "$FG" ] && [ "$FG" != 0 ]; then
   rm -f ./*.1gdb ./.*.bps ./*.gix ./.*.gix ./.*.post ./.*.ktab 2> /dev/null
 fi
 for round in 1 2; do
-  modes="fixed 1.5.2 1.5.1 1.2"; [ $round = 2 ] && modes="1.2 1.5.1 1.5.2 fixed"
+  modes="fixed 1.5.2 ${MODES:-}"; [ $round = 2 ] && modes="$(echo $modes | tr ' ' '\n' | tac | tr '\n' ' ')"
   for m in $modes; do
     if [ $m = fixed ]; then mm fixed; else mm "v$m" --fastga $m; fi
   done

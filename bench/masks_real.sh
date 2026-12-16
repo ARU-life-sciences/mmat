@@ -13,7 +13,6 @@
 #         union  -M plus both BED masks. Needs FG with quirk 4 fixed (ANO.c:661, `<` for `>`):
 #                stock FastGA drops masking where 3 or more masks overlap on a contig
 #         opts   -S; -l500 -i.85; -l200 -i.6; -M -S -l250 -i.8
-#         v12    --fastga 1.2 against FastGA 1.2 (FG12, module fastga/1.2-c1): -S; -S -l300 -i.8
 #       BED masks need ID-only FASTA headers (quirk 6), so bed and union rewrite them (mmft seq -i).
 #       The windows cross no N run, as FastGA keeps a BED interval whole in the contig of its start
 #       (quirk 5); mmat clips it at the gap, as GIXmake's own lower-case masks are.
@@ -33,7 +32,6 @@
 set -uo pipefail
 D=/lustre/scratch122/tol/data
 NA=$D/6/7/3/5/c/1/Pieris_napi/assembly/release/ilPieNapi1.2/insdc/GCA_905475465.2.fa.gz
-FG12=${FG12:-/software/treeoflife/shpc/0.1.26/wrapper/quay.io/sanger-tol/fastga/1.2-c1/bin}
 MMFT=${MMFT:-mmft}; BEDTOOLS=${BEDTOOLS:-bedtools}
 T=8
 mode=${1:-}; shift || true
@@ -104,12 +102,7 @@ fastga)
       fg l200i60 -l200 -i.6; mm l200i60 -l 200 -i 0.6; cmpr l200_i60 fg_l200i60.paf fg_l200i60.v mm_l200i60.paf mm_l200i60.v
       gix a 1 '#a'; gix b 1 '#b'
       fg MSli -M -S -l250 -i.8; mm MSli -M -S -l 250 -i 0.8; cmpr M_S_l250_i80 fg_MSli.paf fg_MSli.v mm_MSli.paf mm_MSli.v ;;
-    v12)
-      f12() { local n=$1; shift; tm "fastga12_$n" $FG12/FastGA -v -T$T -P$W -1:$n.1aln "$@" a.fa.gz b.fa.gz 2> fg_$n.v; tm "alntopaf12_$n" $FG12/ALNtoPAF -x -T$T $n.1aln > fg_$n.paf; }
-      m12() { local n=$1; shift; tm "mmat12_$n" $MM align --fastga 1.2 -v -t $T -F pafx "$@" a.fa.gz b.fa.gz > mm_$n.paf 2> mm_$n.v; }
-      f12 S -S; m12 S -S; cmpr v12_S fg_S.paf fg_S.v mm_S.paf mm_S.v
-      f12 Sli -S -l300 -i.8; m12 Sli -S -l 300 -i 0.8; cmpr v12_S_l300_i80 fg_Sli.paf fg_Sli.v mm_Sli.paf mm_Sli.v ;;
-    *) echo "part: M bed union opts v12" >&2; exit 2 ;;
+    *) echo "part: M bed union opts" >&2; exit 2 ;;
   esac
   echo "# done $(date)" >> $OUT ;;
 ab)

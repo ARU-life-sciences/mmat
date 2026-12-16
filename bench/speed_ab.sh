@@ -2,8 +2,9 @@
 # The speed of one mmat build against another, with the output unchanged (PLAN.md stage 3, steps 9, 10).
 #
 #   bq -n 16 -m 16G -t 4h -J ab -B '-R select[model==EPYC7713]' -- bash speed_ab.sh ab OUT BASE NEW CASE...
-#       for each case (napi pieris napiself bats, as fastga_e2e.sh), on one node and on copies of
-#       the genomes in node-local temp space: FastGA once (FG=0 leaves it out), then BASE, NEW,
+#       for each case (napi pieris napiself bats), on one node and on copies of the genomes in
+#       node-local temp space: FastGA once (FG, a FastGA 1.5.2 build directory; FG=0, the default,
+#       leaves it out), then BASE, NEW,
 #       BASE, NEW (align -v -t 8, MMAT_TIMES=1). Wall, user and system seconds, peak kB and minor
 #       faults of each run in OUT/CASE.times, with whether NEW's sorted PAF is BASE's; each build's
 #       last log (its phases) in OUT/CASE.{base,new}.err. An EPYC node, and 16 slots for the 8
@@ -16,9 +17,8 @@
 #       Cycles vary with the node and with what shares it, up to 25% within one job; instructions
 #       and branch misses do not. Give the builds alternately (A B A B) and compare neighbours.
 set -uo pipefail
-FG=${FG:-1}
+FG=${FG:-0}
 read -ra MMARGS <<< "${MMARGS:-}"
-FGBIN=/software/treeoflife/shpc/0.1.26/wrapper/quay.io/sanger-tol/fastga/1.2-c1/bin
 D=/lustre/scratch122/tol/data
 NA=$D/6/7/3/5/c/1/Pieris_napi/assembly/release/ilPieNapi1.2/insdc/GCA_905475465.2.fa.gz
 W=$(mktemp -d /tmp/speed_ab.XXXXXX); trap 'rm -rf "$W"' EXIT
@@ -40,9 +40,9 @@ ab)
     args=(); for f in $G; do cp "$f" "$W/"; args+=("$(basename "$f")"); done
     : > "$O/$c.times"
     fresh() { rm -rf "$W/r"; mkdir -p "$W/r"; for f in "${args[@]}"; do ln "$W/$f" "$W/r/$f"; done; }
-    if [ "$FG" = 1 ]; then
+    if [ "$FG" != 0 ]; then
       fresh; mkdir -p "$W/r/fg"
-      (cd "$W/r" && TMPDIR=$W/r/fg /usr/bin/time -f "$F" -o "$W/t" "$FGBIN/FastGA" -v -T8 -P"$W/r/fg" "${args[@]}" > /dev/null 2> "$W/fg.log")
+      (cd "$W/r" && PATH=$FG:$PATH TMPDIR=$W/r/fg /usr/bin/time -f "$F" -o "$W/t" "$FG/FastGA" -v -T8 -P"$W/r/fg" "${args[@]}" > /dev/null 2> "$W/fg.log")
       echo "fastga: $(cat "$W/t")" >> "$O/$c.times"
     fi
     for r in 1 2; do

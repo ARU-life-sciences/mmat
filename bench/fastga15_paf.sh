@@ -1,8 +1,8 @@
 #!/bin/bash
 # mmat's FastGA 1.5 tests (tests/align.rs) against C FastGA 1.5.2 (tag v1.5.2, 7b3e108), built
 # from github.com/thegenemyers/FASTGA with its Makefile in $FG. tests/data/align/fastga15.txt.gz
-# was written by 1.5.2 (2026-12-15); fastga151_paths.txt.gz keeps the blocks where 1.5.1 (tag
-# v1.5.1, 178afcb) differs, its -pafx/-pafm/-pafs/-pafS/-psl paths (FG-25 and FG-26).
+# was written by 1.5.2 (2026-12-15). (Until 2026-12-16 fastga151_paths.txt.gz kept the blocks
+# where 1.5.1, tag v1.5.1 178afcb, differs: its -pafx/-pafm/-pafs/-pafS/-psl paths, FG-25, FG-26.)
 #
 #   FG=/path/to/FASTGA bash bench/fastga15_paf.sh fixtures [WORK]
 #       writes tests/data/align/fastga15.txt.gz (blocks of FastGA's -v count lines and sorted
@@ -10,6 +10,11 @@
 #       -pafS cs:Z: tags, and with implicit FASTA lower-case and BED masks), which tests/align.rs
 #       reads. FastGA works in a folder made in WORK (default $TMPDIR), whose path FastGA's -P
 #       needs under 75 characters (FG-21).
+#   FG=/path/to/FASTGA bash bench/fastga15_paf.sh counts [WORK]
+#       writes tests/data/align/fastga.txt: FastGA's -v count lines on a with b, b with a and each
+#       with itself at 1, 2 and 4 threads (GIXmake at as many; pairT1 ... selfbT4), and on a with
+#       b and a with itself at one thread with -f4 -c60 -s400 (pairopts, selfopts), which
+#       src/align/tests_fastga.rs and tests/align.rs read.
 #
 # FastGA must be on PATH as well when run by hand: FastGA calls its own GIXmake and ALNtoPAF.
 #
@@ -268,6 +273,39 @@ fixtures)
 
   gzip -9nc "$W/all" > "$OUT"
   echo "wrote $OUT ($(stat -c%s "$OUT") bytes, $(grep -c '^>' "$W/all") blocks)"
+  ;;
+counts)
+  W=$(mktemp -d "${1:-${TMPDIR:-/tmp}}/fg15c.XXXXXX"); trap 'rm -rf "$W"' EXIT
+  if [ ${#W} -gt 74 ]; then
+    echo "FastGA's -P must be under 75 characters (FG-21): $W; give a shorter WORK" >&2
+    exit 2
+  fi
+  F=$REPO/tests/data/align
+  cp "$F/a.fa.gz" "$F/b.fa.gz" "$W/"
+  export TMPDIR=$W PATH=$FG:$PATH
+  (
+    cd "$W"
+    "$FG/FAtoGDB" a.fa.gz
+    "$FG/FAtoGDB" b.fa.gz
+    printf '# FastGA 1.5.2 (tag v1.5.2, 7b3e108) -v counts on a.fa.gz and b.fa.gz, by\n# bench/fastga15_paf.sh counts.\n' > all
+    # one = NAME THREADS OPTIONS GENOME...: GIXmake's lines for each genome, then FastGA's
+    one() {
+      local name=$1 t=$2 o=$3 g x; shift 3
+      g=(); for x in "$@"; do g+=("$x.gix"); done
+      "$FG/FastGA" -v -T"$t" -P"$W" $o "${g[@]}" > /dev/null 2> "$name.err"
+      echo ">$name" >> all
+      for x in "$@"; do extract_counts < "gix_$x.err"; done >> all
+      extract_counts < "$name.err" >> all
+    }
+    for t in 1 2 4; do
+      for x in a b; do "$FG/GIXmake" -v -T"$t" -P"$W" "$x.1gdb" 2> "gix_$x.err"; done
+      one "pairT$t" "$t" "" a b; one "swapT$t" "$t" "" b a; one "selfaT$t" "$t" "" a; one "selfbT$t" "$t" "" b
+    done
+    for x in a b; do "$FG/GIXmake" -v -T1 -P"$W" "$x.1gdb" 2> "gix_$x.err"; done
+    one pairopts 1 "-f4 -c60 -s400" a b; one selfopts 1 "-f4 -c60 -s400" a
+  )
+  cp "$W/all" "$F/fastga.txt"
+  echo "wrote $F/fastga.txt ($(grep -c '^>' "$F/fastga.txt") cases)"
   ;;
 *)
   sed -n '2,30p' "$0" >&2

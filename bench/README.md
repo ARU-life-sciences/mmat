@@ -76,30 +76,21 @@ scored as 132 of 143 plastid genes found. The script runs blastn and `mmat searc
 reports whether the outputs are byte-identical (`mtpt/JOBID/summary.tsv`); where they are not,
 `compare_search.py` says how. Identical output means poa's count holds for mmat without poa's scorer.
 
-## counts.sh: mmat align --counts against FastGA -v
+## The FastGA fixtures
 
-```sh
-MMAT_TIMES=1 bq -n 8 -m 24G -t 2h -J mmat_counts -- /software/team301/mmat/bench/counts.sh \
-   $PWD/bin/mmat-TAG napi pieris napiself bats
-```
+The test genomes in `tests/data/align` come from `make_align_fixtures.py` (slices of the 3 Mb pairs
+in `s2/pairs`). FastGA 1.5.2's outputs on them (tag v1.5.2, 7b3e108, built with its Makefile in a
+directory given as `FG`) come from `fastga15_paf.sh` (`fixtures`: sorted PAF and PSL lines with and
+without masks, and `-v` counts; `counts`: the `-v` counts at 1, 2 and 4 threads and with `-f4 -c60
+-s400`), `fastga_paf.sh` (each alignment's record with its PAF, `-pafx`, `-pafm` and PSL lines) and
+`fastga_calls.sh` (each hit and local alignment). `fastga_spec.sh`, `fastga_wave.sh` and
+`dedup_fixture.py` made theirs from FastGA 1.2's C; mmat has one scoring, one wave and one removal
+of duplicates, which pass those tests and match FastGA 1.5.2's call by call.
 
-The stage 2 gate on whole genomes: the index, seed and chain counts FastGA 1.2 prints with `-v`
-(Kept and Dropped 40-mers and positions of each genome, Total seeds, average seed length, seeds per
-position, Total hits over 85bp). The cases are _P. napi_ ilPieNapi1.2 against ilPieNapi4.1 (`napi`),
-_P. rapae_ against _P. napi_ (`pieris`), ilPieNapi1.2 against itself (`napiself`), and two bats
-(`bats`, _Vespertilio murinus_ against _Plecotus auritus_); FastGA's reports are the scoping runs'
-`CASE/fastga.log`, and `s2/whole/napiself.log` for the self case. With itself, FastGA's seed count
-depends on its thread count, so run with 8 threads as its report was. `compare_counts.py` prints
-each number side by side and `N of M the same`; `counts/JOBID/` keeps mmat's report, `/usr/bin/time`
-output and, with `MMAT_TIMES=1`, its phase times, thread-seconds per step and peak memory. To time
-a change, give the binary before it as `REF_BIN=$PWD/bin/mmat-OLD`: each case runs it first on the
-same node (`CASE.ref.*`); nodes differ by up to 1.5x, so compare only within a job.
-
-`fastga_pairs.sh OUT.tsv module NAME=A.fa,B.fa ...` runs FastGA `-v` on any pairs (a single file for
-a genome with itself) and keeps each report as `NAME.log`. The test fixtures in `tests/data/align`
-come from `make_align_fixtures.py` (slices of the 3 Mb pairs in `s2/pairs`), and the counts
-`tests/align.rs` expects from `fastga_expected.py`, which reads the reports of the FastGA runs listed
-at its top.
+Until 2026-12-16 mmat also copied FastGA 1.2 and 1.5.1 (`--fastga 1.2`, `--fastga 1.5.1`; mmat 0.2.1
+has 1.2), and `counts.sh`, `fastga_pairs.sh`, `fastga_expected.py`, `fastga_e2e.sh` and
+`cigar_pairs.sh` checked 1.2 on whole genomes against the module `fastga/1.2-c1`; they are in git
+before then (PLAN.md has their results).
 
 ## fastga_spec.sh: FastGA's alignment scoring, from its own C
 
@@ -160,7 +151,7 @@ after it, and prints the answers and the sanitizer's reports; `speed SEED N SCAL
 
 ## fastga_calls.sh: FastGA's search along each hit and its removal of duplicates, call by call
 
-`fastga_calls.patch` instruments FastGA v1.2 (`bash bench/fastga_calls.sh build FASTGA_SRC DIR`):
+`fastga_calls.patch` instruments FastGA v1.5.2 (`bash bench/fastga_calls.sh build FASTGA_SRC DIR`):
 with `FASTGA_CALLS=FILE` it writes a line per hit (`H`: A contig, B contig, strand, band, whether
 the band above is in its pair, the tube's diagonals and anti-diagonals in alignment coordinates,
 and the blocking point) and per local alignment (`C`: the diagonals, anti-diagonal and borders it
@@ -171,9 +162,9 @@ strand's removal of duplicates it writes a line per alignment left (`L`: end poi
 trace length and hash of the trace's bytes) and one of counts (`D`: before, after, dropped for the
 same start or end, of those with different differences (FG-09), fused, boxed in, FG-10); where it
 fused alignments or FG-10 happened (or always, with `FASTGA_PRE` set), also the list before removal
-with whole traces (`P`), which `src/align/dedup.rs`'s test runs through mmat's removal. It also puts
-ONElib's temp files in `$TMPDIR`. `MMAT_CALLS=FILE mmat align --counts` writes the same lines without
-the flags and `P`, and `compare_calls.py FASTGA MMAT` compares them by (A contig, B contig,
+with whole traces (`P`), which `src/align/dedup.rs`'s test runs through mmat's removal.
+`MMAT_CALLS=FILE mmat align --fastga 1.5.2 --counts` writes the same lines without the flags and `P`
+(the `run` mode passes `MMARGS`, by default `--fastga 1.5.2`), and `compare_calls.py FASTGA MMAT` compares them by (A contig, B contig,
 strand), in order, which threads do not change. `fixtures DIR WORK` writes `tests/data/align/fastga_calls.txt.gz`, the logs
 at one thread on the test genomes and on `fg08.fa.gz` (which it writes: a contig with a copy of
 part of itself, where FastGA's straddle takes the path the pair before left, FG-08), which
@@ -196,10 +187,12 @@ does it and with FG-10 fixed, to count what FG-10 costs (job 169041: 14 alignmen
 
 ## fastga_paf.sh: mmat's PAF lines against ALNtoPAF's, on FastGA's own alignments
 
-FastGA (module fastga/1.2-c1) keeps its `.1aln` (`-1:`); ONEview prints its records and ALNtoPAF
+FastGA 1.5.2 (`FG`) keeps its `.1aln` (`-1:`); ONEview prints its records and ALNtoPAF
 their PAF lines, in the same order, and each record (A and B contig, strand, contig coordinates,
 differences) is paired with its line. `fixtures [WORK]` writes `tests/data/align/fastga_paf.txt.gz`
-(the four cases of the test genomes at one thread), which `src/align/paf.rs`'s test reads; WORK must
+(six cases of the test genomes at one thread), which `src/align/paf.rs`'s test reads, and `cigars
+[WORK]` `fastga_cigar.txt.gz`, with each record's trace and its `-pafx`, `-pafm` and PSL lines, which
+`src/align/realign.rs`'s and `tests/align.rs`'s tests read; WORK must
 be short, as for `fastga_calls.sh`. On whole genomes, with a frozen copy of the lib's release test
 binary (`cargo test --release --lib --no-run` prints its path):
 
@@ -212,27 +205,10 @@ Each job runs FastGA and ALNtoPAF at its thread count in node-local temp space, 
 test `lines_are_alntopafs_on_genomes` on every line, and writes `CASE.log` and a line in
 `summary.txt`.
 
-## fastga_e2e.sh: stage 3's end-to-end gate and timing
-
-`repro WORK MMAT` makes the small inputs of `notes/fastga_code_review.md`'s repros (FG-05 to FG-08,
-FG-12, FG-13) with the test genomes, and compares MMAT's PAF at `-t` 1, 2 and 4 with the container
-FastGA's at `-T1`, sorted; it takes about a minute inline. `run MMAT OUT CASE...` runs FastGA `-v`
-and `mmat align -v` on the same node, on copies of the genomes in node-local temp space, and
-compares the sorted PAFs and the `-v` counts; `ROUNDS=N` repeats the pair in turn, each round from
-scratch, for timing:
-
-```sh
-bq -a 1-4 -n 8 -m 12G -t 6h -J e2e -- bash -c 'c=(napi pieris napiself bats); export TMPDIR=/tmp ROUNDS=2; \
-   bash $PWD/snap/bench/fastga_e2e.sh run $PWD/mmat-e2e $PWD/genomes ${c[$((LSB_JOBINDEX-1))]}'
-```
-
-`tests/align.rs` holds the fixture part of the gate: FastGA's one-thread PAF, in order, for six
-cases at 1, 2 and 4 threads.
-
 ## speed_ab.sh: one build's speed against another's
 
 `ab OUT BASE NEW CASE...` times two builds of mmat on the same node, on copies of the genomes in
-node-local temp space: FastGA once (`FG=0` leaves it out), then BASE, NEW, BASE, NEW at 8 threads
+node-local temp space: FastGA once (with `FG`, a FastGA 1.5.2 build), then BASE, NEW, BASE, NEW at 8 threads
 with `MMAT_TIMES=1`, so each run's log has its phases. It writes each run's wall, user and system
 seconds, peak memory and minor faults to `OUT/CASE.times`, and whether NEW's sorted PAF is BASE's.
 `counters OUT FASTA BIN...` runs each build on FASTA against itself at one thread under `perf stat`
@@ -253,11 +229,11 @@ bq -m 3G -t 1h -J counters -- bash $PWD/snap/speed_ab.sh counters $PWD/counters_
 
 ## masks_real.sh: masks and -S, -l, -i on real genome pairs
 
-`fastga OUT MMAT CASE PART` compares mmat with FastGA 1.5.1 (`FG`, a build of tag v1.5.1) on the
+`fastga OUT MMAT CASE PART` compares `mmat --fastga 1.5.2` with FastGA 1.5.2 (`FG`) on the
 butterflies or the bats, sorted lines and seed totals. FastGA takes masks only through prebuilt
 indexes (`FAtoGDB`, `BEDtoANO`, `GIXmake -T1 '#MASK'`, `FastGA -M a.gix b.gix`). The parts are
-`M` (lower case), `bed` (mmft dust and windows on A), `union` (both, with `-M`), `opts` (`-S`,
-`-l`, `-i`) and `v12` (`--fastga 1.2` against the module's FastGA 1.2). The BED windows avoid N
+`M` (lower case), `bed` (mmft dust and windows on A), `union` (both, with `-M`) and `opts` (`-S`,
+`-l`, `-i`). The BED windows avoid N
 runs, and `union` needs a FastGA with its `heapify` fixed: `fastga15_paf.sh` lists the FastGA bugs
 behind both. `ab OUT BASE NEW CASE` runs two mmat builds on the same masks (and on BED windows that
 do cross N runs) and says whether NEW's output is BASE's byte for byte, then times both with

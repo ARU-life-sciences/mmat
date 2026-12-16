@@ -1,7 +1,8 @@
 #!/bin/bash
-# mmat's PAF lines (src/align/paf.rs) against ALNtoPAF's on FastGA 1.2's own alignments: FastGA
-# (module fastga/1.2-c1) keeps its .1aln (-1:), ONEview prints its records and ALNtoPAF their PAF
-# lines, in the same order; each record (aread bread comp abpos aepos bbpos bepos diffs, contig
+# mmat's PAF lines (src/align/paf.rs) against ALNtoPAF's on FastGA 1.5.2's own alignments: FastGA
+# (built from tag v1.5.2, 7b3e108, with its Makefile in $FG; FastGA 1.2's module, fastga/1.2-c1,
+# made the fixtures before 2026-12-16) keeps its .1aln (-1:), ONEview prints its records and
+# ALNtoPAF their PAF lines, in the same order; each record (aread bread comp abpos aepos bbpos bepos diffs, contig
 # numbers and contig coordinates, B's on its reverse complement when comp) goes on one line with
 # ALNtoPAF's line for it, and mmat must write that line from the record.
 #
@@ -14,15 +15,16 @@
 #       writes tests/data/align/fastga_cigar.txt.gz, the same cases with each record's trace and
 #       the lines ALNtoPAF -x, ALNtoPAF -m and ALNtoPSL write for it (see cigars() below), which
 #       src/align/realign.rs's and tests/align.rs's tests read (-pafx, -pafm and -psl); the
-#       genome pairs' -pafx, -pafm and -psl are compared by bench/cigar_pairs.sh
+#       genome pairs' -pafx lines are compared by bench/masks_real.sh
 #   bq -n 8 -m 16G -t 2h -J paf -- bash fastga_paf.sh run TESTBIN OUT CASE...
-#       for each case (napi pieris napiself bats, as counts.sh), the same at the job's thread count
+#       for each case (napi pieris napiself bats), the same at the job's thread count
 #       in node-local temp space, then TESTBIN (a frozen copy of mmat's release lib test binary,
 #       `cargo test --release --lib --no-run`) checks every line: OUT/CASE.log, a line in
 #       OUT/summary.txt
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-FG=/software/treeoflife/shpc/0.1.26/wrapper/quay.io/sanger-tol/fastga/1.2-c1/bin
+FG=${FG:?FG: a FastGA 1.5.2 build directory}
+export PATH=$FG:$PATH
 
 # lines W NAME T FILES...: FastGA's alignments of FILES with their PAF lines, to W/NAME.tsv
 # (FastGA's options in FGOPTS)
