@@ -159,8 +159,9 @@ pub fn fastga(args: &[String]) -> anyhow::Result<()> {
         if let Some(v) = a.strip_prefix("--fastga=") {
             opts.fastga = match v {
                 "1.2" => FastgaVersion::V1_2,
-                "1.5" | "1.5.1" => FastgaVersion::V1_5,
-                _ => bail!("--fastga={v}: unknown FastGA version (expected 1.5 or 1.2)"),
+                "1.5" | "1.5.2" => FastgaVersion::V1_5_2,
+                "1.5.1" => FastgaVersion::V1_5_1,
+                _ => bail!("--fastga={v}: unknown FastGA version (expected 1.5.2, 1.5.1 or 1.2)"),
             };
             continue;
         }

@@ -1,5 +1,5 @@
 //! Genome alignment as [FastGA](https://github.com/thegenemyers/FASTGA)
-//! 1.5.1 (or 1.2, with [`FastgaVersion::V1_2`]) makes it.
+//! 1.5.2 (or 1.5.1 or 1.2, with [`FastgaVersion`]) makes it.
 //!
 //! [`align`] writes FastGA's PAF, with or without CIGARs (`-pafx`, `-pafm`,
 //! `-paf`), and [`align_psl`] its PSL (`-psl`): the same lines once sorted
@@ -96,13 +96,24 @@ pub enum FastgaVersion {
     /// `freq` or more times dropped from each genome's index before merging,
     /// and rounded `dv:f:` values.
     V1_2,
-    /// FastGA 1.5.1 (the default): GIXmake 1.5's `TMap` syncmers, all syncmer
-    /// 40-mers kept in the index and filtered by `freq` during the adaptive
-    /// seed merge, optional soft-masking (`-M` and/or BED interval masks),
-    /// and ALNtoPAF 1.5's truncated `dv:f:` and `cs:Z:` tags (`-pafs` /
-    /// `-pafS`).
+    /// FastGA 1.5.1: GIXmake 1.5's `TMap` syncmers, all syncmer 40-mers kept
+    /// in the index and filtered by `freq` during the adaptive seed merge,
+    /// optional soft-masking (`-M` and/or BED interval masks), and ALNtoPAF
+    /// 1.5's truncated `dv:f:` and `cs:Z:` tags (`-pafs` / `-pafS`).
+    V1_5_1,
+    /// FastGA 1.5.2 (the default): 1.5.1's seeds and alignments, with the
+    /// paths of `-pafx`, `-pafm`, `-pafs`, `-pafS` and `-psl` found as its
+    /// `Gap_Improver` finds them (FG-25 and FG-26 fixed), so their `df:i:`
+    /// equals the CIGAR's differences.
     #[default]
-    V1_5,
+    V1_5_2,
+}
+
+impl FastgaVersion {
+    /// GIXmake and FastGA 1.5's index and seeds (1.5.1 and 1.5.2).
+    pub(crate) fn is_v15(self) -> bool {
+        self != FastgaVersion::V1_2
+    }
 }
 
 /// Settings for aligning two genomes. Each is the FastGA option named.
@@ -175,7 +186,7 @@ pub struct AlignOptions {
     /// External `.bed` (or `.bed.gz`) mask files for the second (target)
     /// genome.
     pub mask_b: Vec<PathBuf>,
-    /// Which FastGA release to match (`FastgaVersion::V1_5` by default).
+    /// Which FastGA release to match (`FastgaVersion::V1_5_2` by default).
     pub fastga: FastgaVersion,
     /// A folder to keep each genome's index in, and to find it in later
     /// runs (`--index-dir`; `None`, the default, for none). A genome's index
@@ -212,7 +223,7 @@ impl Default for AlignOptions {
             soft_mask: false,
             mask_a: Vec::new(),
             mask_b: Vec::new(),
-            fastga: FastgaVersion::V1_5,
+            fastga: FastgaVersion::V1_5_2,
             index_dir: None,
             implicit_mask: [false; 2],
             calls: None,
@@ -350,7 +361,7 @@ impl Counts {
                 self.index_a.fastga_lines(),
                 self.index_b.map(|b| b.fastga_lines()).unwrap_or_default(),
             ),
-            FastgaVersion::V1_5 => (
+            FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => (
                 self.index_a.fastga_lines_v15(),
                 self.index_b.map(|b| b.fastga_lines_v15()).unwrap_or_default(),
             ),
@@ -595,7 +606,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
         FastgaVersion::V1_2 if !(1..=255).contains(&opts.freq) => {
             return Err(Error::Invalid(format!("the seed frequency cutoff must be 1 to 255, not {}", opts.freq)));
         }
-        FastgaVersion::V1_5 if opts.freq == 0 => {
+        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 if opts.freq == 0 => {
             return Err(Error::Invalid("the seed frequency cutoff must be at least 1, not 0".into()));
         }
         _ => {}
@@ -850,7 +861,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     if let (Some(ib), Some(cb)) = (&mut n.index_b, &cb) {
         ib.ktot = gixmake_ktot(cb, threads);
     }
-    if ver == FastgaVersion::V1_5 {
+    if ver.is_v15() {
         n.seeds.positions = ca.iter().map(|c| c.len).sum();
     }
     diag.seeds_spilled = store.spilled();
@@ -1051,7 +1062,7 @@ pub(crate) fn run(a: &Genome, b: Option<&Genome>, opts: &AlignOptions, out: Out)
     // left in; a stable sort keeps that
     par::sort_by_key(&mut found, threads, |x| (x.actg, x.abpos, x.bctg, x.comp));
     let cbs = cb.as_deref().unwrap_or(&ca);
-    let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists);
+    let found_paths = realign::Paths::new(a, &ca, g.b, cbs, &lists, opts.fastga == FastgaVersion::V1_5_2);
     match out {
         Out::Counts => {}
         Out::Paf(out) if paths => {

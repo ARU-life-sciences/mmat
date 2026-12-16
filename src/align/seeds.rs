@@ -344,7 +344,7 @@ pub(crate) fn merge_self(
     seed: impl FnMut(u64, u64, u32),
 ) {
     match ver {
-        FastgaVersion::V1_5 => merge_self_v15(a, freq, soft_mask, n, seed),
+        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => merge_self_v15(a, freq, soft_mask, n, seed),
         FastgaVersion::V1_2 => merge_self_v12(a, freq, soft_mask, n, seed),
     }
 }
@@ -746,19 +746,19 @@ mod tests {
         let ma = crate::align::mask::ContigMasks::build(&ga, &ca, true, &[] as &[&str]).unwrap();
         let dir = std::env::temp_dir();
         let (sa, sb) = (Store::new("tma", PARTS, 1 << 20, &dir), Store::new("tmb", PARTS, 1 << 20, &dir));
-        scan_index(&ga, &ca, pa, 1, FastgaVersion::V1_5, &sa).unwrap();
-        scan_index(&gb, &cb, pb, 1, FastgaVersion::V1_5, &sb).unwrap();
+        scan_index(&ga, &ca, pa, 1, FastgaVersion::V1_5_2, &sa).unwrap();
+        scan_index(&gb, &cb, pb, 1, FastgaVersion::V1_5_2, &sb).unwrap();
 
         let (mut unmasked_seeds, mut masked_seeds) = (0u64, 0u64);
         for part in 0..PARTS {
             let mut ka = entries(&ga, &ca, pa, ma.as_ref(), &sa, part).unwrap();
             let mut kb = entries(&gb, &cb, pb, None, &sb, part).unwrap();
             let (mut ia, mut ib) = (IndexCounts::default(), IndexCounts::default());
-            let ta = table(part, &mut ka, 10, FastgaVersion::V1_5, &mut ia);
-            let tb = table(part, &mut kb, 10, FastgaVersion::V1_5, &mut ib);
+            let ta = table(part, &mut ka, 10, FastgaVersion::V1_5_2, &mut ia);
+            let tb = table(part, &mut kb, 10, FastgaVersion::V1_5_2, &mut ib);
             let (mut c0, mut c1) = (SeedCounts::default(), SeedCounts::default());
-            merge(&ta, &tb, 10, false, FastgaVersion::V1_5, &mut c0, |_, _, _| {});
-            merge(&ta, &tb, 10, true, FastgaVersion::V1_5, &mut c1, |ap, _, len| {
+            merge(&ta, &tb, 10, false, FastgaVersion::V1_5_2, &mut c0, |_, _, _| {});
+            merge(&ta, &tb, 10, true, FastgaVersion::V1_5_2, &mut c1, |ap, _, len| {
                 let st = pa.start(ap);
                 if (100..250).contains(&st) {
                     assert!(st + (len as u64) > 250, "seed at {st} len {len} should have been masked");
@@ -787,7 +787,7 @@ mod tests {
                 assert_eq!(ap & 1, 0, "query position must stay on forward strand");
                 s12.push((ap, bp, l));
             });
-            merge_symmetric(&tb, &ta, 10, false, FastgaVersion::V1_5, &mut c15, |ap, bp, l| {
+            merge_symmetric(&tb, &ta, 10, false, FastgaVersion::V1_5_2, &mut c15, |ap, bp, l| {
                 s15.push((ap, bp, l));
             });
             assert!(!s12.is_empty() && s12 == s15);

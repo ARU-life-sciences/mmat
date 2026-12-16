@@ -110,14 +110,14 @@ pub(crate) fn path(dir: &Path, hash: u64, ver: FastgaVersion) -> PathBuf {
 
 fn tag(ver: FastgaVersion) -> &'static str {
     match ver {
-        FastgaVersion::V1_5 => "v15",
+        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => "v15",
         FastgaVersion::V1_2 => "v12",
     }
 }
 
 fn release(ver: FastgaVersion) -> u32 {
     match ver {
-        FastgaVersion::V1_5 => 15,
+        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => 15,
         FastgaVersion::V1_2 => 12,
     }
 }

@@ -54,7 +54,7 @@ fn write_dv(out: &mut Vec<u8>, la: i32, matches: i32, ver: FastgaVersion) {
         FastgaVersion::V1_2 => {
             let _ = write!(out, "\tdv:f:{:.4}", (la - matches) as f64 / la as f64);
         }
-        FastgaVersion::V1_5 => {
+        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => {
             let x = 10000 + (10000 * (la as i64 - matches as i64)) / la as i64;
             let d = |k: i64| b'0' + ((x / k) % 10).unsigned_abs() as u8;
             out.extend_from_slice(b"\tdv:f:0.");

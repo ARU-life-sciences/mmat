@@ -1,6 +1,8 @@
 #!/bin/bash
-# mmat's FastGA 1.5.1 tests (tests/align.rs) against C FastGA 1.5.1 (tag v1.5.1, 178afcb), built
-# from github.com/thegenemyers/FASTGA with its Makefile in $FG.
+# mmat's FastGA 1.5 tests (tests/align.rs) against C FastGA 1.5.2 (tag v1.5.2, 7b3e108), built
+# from github.com/thegenemyers/FASTGA with its Makefile in $FG. tests/data/align/fastga15.txt.gz
+# was written by 1.5.2 (2026-12-15); fastga151_paths.txt.gz keeps the blocks where 1.5.1 (tag
+# v1.5.1, 178afcb) differs, its -pafx/-pafm/-pafs/-pafS/-psl paths (FG-25 and FG-26).
 #
 #   FG=/path/to/FASTGA bash bench/fastga15_paf.sh fixtures [WORK]
 #       writes tests/data/align/fastga15.txt.gz (blocks of FastGA's -v count lines and sorted
@@ -9,9 +11,10 @@
 #       reads. FastGA works in a folder made in WORK (default $TMPDIR), whose path FastGA's -P
 #       needs under 75 characters (FG-21).
 #
-# FastGA 1.5.1 must be on PATH as well when run by hand: FastGA calls its own GIXmake and ALNtoPAF.
+# FastGA must be on PATH as well when run by hand: FastGA calls its own GIXmake and ALNtoPAF.
 #
-# Three FastGA 1.5.1 (178afcb) command-line / GIXmake quirks that this script works around so the
+# The quirks below are FG-27 to FG-32 in notes/fastga_review.md; all but 3 (FG-29, fixed in 1.5.2)
+# are in 1.5.2 too. Three FastGA 1.5.1 (178afcb) command-line / GIXmake quirks that this script works around so the
 # reference outputs reflect FastGA's actual index and merge algorithms:
 #   1. FastGA's own front end ignores masks when given FASTA inputs: `FastGA -M a.fa.gz b.fa.gz`
 #      calls `GIXmake` with no `#` argument, and `FastGA a.fa.gz '#a' ...` passes unquoted ` #%s`
@@ -48,7 +51,7 @@
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-FG=${FG:?set FG to a FastGA v1.5.1 source/build directory}
+FG=${FG:?set FG to a FastGA v1.5.2 source/build directory}
 
 for bin in FAtoGDB ANOtoBED BEDtoANO GIXmake FastGA ALNtoPAF ALNtoPSL; do
   if [ ! -x "$FG/$bin" ]; then

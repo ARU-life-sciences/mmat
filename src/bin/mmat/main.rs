@@ -130,9 +130,10 @@ fn parse_align_format(s: &str) -> Result<AlignFormat, String> {
 
 fn parse_fastga_version(s: &str) -> Result<FastgaVersion, String> {
     match s {
-        "1.5" | "1.5.1" => Ok(FastgaVersion::V1_5),
+        "1.5" | "1.5.2" => Ok(FastgaVersion::V1_5_2),
+        "1.5.1" => Ok(FastgaVersion::V1_5_1),
         "1.2" => Ok(FastgaVersion::V1_2),
-        _ => Err(format!("'{s}' is not a supported FastGA version (expected 1.5 or 1.2)")),
+        _ => Err(format!("'{s}' is not a supported FastGA version (expected 1.5.2, 1.5.1 or 1.2)")),
     }
 }
 
@@ -216,7 +217,7 @@ struct AlignArgs {
     /// the target genome (may be repeated; unioned)
     #[arg(long = "mask-target", value_name = "BED")]
     mask_target: Vec<PathBuf>,
-    /// FastGA release to match: 1.5 (FastGA 1.5.1) or 1.2
+    /// FastGA release to match: 1.5.2 (or 1.5), 1.5.1 or 1.2
     #[arg(long, default_value = "1.5", value_name = "VER", value_parser = parse_fastga_version)]
     fastga: FastgaVersion,
     /// Hold this much of the index and seeds in memory (e.g. 2G), and write

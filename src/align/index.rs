@@ -283,7 +283,7 @@ fn scan_index_in(
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let v15 = ver == FastgaVersion::V1_5;
+    let v15 = ver.is_v15();
     // the stretches are about the same size, and each gives nothing back
     let items = stretches(contigs, stretch);
     let workers = par::resolve(threads).min(items.len().max(1));
@@ -742,7 +742,7 @@ pub(crate) fn table<'a>(
     n.positions += keys.len() as u64;
     let drop_at = match ver {
         FastgaVersion::V1_2 => freq as usize,
-        FastgaVersion::V1_5 => usize::MAX,
+        FastgaVersion::V1_5_1 | FastgaVersion::V1_5_2 => usize::MAX,
     };
     let mut start = vec![0u32];
     let (mut i, mut w) = (0, 0);
@@ -829,7 +829,7 @@ mod tests {
         let g = Genome::from_seqs([("s1", s1.as_str()), ("s2", s2.as_str()), ("s3", s3.as_str())]);
         let c = super::super::contig::contigs(&g);
         let p = Packing::new(&c).unwrap();
-        for ver in [FastgaVersion::V1_2, FastgaVersion::V1_5] {
+        for ver in [FastgaVersion::V1_2, FastgaVersion::V1_5_2] {
             // one scan of each contig
             let mut want = Vec::new();
             for (ci, ct) in c.iter().enumerate() {
@@ -843,7 +843,7 @@ mod tests {
                         want.push((b, p.post(ci as u32, j, true)));
                     }
                 };
-                if ver == FastgaVersion::V1_5 {
+                if ver.is_v15() {
                     scan_contig_with::<true>(ct.len, 0, codes, push);
                 } else {
                     scan_contig_with::<false>(ct.len, 0, codes, push);
