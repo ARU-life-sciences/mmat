@@ -13,7 +13,7 @@
    in fastga_spec.c). Each sequence sits in a buffer of exactly its length plus the two 4s
    FastGA's Get_Contig puts around a contig, so an AddressSanitizer build reports any read
    beyond them, except that A's has one byte more, a base (0): FastGA 1.2's forward_wave could
-   read one past A's closing 4 (FG-22, notes/fastga_review.md; 1.5 starts inside A), where
+   read one past A's closing 4 (FG-22, fixed in FastGA 1.5, which starts inside A), where
    FastGA's buffer holds what an earlier contig left, nearly always a base. A sequence line may go on after a '|' with the bases its
    buffer holds after its closing 4 (in place of A's extra byte): what earlier contigs left
    there, which align.c reads from a tube that starts past a contig's end (FG-24). One

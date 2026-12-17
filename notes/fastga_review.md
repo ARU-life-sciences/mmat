@@ -1,364 +1,530 @@
-# FastGA review for mmat
+# FastGA 1.5.2: the bugs that are still there
 
-Bugs and quirks in FastGA 1.2 (module fastga/1.2-c1, source v1.2) found while porting it, each with
-what mmat does about it. mmat's `align` must give FastGA's output, so for now it copies each of
-these; where one is a plain bug, mmat could offer the corrected behaviour as an option later. Stage 3
-(the aligner, its merging and the PAF writer) adds to this list as it goes.
+The bugs and quirks found in FastGA while porting it to `mmat align` that FastGA 1.5.2 still has,
+each with an example run on FastGA 1.5.2 itself. FastGA 1.5.2 is the tag v1.5.2 (7b3e108, released
+2026-12-14); the source the examples were built from is the tag's, file for file, and the line
+numbers below are v1.5.2's.
 
-**Evidence tags.** *Confirmed* = seen in FastGA's own output (runs named below). *Code* = from
-reading the source only. Source lines are FastGA v1.2's, except FG-27 to FG-32 (FastGA 1.5.1's
-masks, at the end), whose lines are v1.5.1's.
+The numbers (FG-NN) are those used since the review began on FastGA 1.2, so they have gaps. Nine
+findings were fixed upstream and are no longer listed (this file's git history has them): FG-01,
+FG-03 and FG-13 in 1.3, FG-21 in 1.3.1, FG-22 in 1.5, and FG-17, FG-25, FG-26 and FG-29 in 1.5.2.
+FG-33 and FG-34 are new with 1.5.2.
 
-FG-05 to FG-20, from a critical reading of FastGA's path from a hit to a PAF line (stage 3), are in
-`notes/fastga_code_review.md`, with a porting map; their repros are in
-`bench/s3/review/repro_s3.sh` (on Lustre), all rerun and reproduced on 2026-12-06.
+**The examples.** `bash notes/fastga_bugs.sh FASTGA WORKDIR [FG-NN ...]` makes every small input
+from fixed seeds or the test genomes (`tests/data/align/{a,b}.fa.gz`), runs FastGA 1.5.2 on it
+(FASTGA: a folder with v1.5.2 built) and prints the lines quoted below. All of it takes two minutes,
+and two runs on 2026-12-17 printed the same. The whole-genome examples come from
+`bench/fastga_bugs_real.sh` (FG-09, FG-10, FG-11, FG-16) and `bench/masks_real.sh` (masks). The
+pairs are _P. rapae_ (ilPieRapa1.1) against _P. napi_ (ilPieNapi1.2), and the two bats
+(_V. murinus_ GCA_963924515.1 against _P. auritus_ GCA_963455305.1).
 
-## Which still apply in FastGA 1.5.2
+**mmat.** By default `mmat align` fixes every one of these that touches its output; `--fastga 1.5.2`
+copies FastGA 1.5.2, bugs and all. `notes/fastga_fixes.md` says how each is fixed and what the fix
+changes on whole genomes. Each entry below ends with mmat 0.3.0's answer on the same input.
 
-Checked on 2026-12-15 against FastGA v1.5.2 (7b3e108, released 2026-12-14): every finding against
-its source, and where stated by running it (mmat's FastGA reference outputs from
-`bench/fastga15_paf.sh fixtures`, and the test genomes). Of the 32, 20 still apply as written, 3
-apply in a changed form and 9 are fixed (5 before 1.5.1, 4 in 1.5.2). *Run* = seen in 1.5.2's output;
-otherwise from the 1.5.2 source (line numbers v1.5.2's).
-
-| FG | In 1.5.2 | Evidence |
-|---|---|---|
-| 01 | fixed in 1.3 | the report was corrected in 1.3; since 1.5 GIXmake drops nothing and prints only "Sampled" |
-| 02 | applies | each thread still halves its own seed total (FastGA.c:1906-1907) |
-| 03 | fixed in 1.3 | the wrapped copy is skipped (2203); 1.5 indexes have no ring (1813) |
-| 04 | applies | GDB.c's `number[]` table is v1.2's byte for byte |
-| 05-12 | apply | stage-3 code in FastGA.c is unchanged apart from Local_Alignment's return type |
-| 13 | fixed in 1.3 | ALNtoPAF returns early on an empty file (ALNtoPAF.c:133) |
-| 14 | applies | both orderings are still aligned separately (1812-1864); v1.2's counts need re-measuring |
-| 15, 16 | apply | unchanged (align.c:3919-3920; int fields in align.h:91-94) |
-| 17 | fixed in 1.5.2 | `parm->tmaxl = 0` before la_sort's early return (3848) |
-| 18 | changed | ONElib's schema files follow TMPDIR in 1.5.2, but still not -P; helpers still called by bare name |
-| 19 | applies | still `New_Align_Spec(1.-ALIGN_RATE,100,gdb1->freq,0)` (3760) |
-| 20 | changed | the B-trace slip went with the B path in 1.5; the other three remain |
-| 21 | fixed in 1.3.1 | the command buffer is sized from all its parts (4773) |
-| 22 | fixed in 1.5 | the rewritten waves start at A's last base, not past it (align.c:420, 515) |
-| 23 | changed | the code is unchanged, but its trigger (FG-22) is gone; reachable only through FG-24's stale bytes |
-| 24 | applies | tubes are still not clipped to the contigs (3234-3243); buffers still not cleared |
-| 25 | fixed in 1.5.2 | *Run*: df:i: differs from the CIGAR's X+I+D in 0 of 965 -pafx lines (1.5.1: 34). The cause was Gap_Improver leaving each box's extension mismatches out of `Hamm` (now `Hamm += 1`, align.c:6853, 6873, 7021, 7041) |
-| 26 | fixed in 1.5.2 | Gap_Improver no longer starts a snake beyond its box (align.c:6951, 7119) |
-| 27 | applies | *Run*: `-M` or `'#a'` with FASTA input gives the unmasked output (36,345 seeds; through a masked index 27,351) |
-| 28 | applies | *Run*: rapae v napi -M through GIXmake -T8 indexes gives 268,974 lines and 130,505,337 seeds, through -T1 indexes 262,180 and 124,641,183 (mmat's seeds), as 1.5.1 |
-| 29 | fixed in 1.5.2 | *Run*: the ANOtoBED round trip now gives the `.1ano`'s 27,351 seeds and 71 lines (1.5.1: 28,170, 75) |
-| 30 | applies | *Run*: rapae v napi, -M with dust and window masks: 253,910 lines and 120,420,922 seeds, as 1.5.1 (mmat, the union FastGA means: 251,258 and 118,735,162) |
-| 31 | applies | ANO.c is unchanged (`Read_ANO`, ANO.c:465-490) |
-| 32 | applies | *Run*: "GDB structures not equivalent" with header descriptions; accepted with ID-only headers |
-
-What 1.5.2 changes for mmat: on the reference fixtures FastGA 1.5.2's seed counts and plain PAF are
-1.5.1's line for line, but every output that goes through Gap_Improver (-pafx, -pafm, -psl, -pafs,
--pafS) differs in about 1 line in 7 (14 of the pair's 97, 62 of selfa's 501), from the FG-25 and
-FG-26 fixes; on rapae v napi with -M (-T1 indexes), 95,192 of 262,180 -pafx lines differ, with the
-same seeds and number of lines. 1.5.2 also refuses -T above an index's contig count (`check_GIX_threads`).
+| FG | Finding | Severity | mmat by default |
+|---|---|---|---|
+| 27 | `-M` and `#` masks are ignored with FASTA input | medium | applied |
+| 28 | masked `GIXmake` gives another index at more than one thread | medium | the same at any `-t` |
+| 30 | `ANO_Union` loses masking with three or more mask tracks | medium | the union |
+| 32 | `BEDtoANO` masks are refused when headers have descriptions | medium | names are the first word |
+| 05 | the documented `-l` and `-i` cut-offs are never applied | medium | applied |
+| 06 | alignments depend on the length of the longest contigs | medium | fixed band offsets |
+| 07 | self: chains across the main diagonal are never aligned | medium | each pair seeded once |
+| 08 | self: a skipped chain takes the previous alignment's end, blocking later ones | medium | as 07 |
+| 16 | 32-bit anti-diagonals: FastGA crashes once two contigs pass 2^31 bases | high, for giant chromosomes | 64-bit waves |
+| 02 | the self seed count depends on `-T` | low | halved once |
+| 04 | letters other than a, c, g, t and n are read as a | low | split as N |
+| 09 | of two alignments with the same ends, the first found is kept | low | fewer differences kept |
+| 10 | an alignment boxed in is still compared with later ones | low | compared no further |
+| 11 | entwine takes partial trace intervals as 100 bases | low | true lengths |
+| 12 | the order of PAF lines depends on `-T` | low | one-thread order |
+| 14 | a self comparison is not symmetric | low | mirror images |
+| 18 | helpers run from `$PATH`, schema files go to `$TMPDIR`, not `-P` | low | one program |
+| 19 | the scoring follows genome A's base composition only | low | both genomes' |
+| 20 | `-T0` crashes GIXmake; a wrong index in a file check | low | `-t 0` = default |
+| 24 | tubes are not clipped to the contigs' ends | low | clipped |
+| 31 | a BED interval across an N gap is masked only up to the gap | low | clipped per contig |
+| 33 | `GIXmake` crashes on long poly-A runs | low | not affected |
+| 34 | after a helper fails, the cleanup command is malformed | low | not affected |
+| 15 | trace values over 255 would wrap | latent | kept whole |
+| 23 | a wave with no diagonals left goes on | latent | stops |
 
 ---
 
-## Medium
+## Masks
 
-### FG-21 FastGA overruns a heap buffer when the -P directory's path is long
-- Where: FastGA.c:3865 (`command = Malloc(strlen(SPATH1)+100,...)`) and FastGA.c:3877
-  (`sprintf(command,"GIXmake%s -T%d -P%s -f%d %s",...,SORT_PATH,FREQ,tpath1)`); the same for the
-  second genome at FastGA.c:3891 and 3902. SORT_PATH has been made absolute (FastGA.c:3920-3940).
-- Category: bug (report only). Severity: medium (a crash with ordinary farm paths). *Confirmed*
-  (the container's FastGA, and an AddressSanitizer build of the v1.2 source).
-- What happens: the buffer holds the genome's path plus 100 bytes, but the command also holds the
-  -P directory and the .1gdb path. With -v, a one-digit -T, a two-digit -f and a `.fa` genome, it
-  needs 31 + the genome's root name + the -P path's length, so any -P over 74 characters overruns
-  it. glibc's padding hides the first few bytes; past that FastGA aborts with "malloc(): invalid
-  size (unsorted)" (exit 134, no output). ASan: "heap-buffer-overflow ... WRITE of size 118" into a
-  112-byte region at FastGA.c:3877, with an 80-character -P. Only when FastGA builds an index (a
-  FASTA or .1gdb given, not a .gix). A relative -P does not help (FastGA prepends the working
-  directory), nor does an absolute genome path (it lengthens the .1gdb path as much as the buffer).
-  Lustre work directories here are often longer: the repro agent's run fitted by a few characters,
-  and the same script in `bench/s3/repros/verify` (75) aborted on the FG-03 inputs.
-- mmat now: not affected (it runs no commands). Our FastGA runs: `bench/fastga_pairs.sh` and
-  `bench/bench.sh` use -P under /tmp (about 30 characters); both repro scripts now use -P WORKDIR
-  and refuse one over 74 characters.
-- Recommendation: size the buffer from all its parts (`strlen(SORT_PATH)+strlen(tpath1)+100`), or
-  build the command with `asprintf`. See also FG-18 (the helper programs).
-- Repro: `notes/fastga_repros.md`, FG-21. FG-01's 5 kb genome with -P of 71 characters: 2 PAF
-  lines; with -P of 90 characters: exit 134, "malloc(): invalid size (unsorted)".
-
-## Low
-
-### FG-01 GIXmake reports kept positions as all positions less twice the dropped ones
-- Where: GIXmake.c:1110 (`npost = (x-range->off)/swide - nbase`: the kept positions), then
-  GIXmake.c:1433-1436, which prints `npost-nbase` as kept and both percentages over `npost`.
-- Category: bug (report only). Severity: low. *Confirmed.*
-- What happens: the dropped positions are taken off twice, and the percentages are of the kept
-  positions, not of all of them; they add up to 100% only because of that. _V. murinus_ (bats,
-  `bench/bats/fastga.log`): `Kept: 1340745038 (92.0%)`, `Dropped: 115873849 (8.0%)`, where the
-  genome has 1,572,492,736 positions, of which 1,456,618,887 (92.6%) are kept and 7.4% dropped.
-- mmat now: prints FastGA's numbers in `align --counts`, which must equal them.
-- Recommendation: report the true figures wherever mmat is not imitating `-v`.
-- Repro: `notes/fastga_repros.md`, FG-01. On 5 kb, `-f20` keeps all 4,003 positions; `-f10`
-  drops 96 and prints `Kept: 3811 (97.5%)`, `Dropped: 96 (2.5%)`, for 3,907 (97.6%) and 2.4%.
-
-### FG-02 The seed count of a genome against itself depends on the thread count
-- Where: FastGA.c:1536-1538 (`nhits/2`, `tseed/2` per thread, in `self_adaptamer_merge`).
-- Category: bug (report only). Severity: low. *Confirmed.*
-- What happens: each thread counts every seed twice (both orders) and halves its own total,
-  rounding down, so "Total seeds" and the average seed length lose up to one per thread, and
-  change with `-T`. The test fixtures (`tests/data/align/fastga.txt`): a.fa.gz with itself has
-  73,184 seeds at 1 thread and 73,183 at 2 and 4; b.fa.gz 59,949 at 1 and 2, 59,948 at 4.
-- mmat now: counts as FastGA would with mmat's `-t` (threads take ranges of 8-base prefixes cut
-  where the kept 40-mers divide evenly, as FastGA's do).
-- Recommendation: halve the total once.
-- Repro: `notes/fastga_repros.md`, FG-02. Two 1.9 kb genomes, each with two families of four
-  40-mers that add 7 one-way seeds: 14 / 13 / 13 and 19 / 19 / 18 seeds at `-T1` / `-T2` /
-  `-T4`. The three can never all differ (the `-T2` cut is also a `-T4` cut).
-
-### FG-03 With a genome against itself, a position can be paired with itself
-- Where: FastGA.c:569 (`POST_BUF_LEN 0x1000`), the ring of positions in `self_adaptamer_merge`,
-  reset at each new 12-base panel, and FastGA.c:1465 (`if (jptr == iptr) continue;`), which
-  skips a 40-mer's own position by its address in the ring.
-- Category: bug. Severity: low so far (to be weighed again in stage 3). *Confirmed* (see Repro).
-- What happens: when a 40-mer's match range wraps around the 4,096-slot ring and its own position
-  lies in the wrapped part, the address test sees a copy, not the original, and the position is
-  paired with itself: a seed on the main diagonal, as long as the shared prefix. These seeds are
-  not in "Total seeds", but they are chained: on ilPieNapi1.2 with itself
-  they make 5 of FastGA's 1,922,581 hits over 85 bp. mmat matched that hit count only once it
-  made the same seeds (1,922,576 without them).
-- mmat now: makes the same seeds (`src/align/seeds.rs`, `merge_self`), since in stage 3 they
-  may also start or stop alignments near the diagonal.
-- Recommendation: compare positions, not addresses.
-- Repro: `notes/fastga_repros.md`, FG-03. Three 0.49 Mb genomes that differ only in three
-  40-mers, ranked just past the ring's wrap and laid side by side. 80 hits when all three ranges
-  wrap, against 78 with two or none; the PAF is the same, since FastGA never aligns a self hit
-  that crosses the main diagonal (FastGA.c:2437-2450).
-
-### FG-04 Letters other than a, c, g, t and n are read as a
-- Where: GDB.c:344 (the `number[]` table: A/a 0, C/c 1, G/g 2, T/t 3, N/n 4, everything else 0).
-- Category: quirk. Severity: low. *Confirmed* (see Repro; also, the fixtures hold R, Y, K, W
-  and s, and mmat's counts equal FastGA's with them read as a).
-- What happens: an IUPAC code such as R or Y, or any other letter, becomes an a. A run of them can
-  seed and align as a run of a's, and alignments count them as a's. N and n split contigs instead.
-- mmat now: `align` reads them as a, as mmat's genome packs them, and splits contigs only at N
-  and n (`src/align/contig.rs`); `search` and `place` follow BLAST, as before.
-- Recommendation: treat them as N (split, or never match).
-- Repro: `notes/fastga_repros.md`, FG-04. A 2 kb sequence against itself with every A (477)
-  written as Y aligns end to end as identical: `df:i:0`, `cg:Z:2000=`.
-
-### FG-22 The forward wave can read one byte past A's end
-- Where: align.c:559 (forward_wave, after the first wave: `aseq[besta - besty] != 4`), and again
-  at align.c:849 in later waves while nothing has passed the start.
-- Category: bug (an out-of-bounds read). Severity: low. *Confirmed* through FastGA's own align.c in
-  `bench/fastga_wave.c` (AddressSanitizer: "READ of size 1 ... 0 bytes to the right of" A's
-  buffer). Not seen in FastGA's own runs: an instrumented FastGA (`bench/fastga_calls.sh`) flagged
-  it in none of the 5,521,123 local alignments of napi, pieris, napiself and the bats (jobs
-  111824 and 114667).
-- What happens: when a diagonal of the first wave reaches an end of A or B, align.c asks whether
-  its best point is at an end, to decide whether to go on. If no diagonal got past the starting
-  anti-diagonal, the best point is still the initial `(anti, (anti-hgh)>>1)`, which for odd
-  `anti - hgh` lies on diagonal hgh+1, outside the tube; when the tube's top diagonal starts at
-  A's end, that point's A position is A's length plus one, one past the 4 that ends A. In FastGA
-  that byte is inside the contig buffer (`New_Contig_Buffer`, maxctg+4 bytes) but stale: what an
-  earlier, longer contig left there, or fresh memory, so nearly always a base (the wave goes on),
-  and a 4 only after a contig exactly one base longer. In the 264,200 fuzz cases of jobs 106458
-  and 106459 the best point's A position was past A's end 242 times (align.c reads it there
-  unless B's base is a 4).
-- FastGA 1.5 fixed it: its waves start the best point on A, `bestx = (mida+hgh)>>1`
-  (align.c:420, 944), on diagonal hgh or hgh-1, inside the tube, so the check reads A's last
-  base at most. FastGA 1.5.2 answers the FG-22 case as 1.2 did, with no sanitizer report.
-- mmat now: since 2026-12-16 (2a0b8d5) its waves start from 1.5's point in both modes. Until
-  then it kept 1.2's start with a base (0) after A's closing 4, which matched FastGA 1.2 but put
-  43, 77 and 111 calls one diagonal or anti-diagonal off FastGA 1.5.2's on rapae x napi, napi
-  with itself and the bats (no PAF line; test `starts_from_fastga_15s_best_point`).
-- Recommendation (to 1.2): start besty from the tube's top diagonal (`(mida-hgh+1)>>1` for odd
-  parity), or skip the check when nothing has moved. 1.5 did the former.
-- Repro: `bash bench/fastga_wave.sh FASTGA_SRC repro` with 1.2's source (case FG-22 of
-  `tests/data/align/fastga_wave_fg.fa`: A of 33 bases, tube 15..17 on anti-diagonal 50, so A[34]
-  is read); test `align::wave::tests::fg22_reads_nothing_past_a`.
-
-### FG-23 A wave with no diagonals left goes on from outside the matrix, and can run forever
-- Where: align.c:556-583 and 840-880 (forward_wave; reverse_wave alike): the clip after a wave
-  reaches an end (`hgh = aclip-1`, `low = bclip+1`) can drop every diagonal, and the loop goes on
-  if `more` was set again.
-- Category: bug (out-of-bounds reads, an endless loop, a crash). Severity: low: FastGA's own hit
-  loop did not reach it in 5,521,123 local alignments on napi, pieris, napiself and the bats
-  (flagged by `bench/fastga_calls.sh`'s instrumented FastGA, jobs 111824 and 114667), though if
-  it did a thread would spin for ever or FastGA crash. *Confirmed* through align.c in
-  `bench/fastga_wave.c` (AddressSanitizer: "READ of size 1 ... 7 bytes to the left of" A's
-  buffer at align.c:756 in one case; in another, reads 1 and 2 bytes before B at align.c:749 and
-  no end).
-- What happens: the clip drops every diagonal from the lowest one that reached A's end upwards,
-  including ones that did not reach it, so the band can be left empty while the best point is
-  not at an end (or FG-22's byte says it is not). The next wave then grows two new diagonals from
-  the sentinels (-1, or INT32_MAX in reverse_wave) and starts at anti-diagonal 1 (in reverse, near
-  2^31), with the history its vectors last held, reading A or B before its start (FastGA's
-  malloc header, or an earlier page). In one case found it read 7 bytes before A and then
-  stopped, with the answer it gives when it stops at once; in another it reads B before its start
-  and loops for ever (the 1-minute watchdog of `fastga_wave.c` stops it); in a third it reads A
-  far outside it, so that a sanitizer build crashes (SEGV at align.c:756) and FastGA's own build
-  loops; in reverse it would read about 2^30 bytes away. All three begin with FG-22's read. In
-  the 264,200 fuzz cases of jobs 106458 and 106459 a wave lost every diagonal and went on in 62:
-  FastGA's own build hung or crashed on 54 of them (the sanitizer build on 2 more), the sanitizer
-  saw reads outside the buffers in 58, and in the 8 that FastGA's build finished its answer was
-  the port's. Of the 61 set apart, 43 were unrelated pairs and 14 sequences under 60 bases, only
-  4 homologues, so it may be rare where FastGA aligns, from inside seed chains.
-- mmat now: ends a wave when no diagonal is left (counted as `EmptiedGoesOn` in the tests, which
-  set such cases apart). In all three cases that is FastGA 1.2's answer when FG-22's byte is a
-  4, and in the first also its answer with a base there. With 1.5's start (mmat's since
-  2026-12-16) none of the three empties its band; FastGA 1.5.2 and mmat both stop at once, with
-  1.2's answers and no sanitizer report.
-- Recommendation: stop the wave (`if (low > hgh) break;`) after each clip.
-- Repro: as FG-22 (case FG-23: A of 24 bases complemented, tube -17..-16 on anti-diagonal 65;
-  case FG-23-loop: A of 25 bases complemented, B of 59, tube 7..8 on anti-diagonal 43, which
-  FastGA never finishes; case FG-23-crash: A of 3 bases complemented, B of 2,978, diagonal -2869
-  on anti-diagonal 2876); tests `align::wave::tests::fg23_stops_with_no_diagonals`,
-  `fg23_loop_stops` and `fg23_crash_stops`.
-
-### FG-24 A tube can start past a contig's end, where the waves read what earlier contigs left
-- Where: FastGA.c:2427-2452 (align_contigs: each step's tube, diagonals dgmin..dgmax on
-  anti-diagonal amid, is clipped at B's start, `dgmin = -amid`, but not at either contig's end);
-  align.c:479 and 749 (forward_wave follows each diagonal until B gives a 4 or a mismatch, so a
-  diagonal that starts past B's closing 4 never meets it; reverse_wave alike).
-- Category: bug (reads outside the contig; for the longest contig, outside the buffer). Severity:
-  low. *Confirmed* in FastGA's own runs (instrumented by `bench/fastga_calls.sh`, job 111824): 3 of
-  5,521,123 local alignments start with part of the tube past a contig's end: by up to 20 bases
-  past B's (napiself, A contig 72 against B contig 54), 11 past B's (bats, A 711 reversed against
-  B 664) and 14 past A's (bats, A 1099 reversed against B 954); none in napi or pieris (counted
-  on mmat's call logs, which equal FastGA's, job 116974).
-- What happens: at a hit's last step amid is its highest anti-diagonal, and on that anti-diagonal
-  the tube's lower diagonals lie at B positions up to half its width (64) beyond the top one's;
-  near B's end they start past it (and the top ones past A's end). The waves read on into what
-  FastGA's contig buffer holds there: it is as long as the longest contig, new for each thread,
-  strand and part (0s, as the system gives memory this large to malloc), and never cleared, so past a contig's closing 4 lie the bases, 4 and
-  padding of the last longer contig the thread loaded (A's complemented on the reverse strand),
-  or 0s. B contigs come longest first for each A contig, so B's bytes there are those of the B
-  contig before; A's are those of the A contig before in the thread's share, which depends on
-  the thread count. On bytes unlike A those diagonals die at once, and in all three cases
-  FastGA's answer is the same with 0s there (job 114951). Where they resemble A, align.c follows
-  them: with 40 bytes matching A, it reports B 201..242 of a 200-base B; with all 64 bytes given
-  matching A, it runs past them and never finishes.
-- mmat now: `src/align/hits.rs` replays each search's buffers (`Buffer`): each sequence carries
-  the 1,024 bytes FastGA's buffer would hold past its closing 4, from the contigs loaded before
-  in the same search, then reads 4s. It reads what FastGA reads wherever the contigs loaded
-  before are the same, which holds for B within each A contig in self comparisons (all of an A
-  contig's pairs are in one search) but not always at the start of mmat's searches. On the four
-  genome pairs its call lists equal FastGA's (job 114667).
-- Recommendation: clip each step's tube to both contigs, as it is clipped at B's start.
-- Repro: `bash bench/fastga_wave.sh FASTGA_SRC repro` (cases FG-24-zero, -rand, -diag20 and
-  -diag40 of `tests/data/align/fastga_wave_fg.fa`: B is A's first 200 bases with 6 changed, the
-  tube diagonals -30..30 on anti-diagonal 400, and B's buffer holds after its 4 0s, random
-  bases, or bases matching A along diagonal -10 for 20 or 40 then random); test
-  `align::wave::tests::fg24_reads_past_b_end`.
-
-### FG-25 -pafx, -pafm and -psl count the differences from before Gap_Improver moves the gaps
-- Where: ALNtoPAF.c:193-195 (Compute_Trace_PTS sets `path->diffs`, the differences of the
-  stretches between trace points added up; Gap_Improver, align.c:5631, then moves gaps across trace
-  points, which can remove differences, and leaves `path->diffs` as it was); ALNtoPAF.c:380-388
-  (columns 10 and 11, dv:f: and df:i: from `path->diffs`); ALNtoPSL alike (its mismatches are
-  `diffs` less the gap bases, its matches the rest).
-- Category: quirk. Severity: low. *Confirmed* (FastGA's own lines, `tests/data/align/fastga_cigar.txt.gz`).
-- What happens: in 112 of the fixtures' 1,885 alignments, df:i: is 1 to 4 more than the CIGAR's X,
-  I and D (93 by 1, 15 by 2, 2 by 3, 2 by 4; 137 in all), so column 10 and PSL's matches are that
-  many fewer than the CIGAR's `=`, and PSL's mismatches that many more than its X.
-- mmat now: writes FastGA's numbers, and `GenomeAlignment::diffs` and `matches()` are FastGA's
-  (documented); the CIGAR is the path's. `tests/align.rs` (`paths_match_fastga`) checks the 137.
-- Recommendation: count the differences of the improved path (the CIGAR's X + I + D).
-
-### FG-26 ALNtoPAF's path search can read bytes beyond what it loaded
-- Where: align.c's Gap_Improver (align.c:5631) and Compute_Trace_PTS, on the sequences ALNtoPAF
-  loads (ALNtoPAF.c:172-190): the A contig, and only the stretch of the B contig the alignment
-  covers (`Get_Contig_Piece(gdb2,bcontig,bmin,bmax,...)`), each into a per-thread buffer that is
-  reused and never cleared.
-- Category: bug (reads outside the data). Severity: low. *Code*, and counted by mmat's port.
-- What happens: a box of Gap_Improver spans several diagonals. Near an end of the alignment, on
-  the diagonals other than the alignment's own, A's positions are still inside A's contig (all of
-  it is loaded) but B's lie beyond the stretch loaded and its 4, so the snakes there (align.c:5557,
-  which stop at a 4 or a mismatch) start past the 4 and compare whatever the thread's buffer held
-  before: bytes of earlier alignments, which depend on FastGA's thread count and order. mmat
-  models the bytes FastGA's buffers hold near the piece (malloc's size field before A, the 4s, the
-  padding of the last 2-bit word) and counts the alignments that read beyond them: 1 of the
-  fixtures' 1,885; on the genome pairs (job ids in PLAN.md) napi 35 of 578,204, pieris 17 of
-  270,888, napiself 120 of 1,827,888 and bats 384 of 1,228,430. In every one the line is still
-  FastGA's.
-- mmat now: reads such bytes as matching nothing, counts them (`MMAT_TIMES=1` prints the count)
-  and writes the line it finds. A line could differ from FastGA's where FastGA's stale bytes
-  happen to match; none has.
-- Recommendation: stop the boxes' waves at the 4s, as the forward and reverse waves stop.
-
----
-
-## FastGA 1.5.1: masks
-
-Found on 2026-12-14 while checking `mmat align`'s masks (pull request #2) against FastGA 1.5.1
-(tag v1.5.1, 178afcb) on the test genomes and on two real soft-masked pairs: rapae v napi
-(ilPieRapa1.1, ilPieNapi1.2) and the bats (V. murinus GCA_963924515.1, P. auritus GCA_963455305.1),
-with `mmft dust` and windows as BED masks. Lines are FastGA v1.5.1's. FastGA was given masks the
-only way that works (FG-27): `FAtoGDB`, `BEDtoANO`, `GIXmake '#MASK'`, then `FastGA -M` on the
-`.gix` files. The scripts are `bench/masks_real.sh` and `bench/fastga15_paf.sh`.
+Found on 2026-12-14 while checking `mmat align`'s masks against FastGA 1.5.1, and rerun on 1.5.2.
+FastGA takes masks only from its own `.1ano` files: `FAtoGDB`, `BEDtoANO` (or lower case),
+`GIXmake '#MASK'`, then `FastGA -M` on the `.gix` files (FG-27).
 
 ### FG-27 FastGA ignores masks given with FASTA input
-- Where: FastGA.c:4739-4775 and 4783-4819, where FastGA builds the `GIXmake` command it passes to
-  `system()`: `sprintf(command+nchar," #%s",MF1[k])` at 4771 and 4815 (v1.5.2: 4798 and 4842).
-- Category: bug. Severity: medium (masks silently not applied). *Confirmed* (test genomes).
-- What happens: `FastGA -M a.fa.gz b.fa.gz` builds each index with no `#` argument, so `GIXmake`
-  applies no lower-case mask, and `FastGA a.fa.gz '#a' b.fa.gz` puts ` #a` unquoted in the command
-  line, where `/bin/sh` reads `#...` as a comment and drops it. Either way FastGA aligns as if
-  unmasked, with no warning. Masks work only through indexes built beforehand.
-- mmat now: applies `-M` and `#` masks to FASTA input (`mmat compat FastGA` documents the
-  difference).
-- Recommendation: pass `'#%s'` quoted, or call `GIXmake` with `execv` rather than a shell, and pass
-  `#ROOT` when `-M` is given with FASTA input.
+- Where: FastGA.c:4791-4798 and 4835-4842, the `GIXmake` command FastGA passes to `system()`.
+  `-M` adds no mask argument, and a `#a` argument is appended unquoted (`" #%s"`, 4798 and 4842),
+  so `/bin/sh` reads it as a comment.
+- What happens: with FASTA input FastGA aligns as if unmasked, with no warning. Masks work only
+  through indexes built beforehand.
+- Example (`a.fa.gz` is soft-masked, b.fa.gz is not; `fastga_bugs.sh FG-27`):
+  ```
+  no masks: 36345 seeds, 97 lines
+  -M (a.fa.gz's lower case): 36345 seeds, 97 lines
+  a.fa.gz '#a' (the same mask by name): 36345 seeds, 97 lines
+  through an index made with GIXmake a.1gdb '#a', then FastGA -M a.gix b.gix: 27351 seeds, 71 lines
+  ```
+- mmat: applies `-M` and BED masks to FASTA input. `mmat align -M a.fa.gz b.fa.gz` gives 27,347
+  seeds and 69 lines; with `--fastga 1.5.2`, the masked index's 27,351 seeds and 71 lines.
+- Fix: quote `'#%s'` or call `GIXmake` with `execv`, and pass `#ROOT` when `-M` comes with FASTA.
 
-### FG-28 Masked GIXmake gives a different index at more than one thread
-- Where: GIXmake.c:1007, 1087-1088, 1181 (`setup_thread_with_masks`), and 1820 (`short_GDB_fix`).
-- Category: bug (a data race). Severity: medium (results depend on -T, and GIXmake's default is
-  more than one thread). *Confirmed*.
-- What happens: each thread writes the shared sentinel `MASK_ANO->masks[moff[ncntg]]` in place
-  and does not restore it at the end of its part, so with `-T > 1` one thread's sentinel can cut
-  another's mask interval short; `short_GDB_fix` also pads `ncontig` up to the thread count
-  without extending `moff`. Through `GIXmake -T8` indexes, FastGA -M gives rapae v napi 268,974
-  lines and 130,505,337 seeds against 262,180 and 124,641,183 through `-T1` indexes, and the bats
-  993,610 against 993,265 lines. At `-T1` (where `lastm == nmasks` lies past every interval)
-  FastGA and mmat give the same lines and seeds on both pairs.
-- mmat now: matches FastGA with `GIXmake -T1` indexes, whatever its own thread count.
-- Recommendation: give each thread its own copy of the sentinel, or restore it after each part.
-
-### FG-29 ANOtoBED writes contig coordinates under scaffold names
-- Where: ANOtoBED.c:138; `Read_ANO` has made the intervals contig-relative (ANO.c:487-488).
-- Category: bug. Severity: low. *Confirmed* (test genomes).
-- What happens: intervals after an N gap come out shifted by the contig's start in its scaffold.
-  On the test genomes, `GIXmake '#a'` on the `.1ano` gives 71 lines and 27,351 seeds, and the same
-  mask round-tripped through `ANOtoBED` and `BEDtoANO` gives 75 lines and 28,170 seeds.
-- mmat now: not affected (reads BED, writes no masks).
-- Fixed in FastGA 1.5.2 (`ANOtoBED` adds `ctg[c].sbeg`): its round trip gives the direct 71 lines
-  and 27,351 seeds.
+### FG-28 Masked GIXmake gives another index at more than one thread
+- Where: GIXmake.c:1085-1088 (`setup_thread_with_masks`): each thread writes a sentinel into the
+  shared mask array, `masks[lastm].beg = masks[lastm].end = contigs[ncntg-1].clen+1`, and restores
+  it (1074) when it moves on to the next contig, but not when its part ends; GIXmake.c:1605-1625 (`short_GDB_fix`) pads
+  `ncontig` to the thread count without extending `moff`.
+- What happens: with `-T` over 1, one thread's sentinel can cut another's mask interval short, so
+  the index, and FastGA's seeds and lines, depend on GIXmake's thread count (its default is 8).
+- Example (`fastga_bugs.sh FG-28`, then `FastGA -T1 -M a.gix b.gix`):
+  ```
+  GIXmake -T1 a.1gdb '#a': 27351 seeds, 71 lines, sorted md5 47be97ff
+  GIXmake -T4 a.1gdb '#a': 31637 seeds, 87 lines, sorted md5 bf4233dd
+  ```
+  On rapae against napi with `-M`: 268,974 lines and 130,505,337 seeds through `GIXmake -T8`
+  indexes, 262,180 and 124,641,183 through `-T1` ones.
+- mmat: masks as `GIXmake -T1` makes them, at any `-t` (27,347 seeds by default at `-t 1` and
+  `-t 4`; 27,351 with `--fastga 1.5.2`).
+- Fix: give each thread its own sentinel, or restore it at the end of each part.
 
 ### FG-30 ANO_Union's heap takes the wrong child, and drops masking
-- Where: ANO.c:661, `heapify` in `ANO_Union`: `if (hl->beg > hr->beg)` and then promotes `hl`.
-- Category: bug. Severity: medium (masked bases left unmasked). *Confirmed*.
-- What happens: the heap promotes the child with the larger start, so with three or more masks
-  on one contig the union can take intervals out of order and lose some. On rapae v napi with
-  `-M` plus dust and window masks, stock FastGA gives 253,910 lines and 120,420,922 seeds; with
-  `<` in that line, 251,258 lines and 118,735,162 seeds, the same as mmat's (and on the bats, with
-  FG-31 avoided too, 951,593 lines each).
-- mmat now: takes the union FastGA means to (sorted, overlapping or touching intervals merged).
-- Recommendation: `if (hl->beg < hr->beg)`.
-
-### FG-31 A BED interval that crosses an N gap is masked only up to the gap
-- Where: ANO.c:465-490, `Read_ANO`.
-- Category: bug. Severity: low (masks across gaps are short). *Confirmed* (bats).
-- What happens: each interval is put in the contig that holds its start, made relative to it,
-  and never clipped or split, so the part beyond the gap, in the next contig, is not masked. On
-  the bats with dust and window masks (38 windows across gaps), stock FastGA gives 1,108,380 lines
-  and 1,195,385,658 seeds, mmat 1,108,116 and 1,195,133,322; with the gaps cut out of the BED
-  (`bedtools subtract`), stock FastGA gives mmat's 1,108,116 lines.
-- mmat now: clips each interval to every contig it covers, as `GIXmake` treats lower case.
-- Recommendation: split intervals at contig boundaries in `Read_ANO`.
+- Where: ANO.c:661, `heapify` in `ANO_Union`: `if (hl->beg > hr->beg)` promotes the child with the
+  larger start.
+- What happens: with three or more mask tracks on one contig, the union takes intervals out of
+  order and loses some of them.
+- Example (`fastga_bugs.sh FG-30`): a 20 kb contig c against a copy of it, with three masks of one
+  interval each (m1 c 11,650-17,350; m2 c 15,640-16,430, inside m1; m3 c 1,290-5,220), or the same
+  bases as one track:
+  ```
+  GIXmake g.1gdb #m1 #m2 #m3: 5651 seeds, 1 lines
+  GIXmake g.1gdb #union: 4094 seeds, 1 lines
+  ```
+  With `<` in ANO.c:661, the three tracks give the union's 4,094 seeds, and did so in 30 random
+  cases of three tracks with one or two intervals each (stock GIXmake differed in 23). On rapae
+  against napi with `-M` plus dust and window masks, stock FastGA gives 253,910 lines and
+  120,420,922 seeds; with `<`, 251,258 and 118,735,162, mmat's.
+- mmat: takes the union (sorted, overlapping or touching intervals merged): 4,094 seeds.
+- Fix: `if (hl->beg < hr->beg)`.
 
 ### FG-32 BEDtoANO's masks are refused when FASTA headers have descriptions
-- Where: BEDtoANO.c:297-301 cuts each header at its first space in place (to look names up), and
-  BEDtoANO.c:350 then writes those headers into the `.1ano`'s skeleton; `Read_ANO` (ANO.c:283)
-  compares them with the genome's full headers (`Are_Skeletons_Equal`, GDB.c, by `strcmp`).
-- Category: bug. Severity: medium (BED masks unusable on most assemblies). *Confirmed* (both real
-  pairs, whose headers have descriptions).
-- What happens: `GIXmake` stops with "GDB structures not equivalent". Headers of the name alone
-  (`mmft seq -i`) avoid it.
-- mmat now: not affected (names are the header's first word, as in BED).
-- Recommendation: cut a copy of each header for the lookup, or write the skeleton first.
+- Where: BEDtoANO.c:296-301 cuts each header at its first space in place, to look names up, and
+  BEDtoANO.c:350 writes those cut headers into the `.1ano`'s skeleton; `Read_ANO` compares them
+  with the genome's full headers and stops (ANO.c:284).
+- What happens: BED masks cannot be used on most assemblies, whose headers have descriptions.
+- Example (`fastga_bugs.sh FG-32`: `a.fa.gz` with ` some description` after each name, and the
+  BED line `zA 1000 25000`):
+  ```
+  headers >zA: BEDtoANO then GIXmake '#mask': exit 0
+  headers >zA some description: BEDtoANO then GIXmake '#mask': exit 1 GIXmake: GDB structures not equivalent
+  ```
+- mmat: a BED name is the header's first word; the same 34,847 seeds with either header.
+- Fix: cut a copy of each header for the lookup, or write the skeleton first.
+
+### FG-31 A BED interval that crosses an N gap is masked only up to the gap
+- Where: ANO.c:460-490, `Read_ANO`: each interval goes to the contig holding its start, made
+  relative to it, and is never clipped or split.
+- What happens: the part of the interval beyond the gap, in the next contig, is not masked.
+- Example (`fastga_bugs.sh FG-31`): a scaffold s of 3,000 bases, 100 Ns and 3,000 more, against t,
+  a copy of s 3,301-4,300. Masking s 2,000-4,600 changes nothing; split at the gap it masks t's copy:
+  ```
+  mask none: 369 seeds; s 6100 3300 4300 + t 1000 0 1000 1000 1000 255;
+  mask cross (s 2000 4600;): 369 seeds; s 6100 3300 4300 + t 1000 0 1000 1000 1000 255;
+  mask split (s 2000 3000;s 3100 4600;): 0 seeds;
+  ```
+  On the bats with dust and window masks (38 windows across gaps; FastGA 1.5.1, whose ANO.c is
+  1.5.2's): 1,108,380 lines, against mmat's 1,108,116, which FastGA also gives once the gaps are
+  cut out of the BED.
+- mmat: clips each interval to every contig it covers: 0 seeds and no line with `cross`.
+- Fix: split intervals at contig boundaries in `Read_ANO`.
+
+## Alignments
+
+### FG-05 The documented -l and -i cut-offs are never applied
+- Where: FastGA.c:3013-3014 (`alnMin = ALIGN_MIN - 50; alnRate = ALIGN_RATE + .05;`) and 3264-3265,
+  the only length and identity test (`rlen = aepos - abpos`, A's span); defaults 4481-4482.
+- What happens: FastGA keeps every alignment with an A span of 50 bases or more and differences up
+  to 0.35 of that span. Nothing later applies the 100 bases and 70% that `-l` and `-i` document; the
+  slack was meant for an intermediate step.
+- Example (`fastga_bugs.sh FG-05`): of a.fa.gz against b.fa.gz's 97 lines, 3 have a mean span (of
+  A's and B's) under 100; of a.fa.gz against itself's 501, 40 do, and 12 have more than 0.3
+  differences per base of it. The shortest and the one with most differences per base:
+  ```
+  tel 120000 5640 5692 + s2 60000 12844 12896 48 52 255 dv:f:0.0769 df:i:7
+  zA 150000 17434 17620 + zA 150000 82508 82652 133 165 255 dv:f:0.2849 df:i:64
+  ```
+  The second has 64 differences over spans of 186 and 144 bases: 0.34 of A's span, 0.39 of the mean.
+- mmat: applies `-l` and `-i` to the mean span once duplicates are removed: 93 lines for a against
+  b and 501 against itself, none with a mean span under 100 or more than 0.3 differences per base
+  of it.
+- Fix: apply `-l` and `-i` after the duplicates go.
+
+### FG-06 Alignments depend on the length of the longest contig in each genome
+- Where: FastGA.c:2706-2714 (`diag = BMXPOS + (ipost - jpost)`, or `MAXDAG - (ipost + jpost)` on
+  the reverse strand; `band = diag >> 6`); 5054-5072 (AMXPOS and BMXPOS, the longest contigs;
+  MAXDAG their sum).
+- What happens: the 64-diagonal bands that seeds are chained in start where `BMXPOS + a - b` is a
+  multiple of 64, so they move with the longest contig's length. Seeds then share a band pair or
+  not, which changes the chains, the tubes, which chains are blocked, and the alignments, of
+  contigs that have nothing to do with the longest.
+- Example (`fastga_bugs.sh FG-06`): a.fa.gz against b.fa.gz plus a poly-C contig, the longest,
+  which gives no seeds:
+  ```
+  poly-C contig of 150001: 36287 seeds, hits over 85bp = 111, 96 lines, 0 differing from the first's
+  poly-C contig of 150016: 36287 seeds, hits over 85bp = 111, 97 lines, 9 differing from the first's
+  poly-C contig of 150032: 36287 seeds, hits over 85bp = 112, 98 lines, 8 differing from the first's
+  poly-C contig of 150048: 36287 seeds, hits over 85bp = 112, 99 lines, 9 differing from the first's
+  ```
+  With 150,001 and not 150,032, then with 150,032 and not 150,001 (the first pair has the same ends
+  and one difference more; the band moved which seed starts the wave):
+  ```
+  s2 60000 37383 45878 + s2B 60000 33672 42214 8384 8518 255 dv:f:0.0130 df:i:269
+  tel 120000 1782 3970 + s2B 60000 210 2385 2169 2181 255 dv:f:0.0086 df:i:24
+  zA 150000 42168 42542 + zB 150000 101752 102130 354 376 255 dv:f:0.0534 df:i:44
+
+  s2 60000 37383 45878 + s2B 60000 33672 42214 8383 8518 255 dv:f:0.0131 df:i:270
+  s2 60000 5548 11132 + telB 120000 938 6527 5555 5586 255 dv:f:0.0051 df:i:62
+  s2 60000 5829 11132 + telB 120000 0 5305 5267 5304 255 dv:f:0.0067 df:i:74
+  ```
+- mmat: rounds the offsets up to multiples of 64, so bands start at fixed diagonals: 93 lines with
+  each of the four, all the same.
+- Fix: anchor the bands at fixed diagonals.
+
+### FG-07 In a self comparison, chains that touch or cross the main diagonal are never aligned
+- Where: FastGA.c:3246-3257: for a contig against itself, a tube wholly above or below the main
+  diagonal is aligned with a border there; one that touches or crosses it is skipped
+  (`path->abpos = path->aepos = 0`).
+- What happens: the rule keeps the identity diagonal out, but also drops near-diagonal repeats. A
+  tandem repeat of period p puts seeds on diagonals ±p, ±2p, ...; when +p and -p fall in one band
+  pair (p up to 127, depending on FG-06's boundaries) they make one chain across diagonal 0, and
+  nothing is aligned.
+- Example (`fastga_bugs.sh FG-07`): a contig tr with a 30-base unit 8 times at 3 kb, and a second
+  contig that sets the longest length. At 20,000 the diagonal-30 alignment (212 bases) is missing
+  and only the diagonal-60 one is there:
+  ```
+  longest contig 20000: tr 2998-3180 / 3058-3240  tr 3058-3240 / 2998-3180
+  longest contig 20016: tr 2998-3210 / 3028-3240  tr 3028-3240 / 2998-3210
+  longest contig 20032: tr 2998-3210 / 3028-3240  tr 3028-3240 / 2998-3210
+  longest contig 20048: tr 2998-3210 / 3028-3240  tr 3028-3240 / 2998-3210
+  ```
+- mmat: seeds each pair of positions once (the lower position first), so tubes lie on one side of
+  the main diagonal: `tr 2998-3210 / 3028-3240` and its mirror at all four lengths.
+- Fix: split a crossing chain at the main diagonal and align each side.
+
+### FG-08 A skipped self chain takes the previous alignment's end, and can block later chains
+- Where: FastGA.c:3257 resets only `abpos` and `aepos` for a skipped chain (FG-07), 3309-3312 then
+  takes `eant = path->aepos + path->bepos` with the `bepos` of the last alignment made, 3336-3340
+  sets `alow` and `alast` from it, and 3227 (`if (ahgh > alast)`) skips the later chains of the
+  band pair that end below it; `_pair` (3735) is on the stack, so before any alignment the value is
+  whatever was there.
+- What happens: a chain far from the skipped one, often in another part of the contig, decides
+  whether chains after it in the same band pair are aligned. They are still counted as hits.
+- Example (`fastga_bugs.sh FG-08`): one contig X of 120,032 bases with a 30-base unit 8 times at
+  2 kb (its chains cross the main diagonal) and an 80-base unit 3 times at 20 kb, and at 100 kb
+  either random bases (stC) or a 70-base unit 3 times (stQ). The 70-base repeat removes the mirror
+  of the 80-base one at 20 kb, 80 kb away:
+  ```
+  stC: + 20000-20166 / 20080-20246  + 20080-20246 / 20000-20166
+  stQ: + 20000-20166 / 20080-20246  + 20160-20246 / 20000-20086
+  ```
+  FastGA 1.5.2's call log (`bench/fastga_calls.sh`) shows why. Its H lines are hits (contigs,
+  strand, band, the chain's diagonals and anti-diagonals, then the blocking point `alast`) and its
+  C lines alignment calls (`S S`: skipped, with the path's A and B ends as left). In band pair 1875
+  the skipped chain (diagonals -30 to 90) holds the B end of the last alignment made: 20,246 in
+  stC, but 100,210 in stQ, from the 70-base repeat. That becomes the blocking point, so in stQ the
+  next hit (diagonal 80, anti-diagonals 40,086-40,476) is never aligned:
+  ```
+  stC  H  0 0 0  1875 1  -30 90  4032 4524  -1
+       C  0 0 0  -30 90  4160  S S  0 0 20080 20246  2 - - 0
+       H  0 0 0  1875 1  80 80  40086 40476  20246
+       C  0 0 0  80 80  40214  79 -1  20080 20246 20000 20166  2 6 3c75fbaa4a0e3671 1
+  stQ  H  0 0 0  1875 1  -30 90  4032 4524  -1
+       C  0 0 0  -30 90  4160  S S  0 0 100070 100210  0 - - 0
+       H  0 0 0  1875 1  80 80  40086 40476  100210
+  ```
+  The line stQ gains (20160-20246 / 20000-20086, diagonal 160) is found in both; in stC it is boxed
+  in by the diagonal-80 alignment and removed.
+- mmat: as FG-07 (no chain crosses the diagonal, so none is skipped): stQ's two lines are stC's.
+- Fix: for a skipped chain set `eant = alow`.
+
+### FG-16 Anti-diagonals are 32-bit: FastGA crashes once two contigs add up to 2^31 bases
+- Where: align_contigs passes its int64 `amid` to Local_Alignment's `int anti` (FastGA.c:3247-3260,
+  align.c:1424), which hands it to the waves as `int mida` (align.c:353, 879); Path's positions are
+  `int` too (align.h:92-94).
+- What happens: an anti-diagonal (a + b) of 2^31 or more wraps to a negative `int`, the wave's
+  diagonals and positions derail, and FastGA reads far outside its buffers and dies, writing
+  nothing for the whole genome pair. Any two contigs of about 1.07 Gb or more can meet there (some
+  salamander, lungfish and conifer chromosomes are larger).
+- Example (`fastga_bugs_real.sh giant`; `fastga_bugs.sh` cannot make inputs this large): two random
+  contigs A and B of 1.1 Gb sharing 20 kb at A and B 1,000,000,000 (anti-diagonal 2.0e9, under 2^31)
+  and at 1,090,000,000 (2.18e9, past it). FastGA 1.5.2 at `-T2` (at `-T1` it dies the same way):
+  ```
+  FastGA 1.5.2: exit 139, Command terminated by signal 11
+  430.49 s, 6941876 kB, 0 lines
+    Total seeds = 891104891, ave. len = 15.0, seeds per genome position = 0.8
+      Searching seeds for part 1
+  ```
+  Two 1.0 Gb contigs sharing 20 kb at 900,000,000 and 990,000,000 (anti-diagonals under 2^31) give
+  both stretches:
+  ```
+  A 1000000000 900000000 900020001 + B 1000000000 900000000 900020001 20001 20001 255
+  A 1000000000 989999999 990020000 + B 1000000000 989999999 990020000 20001 20001 255
+  ```
+  A build with `-fsanitize=address,signed-integer-overflow` names the cause on the 1.1 Gb pair:
+  -2,114,967,164 is the second stretch's anti-diagonal, 2,180,000,132, wrapped:
+  ```
+  align.c:420:34: runtime error: signed integer overflow: -2114967164 + -2114967164 cannot be represented in type 'int'
+      #0 in forward_wave align.c:420   #1 in Local_Alignment align.c:1488   #2 in align_contigs FastGA.c:3260
+  ERROR: AddressSanitizer: SEGV on unknown address 0x14d59362dbf4 ... The signal is caused by a READ memory access.
+      #0 in forward_wave align.c:619   #1 in Local_Alignment align.c:1488   #2 in align_contigs FastGA.c:3260
+  ```
+- mmat: 64-bit waves for such a pair, in every mode (there is no FastGA output to copy). On the
+  1.1 Gb pair, 261 s and 10 GB:
+  ```
+  A 1100000000 999999997 1000020001 + B 1100000000 999999997 1000020001 20004 20004 255
+  A 1100000000 1090000000 1090020001 + B 1100000000 1090000000 1090020001 20001 20001 255
+  ```
+- Fix: 64-bit anti-diagonals in Local_Alignment, the waves and Path, or at least a refusal (with a
+  message) of contig pairs past 2^31.
+
+### FG-02 The seed count of a genome against itself depends on the thread count
+- Where: FastGA.c:1906-1907 and 2275-2276 (`parm->nhits = nhits/2; parm->tseed = tseed/2;` in
+  each self merge thread).
+- What happens: each thread counts every seed twice (both orders) and halves its own total,
+  rounding down, so "Total seeds" loses up to one per thread and changes with `-T`.
+- Example (`fastga_bugs.sh FG-02`; fg02a and fg02b are made so that each family of 40-mers adds an
+  odd number of one-way seeds):
+  ```
+  a.fa.gz with itself, total seeds at -T1, -T2, -T4: 88088 88087 88087
+  fg02a.fa with itself, total seeds at -T1, -T2, -T4: 13 13 12
+  fg02b.fa with itself, total seeds at -T1, -T2, -T4: 18 18 16
+  ```
+- mmat: the same at every thread count (88,023, 13, 18; for a.fa.gz the other fixes change what
+  is seeded). `--fastga 1.5.2` gives FastGA's counts for its `-t`.
+- Fix: halve the total once.
+
+### FG-04 Letters other than a, c, g, t and n are read as a
+- Where: GDB.c:350 (the `number[]` table: A/a 0, C/c 1, G/g 2, T/t 3, N/n 4, every other byte 0).
+- What happens: an IUPAC code such as R or Y, or any other letter, becomes an a: a run of them can
+  seed and align as a run of a's, and alignments count them as a's.
+- Example (`fastga_bugs.sh FG-04`): 2 kb against a copy with every A written as Y aligns end to end
+  as identical:
+  ```
+  fg04a 2000 0 2000 + fg04y 2000 0 2000 2000 2000 255 dv:f:0.0000 df:i:0 cg:Z:2000=
+  ```
+- mmat: splits contigs at other letters as at N: no line.
+- Fix: treat them as N.
+
+### FG-09 Duplicate removal keeps the first-found copy, not the one with fewer differences
+- Where: FastGA.c:3456, `if (op->diffs < wp->aepos)`, a typo for `wp->diffs`.
+- What happens: of two alignments with the same ends, o's differences are compared with w's end,
+  which is always larger, so w, the later one found, is dropped, whatever their differences.
+- Example (`fastga_bugs_real.sh dedup`: FastGA 1.5.2 against mmat with only FG-09 fixed, whose
+  other lines are FastGA's; `mmat --fastga 1.5.2` gives FastGA's 301,629 lines on rapae against
+  napi and 1,188,088 on the bats, line for line). The fix swaps 9,878 of FastGA's lines on rapae
+  against napi, and 54,130 on the bats, for alignments with the same ends and fewer differences
+  (1 to 114 fewer, and 1 to 339), and changes 3 and 15 others. The largest on rapae against napi,
+  FastGA's line then the one it dropped:
+  ```
+  LR990582.1 12960541 12513698 12515556 - FR997694.1 14821532 469732 471556 1657 1841 255 df:i:368
+  LR990582.1 12960541 12513698 12515556 - FR997694.1 14821532 469732 471556 1714 1841 255 df:i:254
+  ```
+- mmat: keeps the one with fewer differences (the first found on a tie).
+- Fix: `if (op->diffs <= wp->diffs)`.
+
+### FG-10 An alignment boxed in by another is still compared with later ones
+- Where: FastGA.c:3583-3584 (BOX_ELIM: `o->flags |= ELIMINATED; continue;`); the other cases that
+  eliminate o break out of the loop (3461-3462, 3472-3473).
+- What happens: an eliminated o can still drop a later w by BOX_ELIM, or fuse with it, in which
+  case w is dropped and o, which now carries w's extent, is not written: both are lost.
+- Example (`fastga_bugs_real.sh dedup`, as FG-09): with only FG-10 fixed, the bats gain 4
+  alignments that FastGA 1.5.2 loses this way (rapae against napi has none):
+  ```
+  OZ004704.1 219009580 217891230 217891770 + OY734036.1 18896526 16862770 16863324 479 547 255 df:i:135
+  OZ004709.1 172142438 39120671 39121705 + OY734029.1 176149340 43593557 43594602 927 1039 255 df:i:225
+  OZ004709.1 172142438 39120676 39121383 + OY734029.1 176149340 43593898 43594617 619 713 255 df:i:188
+  OZ004719.1 40762729 8084389 8087161 + OY734034.1 45597772 32359148 32362016 2432 2820 255 df:i:775
+  ```
+- mmat: an eliminated alignment is compared no further.
+- Fix: `break` instead of `continue`.
+
+### FG-11 entwine interpolates partial trace intervals as if they were 100 bases long
+- Where: FastGA.c:2895 and 2902 (`kpath->aepos >= ac`, `jpath->aepos >= ac`, always true there, so
+  their else branches are dead), in `entwine`, which decides whether two alignments cross.
+- What happens: the B positions at the start and end of two paths' common A stretch are
+  interpolated with integer division by 100 even over a shorter last interval. Only the crossing
+  test is affected, and it gates BOX_ELIM, so it changes which alignments are boxed in.
+- Example (`fastga_bugs_real.sh dedup`, as FG-09): with only FG-11 fixed, 37 of FastGA 1.5.2's
+  lines on the bats go, and none come (none change on rapae against napi). FastGA writes each of
+  the 37 beside an alignment that holds it within BOX_ELIM's 10-base margin (16 strictly inside):
+  its interpolation takes the two paths as crossing, which exempts them from BOX_ELIM; by true
+  lengths they do not cross, and the smaller is boxed in. The longest, then the alignment that
+  holds it:
+  ```
+  OZ004717.1 50855998 49359067 49360084 + OY734033.1 59239811 56745955 56746990 917 1026 255 df:i:218
+  OZ004717.1 50855998 49359016 49360064 + OY734033.1 59239811 56745955 56747024 941 1058 255 df:i:234
+  ```
+- mmat: interpolates each interval by its true length.
+- Fix: as mmat, or the else branches as meant.
+
+### FG-12 The order of PAF lines depends on -T
+- Where: FastGA.c:3800 (`SORT_MAP` within a thread's file: A contig, abpos, B contig, strand,
+  position) and 3907 (`MAPARE`, the merge of the threads' files: A contig, abpos, then the
+  thread). One A contig's records can be in two threads' files.
+- What happens: lines with the same A contig and start come out in thread order.
+- Example (`fastga_bugs.sh FG-12`, a.fa.gz against itself; sorted, the outputs are the same):
+  ```
+  -T1 464: s2 60000 36944 37026 + zA 150000 1675 1757 80 82 255
+  -T1 465: s2 60000 36944 37034 - tel 120000 14621 14715 89 92 255
+  -T2 464: s2 60000 36944 37034 - tel 120000 14621 14715 89 92 255
+  -T2 465: s2 60000 36944 37026 + zA 150000 1675 1757 80 82 255
+  ```
+- mmat: writes FastGA's one-thread order at any thread count (the same bytes at `-t` 1, 2, 4, 8).
+- Fix: break the tie by B contig, strand and B position in `MAPARE` too.
+
+### FG-14 A self comparison is not symmetric
+- Where: the self merge and search (FastGA.c:1616-1910 and 3200-3350): each ordered pair of
+  positions is chained, aligned and deduplicated on its own; trace points are taken on A only.
+- What happens: both (x, y) and (y, x) are reported, but found apart, so they differ. FG-07 and
+  FG-08 add to it.
+- Example (`fastga_bugs.sh FG-14`, a.fa.gz against itself):
+  ```
+  501 lines; 372 with their mirror image (query and target swapped, same strand and df); 73 with no line at the mirrored spans at all
+  e.g. zA 150000 1091 1326 + zA 150000 26235 26428 180 214 255 df:i:68
+  where the other way round FastGA has zA 150000 26235 26577 + zA 150000 834 1178 335 343 255 df:i:15
+  ```
+- mmat: aligns each pair of positions once and writes each alignment with its mirror image: all
+  501 lines have one.
+- Fix: as mmat.
+
+### FG-18 Helper programs come from $PATH, and schema files go to $TMPDIR, not -P
+- Where: FastGA.c:4782-4799, 4826-4843 and 5261 run FAtoGDB, GIXmake and ALNtoPAF through
+  `system()` by bare name; ONElib.c:310 and 395-397 put schema files in `$TMPDIR`, whatever `-P`
+  says.
+- What happens: FastGA run by its full path fails unless its folder is also on `PATH`, and with
+  `TMPDIR` naming a folder that is missing or not writable it fails even with a good `-P` (unset,
+  ONElib takes /tmp).
+- Example (`fastga_bugs.sh FG-18`):
+  ```
+  FastGA by its full path, its folder not on PATH: exit 1, 0 lines; sh: 1: FAtoGDB: not found  FastGA: Call to FAtoGDB failed
+  -P a folder that exists, TMPDIR one that does not: exit 255, 0 lines; FATAL ERROR: failed to make temporary file /nonexistent/OneTextSchema-n6YOGr for writing schema to - errno 2
+  ```
+- mmat: one program; temporary files go to `-P` (default `$TMPDIR`).
+- Fix: call the helpers from FastGA's own folder, and give ONElib the `-P` folder.
+
+### FG-19 The scoring depends on genome A's base composition only
+- Where: FastGA.c:3760, `New_Align_Spec(1.-ALIGN_RATE,100,gdb1->freq,0)`.
+- What happens: the A+T fraction of genome A alone picks the bias bin
+  `(int)((m + .025) * 20 - 1)` that sets the wave's trimming scores, so A against B and B against
+  A score differently.
+- Example (`fastga_bugs.sh FG-19`, with mmat and only FG-19 fixed):
+  ```
+  a.fa.gz: A+T 0.6359 of its bases; scoring bin (int)((m + .025) * 20 - 1) = 6
+  b.fa.gz: A+T 0.6140 of its bases; scoring bin (int)((m + .025) * 20 - 1) = 7
+  scored with both genomes' composition, b against a: 6 of FastGA's lines go, 6 come; e.g. FastGA's, then the new:
+  - telB 120000 43783 48750 + s2 60000 3966 8978 4777 4989 255 dv:f:0.0382 df:i:425
+  - telB 120000 85540 85694 - zA 150000 129108 129270 144 158 255 dv:f:0.0649 df:i:28
+  + telB 120000 43822 48750 + s2 60000 4005 8978 4743 4950 255 dv:f:0.0375 df:i:414
+  + telB 120000 85540 85683 - zA 150000 129118 129270 135 147 255 dv:f:0.0559 df:i:25
+  ```
+- mmat: takes the frequencies from both genomes. `--fastga 1.5.2` gives FastGA's 149 lines of b
+  against a, line for line.
+- Fix: as mmat.
+
+### FG-20 -T0 crashes GIXmake, and a file check tests the wrong index
+- Where: FastGA.c:4591-4592 accepts `-T0` (`ARG_NON_NEGATIVE`); FastGA.c:5159 checks
+  `C_Units[j].file` where `[k]` was just opened; FastGA.c's three Compute_Trace_PTS calls are under
+  DEBUG_ALIGN (3294) or after a `continue` (3622, 3639).
+- What happens: `-T0` reaches GIXmake, which divides by it. The file check tests one of the
+  first thread's files, opened earlier, so a failed open of any later one goes unnoticed.
+- Example (`fastga_bugs.sh FG-20`; the last three lines are FG-34's):
+  ```
+  -T0: exit 1, 0 lines; Floating point exception  FastGA: Call to GIXmake failed sh: 1: Syntax error: "(" unexpected sh: 1: Syntax error: "(" unexpected  FastGA: Warning: Could not successfully remove .1gdb/.gix
+  ```
+- mmat: `-t 0` means the default thread count.
+- Fix: require `-T` of 1 or more; `C_Units[k]`.
+
+### FG-24 A tube can start past a contig's end, where the waves read what earlier contigs left
+- Where: FastGA.c:3234-3243: each step's tube, diagonals dgmin..dgmax on anti-diagonal amid, is
+  clipped at B's start (`dgmin = -amid`) but not at either contig's end; the waves follow a
+  diagonal until a 4 or a mismatch, so one that starts past B's closing 4 never meets it.
+- What happens: at a chain's last step the tube's lower diagonals can lie past B's end (and the
+  upper past A's). The waves then read the contig buffer beyond the contig, which holds the last
+  longer contig the thread loaded, and align on it where it resembles A. In FastGA 1.2's own runs 3
+  of 5,521,123 alignment calls started partly past a contig's end, none changing a line.
+- Example (`fastga_bugs.sh FG-24`, FastGA 1.5.2's align.c through `bench/fastga_wave.c`): B is A's
+  first 200 bases with 6 changes, the tube diagonals -30..30 on anti-diagonal 400, and B's buffer
+  after its 4 holds 0s, random bases, or bases matching A along diagonal -10 for 20 or 40 bases.
+  The answers (A start and end, B start and end, differences):
+  ```
+  FG-24-zero    0  200    0  200  6
+  FG-24-rand    0  200    0  200  6
+  FG-24-diag20  201 201  211 211  0
+  FG-24-diag40  191 232  201 242  0
+  ```
+  With 40 such bytes it reports B 201-242 of a 200-base B.
+- mmat: clips each step's tube to both contigs. `--fastga 1.5.2` replays FastGA's buffers.
+- Fix: clip the tube to both contigs, as it is clipped at B's start.
+
+## Programs
+
+### FG-33 GIXmake crashes on long runs of A (or T)
+- Where: not found. AddressSanitizer first sees a read before the bucket table at GIXmake.c:677
+  (`buck[i-1]` with `i = 0`, in `distribute`, when the k-mers starting with A alone fill a part's
+  share), then a segmentation fault in `k_sort` at GIXmake.c:1425. Guarding 677 alone does not stop
+  the crash.
+- What happens: GIXmake, and so FastGA, dies on a genome whose poly-A or poly-T runs are more than
+  about a quarter of its bases, at any `-T`. Poly-C and poly-G runs of the same lengths, and long
+  soft-masked stretches, are fine. In other tests it crashed with 1,000 Ts alone, 200 kb of As after
+  500 kb of random bases (150 kb was fine), and 20 kb of As inside a 70 kb contig.
+- Example (`fastga_bugs.sh FG-33`):
+  ```
+  GIXmake -T1 polyA.fa: exit 139 (segmentation fault)
+  GIXmake -T1 polyC.fa: exit 0
+  GIXmake -T1 rA17k.fa: exit 0
+  GIXmake -T1 rA20k.fa: exit 139 (segmentation fault)
+  (polyA, polyC: 1,000 As or Cs; rA17k, rA20k: 50 kb of random bases, then 17 or 20 kb of As)
+  ```
+- mmat: not affected (no index files): `mmat align a.fa.gz polyA.fa` exits 0.
+
+### FG-34 After a helper fails, FastGA's cleanup command is malformed
+- Where: FastGA.c:152-195 (`Clean_Exit`) builds `GIXrm -fg PATH/ROOT%s` with `GEXTN1` and
+  `GEXTN2`, which are set only at 4951-4966, after the indexes are built; it is called when
+  GIXmake fails (4801, 4845) or the second FAtoGDB does (4831).
+- What happens: glibc prints the unset extension as `(null)`, `/bin/sh` rejects the command, and
+  the `.1gdb`, `.gix`, `.1ano` and hidden files FastGA made are left behind.
+- Example (`fastga_bugs.sh FG-34`: `FastGA -T1 a.fa.gz polyA.fa`, whose GIXmake crashes, FG-33;
+  the commands from `strace -f -e execve`):
+  ```
+  FastGA a.fa.gz polyA.fa: exit 1; FastGA: Call to GIXmake failed sh: 1: Syntax error: "(" unexpected sh: 1: Syntax error: "(" unexpected FastGA: Warning: Could not successfully remove .1gdb/.gix
+  sh -c "GIXrm -fg ./a(null)"
+  sh -c "GIXrm -fg ./polyA(null)"
+  left in the folder: a.1ano a.1gdb .a.bps a.gix .a.ktab.1 ... .a.ktab.8 polyA.1gdb .polyA.bps .polyA.ktab.1 ... .polyA.ktab.5
+  ```
+- mmat: not affected (no helpers, no index files).
+- Fix: set `GEXTN1` and `GEXTN2` when the genomes are first read.
+
+## Latent (no example in FastGA 1.5.2)
+
+### FG-15 Trace values above 255 would wrap silently
+- Where: FastGA.c:3266 (`Compress_TraceTo8(ovl,0)`, its check off) and align.c:3911-3920 (each
+  value cast to `uint8`).
+- What happens: a B advance or difference count over 255 within one 100-base A interval would be
+  kept modulo 256, corrupting entwine and the differences of a fused alignment. It needs more than
+  155 extra B bases in 100 of A, which the wave's band makes practically impossible; none was seen.
+- mmat: keeps them whole; `--fastga 1.5.2` wraps them as FastGA does.
+
+### FG-23 A wave with no diagonals left goes on from outside the matrix
+- Where: align.c:518, 527, 759 and 769 (forward_wave, reverse_wave): the clip after a wave reaches
+  an end (`hgh = aclip-1`, `low = bclip+1`) can drop every diagonal, and the loop goes on.
+- What happens: in FastGA 1.2 it followed FG-22's read past A, and then read before A or B, looped
+  for ever or crashed (3 cases in `tests/data/align/fastga_wave_fg.fa`). With 1.5's start none of
+  the three empties its band, and FastGA 1.5.2 stops at once on them with no sanitizer report; it
+  could still be reached through FG-24's stale bytes.
+- mmat: ends a wave when no diagonal is left, in both modes.
+- Fix: `if (low > hgh) break;` after each clip.

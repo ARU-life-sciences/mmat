@@ -1,5 +1,10 @@
 # FastGA 1.2 code review for stage 3 (from a hit to a PAF line)
 
+**Since 2026-12-17 this is the FastGA 1.2 record.** The findings still in FastGA 1.5.2 (all of
+Part 1 but FG-13 and FG-17, which 1.3 and 1.5.2 fixed) are in `notes/fastga_review.md`, with 1.5.2's
+source lines and an example run on 1.5.2 each; Part 2, the porting map, is still current for what
+mmat ported.
+
 A critical reading of FastGA v1.2 (module fastga/1.2-c1; the same source, unpacked under the
 review session's scratchpad as `fastga/src12`) from the point where a seed chain becomes a "hit"
 to the PAF line, to plan mmat's stage 3. It continues `fastga_review.md` (FG-01 to FG-04) in the

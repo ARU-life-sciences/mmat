@@ -259,6 +259,22 @@ the scan and the sort saves:
 bq -n 8 -m 8G -t 3h -J six -- bash $PWD/snap/bench/saved_index.sh $PWD/six $PWD/mmat-new bats
 ```
 
+## fastga_bugs_real.sh: FastGA 1.5.2's bugs on whole genomes
+
+The whole-genome examples of `notes/fastga_review.md`; the small ones come from
+`notes/fastga_bugs.sh FASTGA WORKDIR` (two minutes, no job needed). `dedup FASTGA MMAT OUT [PAIR...]`
+runs FastGA 1.5.2, `mmat align --fastga 1.5.2` (which must give the same lines: it did, 301,629 on
+rapae against napi and 1,188,088 on the bats) and mmat with only FG-09, FG-10 or FG-11 fixed, and
+writes each fix's lines (`-` FastGA's only, `+` the fix's only) to `OUT/PAIR.NN.diff`. `giant FASTGA
+MMAT OUT` makes two random contigs of `LEN` bases sharing 20 kb at `P1` and `P2` and runs FastGA,
+optionally a sanitizer build of it (`FASTGA_SAN`), and mmat (FG-16: FastGA 1.5.2 dies once an
+anti-diagonal passes 2^31):
+
+```sh
+bq -q yesterday -n 4 -m 16G -t 6h -J bugs -- bash $PWD/snap/bench/fastga_bugs_real.sh dedup $PWD/FASTGA $PWD/mmat-new $PWD/bugs
+bq -q yesterday -n 2 -m 32G -t 12h -J fg16 -- bash $PWD/snap/bench/fastga_bugs_real.sh giant $PWD/FASTGA $PWD/mmat-new $PWD/bugs
+```
+
 ## The baselines
 
 `bench.sh CASE` (in the Lustre directory) made the scoping numbers in `docs/scope.pdf`: FastGA and

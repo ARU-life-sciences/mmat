@@ -1,6 +1,6 @@
 #!/bin/bash
 # FG-16 at full scale: two contigs whose anti-diagonals (a + b) pass 2^31, where FastGA's 32-bit
-# waves overflow (notes/fastga_code_review.md). A is LEN random bases; B is A with a substitution
+# waves overflow (notes/fastga_review.md). A is LEN random bases; B is A with a substitution
 # or, one time in ten, a 1-base deletion every GAP bases or so (seeded), none in the first or last
 # 1000. The right answer is one alignment of the whole of A with the whole of B, with exactly the
 # changes made as its differences (df:i:) and its CIGAR's X, I and D.

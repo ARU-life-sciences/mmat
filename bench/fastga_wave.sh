@@ -112,7 +112,7 @@ fuzz)
   echo "seed $SEED: $result; FastGA outside its buffers in $outside, hung or crashed in $hung; builds agree elsewhere: $same"
   ;;
 repro)
-  # FG-22 and FG-23 (notes/fastga_review.md): where align.c reads outside A, and FastGA's
+  # FG-22 (fixed in FastGA 1.5) and FG-23 (notes/fastga_review.md): where align.c reads outside A, and FastGA's
   # answers with a base and with a 4 in the byte after A's closing 4
   for v in "exact -DEXACT_A" "base" "four -DSTALE=4"; do
     set -- $v

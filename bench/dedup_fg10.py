@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FG-10's effect (notes/fastga_code_review.md): FastGA's lists before its removal of duplicates
+"""FG-10's effect (notes/fastga_review.md): FastGA's lists before its removal of duplicates
 (the P lines of fastga_calls.sh's CASE.dedup.gz) through a Python port of the removal, as FastGA
 does it (checked against its L lines) and with an alignment that is boxed in leaving the
 comparisons, as the first pass does (fixed); prints how many lists come out as FastGA's, how the

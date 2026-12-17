@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `notes/fastga_review.md` now lists only the FastGA bugs that FastGA 1.5.2 still has (25 of
+  them), each with an example run on FastGA 1.5.2: small ones from `notes/fastga_bugs.sh`,
+  whole-genome ones from `bench/fastga_bugs_real.sh`. Two are new: GIXmake crashes on long poly-A
+  runs (FG-33), and FastGA's cleanup after a failed helper never runs (FG-34). FastGA 1.2's
+  repros (`notes/fastga_repros.md`, `.sh`) are gone.
+
 ## 0.3.0 (Chlaenandra)
 
 FastGA 1.5.2's alignments with FastGA's bugs fixed, by default; `--fastga 1.5.2` gives FastGA
