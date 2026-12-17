@@ -104,7 +104,9 @@ or in a region the other side has nothing in. Pairs: rapae against napi (288,103
 napi against itself (1,380,315) and the two bats (1,169,508).
 
 FG-05 (the documented cut-offs) only removes lines: 13,608, 111,145 and 18,677, of which all but 5,
-20 and 152 fail the cut-offs themselves; the others lie inside an alignment that is kept. FG-06
+20 and 152 fail the cut-offs themselves; the others lie inside an alignment that is kept. The mean
+span cuts at the edge where A's span alone would not: 100 columns spanning 100 bases of A and 99 of
+B go at the default `-l 100` (mmom, 2026-12-17, for short organelle repeats). FG-06
 (bands from fixed offsets) reshuffles rather than improves: on each side about as many lines are
 lost as gained (15,227 and 15,204 on the butterflies, 28,883 and 29,120 on the bats), half with the
 same ends and other differences, as many of those with fewer differences as with more (3,521 and
@@ -126,6 +128,12 @@ and 0.089 for all lines; 35,116 under 300 bases): with each pair of positions se
 pair's seeds are those of both directions of the adaptive seeding, which can differ in length, so a
 weak chain reaches the 85 bases of `-c` where neither direction's seeds alone do, as FastGA's `-S`
 does for two genomes. FastGA's own output against itself has 3,428 regions the default lacks.
+FastGA, finding (x, y) and (y, x) apart, can also write a long alignment one way and a tight core of
+it the other way; the default writes the long one and its mirror, so a filter on whole-alignment
+identity loses that repeat (mmom, 2026-12-17: 2 of about 400 organelle repeats in 20 genomes). The
+Phleum pratense mitochondrion (OZ273860.1, lpPhlPrat1.hap1.2) against itself, `-F pafx`: FastGA
+1.5.2 has 225771-226387 against 363235-363899 (664 columns, 92.8%) and 363235-363833 against
+225790-226387 (598 columns, 99.83%); the default has the first and its mirror.
 
 FG-02 changes only the self seed count `-v` reports (211,916,132 to 211,916,133 on napi). FG-04 and
 FG-19 change nothing on these pairs (no other letters; both genomes' base composition in the same
