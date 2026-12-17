@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (Chlaenandra)
 
 FastGA 1.5.2's alignments with FastGA's bugs fixed, by default; `--fastga 1.5.2` gives FastGA
 1.5.2's own. Also FastGA 1.5's masks, `cs:Z:` tags and `-l`, `-i` and `-S` (pull request #2,
@@ -71,7 +71,7 @@ xiekunwhy). The default output changes, and `--fastga 1.2` is gone (0.2.1 gives 
   `-paf` letters combine across arguments as FastGA's do, and `#`, `#ROOT` and `#FILE.bed` masks
   (BED in place of FastGA's `.1ano`) apply to FASTA input, where FastGA's own front end drops them.
 - `bench/fastga15_paf.sh` makes the FastGA 1.5.2 reference outputs the tests read.
-- mmft 0.8 (FASTA reading) and mmst 0.2.7 (CRAM writing), now on one mm-io (0.2.1). Output is
+- mmft 0.9 (FASTA reading) and mmst 0.3.1 (CRAM writing), now on one mm-io (0.2.1). Output is
   unchanged: CRAM and SAM byte for byte from `align`, `search` and `place`.
 
 ## 0.2.1 (Alexfloydia)
