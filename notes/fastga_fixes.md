@@ -79,7 +79,9 @@ and they went on 2026-12-16 (phase 3).
    phase kept only 56 to 59% of the threads busy: the memory budget (a quarter of the bases, 0.95
    GB for these 3.81 Gb) runs the biggest buckets alone. With `--memory 2G` the phase used 99% of them and the
    run took 165 and 160 s (peak 5.5 GB); with `--memory 4G` 187 and 164 s (8.0 GB); the PAF is the
-   same in all. Scalar waves took 331 and 314 s.
+   same in all. Scalar waves took 331 and 314 s. Decision (2026-12-16): the default budget stays,
+   since it already takes under half of FastGA's time with less memory; README and `--help` say
+   when more helps.
 
 ## Checks
 

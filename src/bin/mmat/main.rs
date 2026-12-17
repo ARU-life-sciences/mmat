@@ -224,8 +224,10 @@ struct AlignArgs {
     fastga: Option<FastgaVersion>,
     /// Hold this much of the index and seeds in memory (e.g. 2G), and write
     /// the rest to temp files; peak memory is about the genomes plus 1.5
-    /// times this [default: a quarter of a byte per base of the genomes, at
-    /// least 256M]
+    /// times this. The output is the same at any size; two big genomes with
+    /// long chromosomes (a mammal's haplotypes) run faster with more, e.g.
+    /// half a byte per base [default: a quarter of a byte per base of the
+    /// genomes, at least 256M]
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     memory: Option<u64>,
     /// Directory for the temp files [default: $TMPDIR] (FastGA -P)

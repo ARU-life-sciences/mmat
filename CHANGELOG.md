@@ -26,6 +26,10 @@ xiekunwhy). The default output changes, and `--fastga 1.2` is gone (0.2.1 gives 
   1.5.2's 89, 101 and 404 s. Its peak memory is FastGA's, give or take a quarter (0.83 to 0.89 GB on
   the butterflies against 0.71, 0.85 to 0.87 GB on napi with itself against 1.17, 3.3 GB on the bats
   against 3.4).
+- `--memory` documented for big genome pairs (README, `--help`): on a bat's two haplotypes
+  (3.81 Gb) the default budget chains the longest chromosomes' seeds one bucket at a time;
+  `--memory 2G` took 160 to 165 s against 203 to 239 s, with a peak of 5.5 GB against 4.1 GB
+  (FastGA 1.5.2: 521 s, 4.5 GB). The default stays a quarter of a byte per base.
 - `--fastga 1.5.2` gives FastGA 1.5.2's alignments exactly: on _P. rapae_ against _P. napi_ and on
   the bats, with `-M`, the same 262,180 and 993,265 `-pafx` lines as FastGA 1.5.2 once sorted, and
   on the test genomes and on the whole of those two pairs and _P. napi_ with itself the same hits,

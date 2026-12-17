@@ -47,6 +47,13 @@ Five commands:
   against 122 and 138 s without (103 s against 125 s with `-M`), the run saving them 135 s, and
   the files are 7.2 and 8.0 GB (about 5 bytes per index position); on the butterflies (0.8 and
   1.0 GB) the gain is within the runs' noise.
+  `--memory SIZE` sets how much of the index and seeds is held in memory, the rest going to temp
+  files in `-P` (by default a quarter of a byte per base of the genomes, at least 256 MB); the
+  output is the same at any size. Two big genomes with long chromosomes, such as a mammal's two
+  haplotypes, run faster with more, as the seeds of the longest chromosomes are otherwise chained
+  one bucket at a time: on the bat mVesMur1's hap1 against hap2 (3.81 Gb, `-F pafx`, 8 threads)
+  the default took 203 to 239 s with a peak of 4.1 GB, `--memory 2G` 160 to 165 s with 5.5 GB,
+  and FastGA 1.5.2 521 s with 4.5 GB.
 - `mmat compat FastGA ARGS...`: FastGA 1.5.2's command line (`-pafx -T16 A.fa B.fa`; with
   `--fastga=1.5.2`, FastGA 1.5.2's own lines; `#FILE.bed` takes standard BED masks as an extension where FastGA takes
   `.1ano`), run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb`, `.gix` and
