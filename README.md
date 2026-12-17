@@ -126,7 +126,7 @@ A query with no hit has `*` for its place and 0 hits.
 | `search`, 2,000 1-kb pieces of _P. rapae_ × _P. napi_ | 16 | 1 m 48 s, 1 m 51 s | blastn 2.16.0: 5 m 8 s |
 | `search --task megablast`, the same | 16 | 12 s | 56 s |
 | `search --task blastn`, the same | 16 | 2 m 39 s, 2 m 45 s | 7 m 41 s |
-| `place`, the same | 8 | 28.9 s | blastn and `makeblastdb`: 18 times longer |
+| `place`, the same | 8 | 28.9 s | — |
 
 Genomes: ilPieRapa1.1 (GCA_905147795.1), ilPieNapi1.2 (GCA_905475465.2), GCA_963924515.1,
 GCA_963455305.1, and mVesMur1's haplotypes GCA_963924515.2 and GCA_963924695.2. For `align` and
