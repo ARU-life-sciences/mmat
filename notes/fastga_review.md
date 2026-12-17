@@ -88,7 +88,9 @@ FastGA takes masks only from its own `.1ano` files: `FAtoGDB`, `BEDtoANO` (or lo
   GIXmake -T4 a.1gdb '#a': 31637 seeds, 87 lines, sorted md5 bf4233dd
   ```
   On rapae against napi with `-M`: 268,974 lines and 130,505,337 seeds through `GIXmake -T8`
-  indexes, 262,180 and 124,641,183 through `-T1` ones.
+  indexes, 262,180 and 124,641,183 through `-T1` ones. It is a race too: `-T1` gave 27,351 seeds
+  every time, but `-T4` gave 31,637 in 8 runs on one 4-core node, 32,567 on another and 31,748
+  (86 lines) on a 1-core node (2026-12-17; `-T2` 28,437, `-T8` 32,567).
 - mmat: masks as `GIXmake -T1` makes them, at any `-t` (27,347 seeds by default at `-t 1` and
   `-t 4`; 27,351 with `--fastga 1.5.2`).
 - Fix: give each thread its own sentinel, or restore it at the end of each part.
@@ -481,7 +483,9 @@ FastGA takes masks only from its own `.1ano` files: `FAtoGDB`, `BEDtoANO` (or lo
 - What happens: GIXmake, and so FastGA, dies on a genome whose poly-A or poly-T runs are more than
   about a quarter of its bases, at any `-T`. Poly-C and poly-G runs of the same lengths, and long
   soft-masked stretches, are fine. In other tests it crashed with 1,000 Ts alone, 200 kb of As after
-  500 kb of random bases (150 kb was fine), and 20 kb of As inside a 70 kb contig.
+  500 kb of random bases (150 kb was fine), and 20 kb of As inside a 70 kb contig. It usually dies
+  on SIGSEGV; once polyA.fa gave glibc's `corrupted size vs. prev_size` abort (exit 134), so memory
+  is overwritten, not only read out of bounds.
 - Example (`fastga_bugs.sh FG-33`):
   ```
   GIXmake -T1 polyA.fa: exit 139 (segmentation fault)
@@ -507,7 +511,9 @@ FastGA takes masks only from its own `.1ano` files: `FAtoGDB`, `BEDtoANO` (or lo
   left in the folder: a.1ano a.1gdb .a.bps a.gix .a.ktab.1 ... .a.ktab.8 polyA.1gdb .polyA.bps .polyA.ktab.1 ... .polyA.ktab.5
   ```
 - mmat: not affected (no helpers, no index files).
-- Fix: set `GEXTN1` and `GEXTN2` when the genomes are first read.
+- Fix: set `GEXTN1` and `GEXTN2` when the genomes are first read. Nearby, FastGA.c:4966 picks
+  `GEXTN2` by looking for `PATH1/ROOT1.gdb`, the first genome's file (`PATH2/ROOT2` looks meant);
+  it matters only with old `.gdb` files.
 
 ## Latent (no example in FastGA 1.5.2)
 
