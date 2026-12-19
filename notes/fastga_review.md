@@ -18,6 +18,10 @@ and two runs on 2026-12-17 printed the same. The whole-genome examples come from
 pairs are _P. rapae_ (ilPieRapa1.1) against _P. napi_ (ilPieNapi1.2), and the two bats
 (_V. murinus_ GCA_963924515.1 against _P. auritus_ GCA_963455305.1).
 
+**Reproductions.** `notes/fastga_repros.md` has a self-contained reproduction of each, in the
+format of mmkt's `notes/fastk_repros.md`, ready to paste into an issue, with each output as v1.5.2
+printed it (checked 2026-12-19).
+
 **mmat.** By default `mmat align` fixes every one of these that touches its output; `--fastga 1.5.2`
 copies FastGA 1.5.2, bugs and all. `notes/fastga_fixes.md` says how each is fixed and what the fix
 changes on whole genomes. Each entry below ends with mmat 0.3.0's answer on the same input.
