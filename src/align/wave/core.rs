@@ -215,7 +215,7 @@ fn scalar<W: Way>(w: &mut Work, spec: &Spec, a: &Seq, b: &Seq, low: C, hgh: C, d
     lanes.room(top + 1);
     let (v, h, t, nas) = (&band.v[i0..=i0 + top], &band.ha[i0..=i0 + top], &band.t[i0..=i0 + top], &band.na[i0..=i0 + top]);
     let (ov, oh, ot, ona) = (&mut lanes.v[..=top], &mut lanes.ha[..=top], &mut lanes.t[..=top], &mut lanes.na[..=top]);
-    let (abuf, bbuf) = (&a.buf[..], &b.buf[..]);
+    let (abuf, bbuf) = (a.bytes(), b.bytes());
     for n in 1..top {
         let j = if W::FORWARD { top - n } else { n };
         let k = low - 1 + j as C;

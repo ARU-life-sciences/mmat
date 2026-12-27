@@ -66,7 +66,10 @@ const PATH_M: u64 = (PATH_TOP << 1) - 1;
 /// noted ([`Seq::read_past`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Seq {
+    /// its bytes (`bytes`) and, past `end`, what longer sequences loaded
+    /// into the same memory left
     buf: Vec<u8>,
+    end: usize,
     len: i64,
     past: std::cell::Cell<bool>,
     /// reads past the closing 4 that found no tail, in tests
@@ -83,15 +86,20 @@ impl Seq {
     /// `len` codes that `fill` writes, then what follows the closing 4, in
     /// one buffer: `buf`'s memory (an earlier sequence's, from
     /// [`Seq::into_buf`], so that contig after contig loads without fresh
-    /// memory from the system each time).
+    /// memory from the system each time). The buffer keeps the length of
+    /// the longest sequence it has held, so that only memory never used
+    /// before is cleared (the bats cleared 1.5% of their chains' time).
     pub(crate) fn from_fn_in(mut buf: Vec<u8>, len: usize, tail: &[u8], fill: impl FnOnce(&mut [u8])) -> Seq {
-        // every byte is written below: what was there is never read
-        buf.resize(len + 2 + tail.len(), 0);
+        // every byte up to `end` is written below: what was there is never read
+        let end = len + 2 + tail.len();
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
         buf[0] = 4;
         fill(&mut buf[1..=len]);
         buf[len + 1] = 4;
-        buf[len + 2..].copy_from_slice(tail);
-        Seq { buf, len: len as i64, past: Default::default(), #[cfg(test)] pasts: Default::default() }
+        buf[len + 2..end].copy_from_slice(tail);
+        Seq { buf, end, len: len as i64, past: Default::default(), #[cfg(test)] pasts: Default::default() }
     }
 
     /// From two-bit codes and what follows the closing 4.
@@ -101,7 +109,13 @@ impl Seq {
         buf.extend_from_slice(codes);
         buf.push(4);
         buf.extend_from_slice(tail);
-        Seq { buf, len: codes.len() as i64, past: Default::default(), #[cfg(test)] pasts: Default::default() }
+        Seq { end: buf.len(), buf, len: codes.len() as i64, past: Default::default(), #[cfg(test)] pasts: Default::default() }
+    }
+
+    /// Its bytes: the opening 4, the codes, the closing 4 and the tail.
+    #[inline]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf[..self.end]
     }
 
     /// Its memory, for [`Seq::from_fn_in`].
@@ -138,7 +152,7 @@ impl Seq {
     #[inline]
     fn at(&self, i: impl Into<i64>) -> u8 {
         let i = i.into();
-        match self.buf.get((i + 1) as usize) {
+        match self.bytes().get((i + 1) as usize) {
             Some(&c) => c,
             None => {
                 if i > self.len {
@@ -155,7 +169,7 @@ impl Seq {
     #[inline]
     fn note_four(&self, i: impl Into<i64>) {
         let i = i.into();
-        if (i + 1) as usize >= self.buf.len() && i > self.len {
+        if (i + 1) as usize >= self.end && i > self.len {
             self.went_past();
         }
     }
@@ -318,7 +332,7 @@ fn wide_for(a: &Seq, b: &Seq) -> bool {
         return true;
     }
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    (a.buf.len() + b.buf.len()) as i64 > NARROW || *FORCED.get_or_init(|| std::env::var_os("MMAT_WIDE").is_some())
+    (a.end + b.end) as i64 > NARROW || *FORCED.get_or_init(|| std::env::var_os("MMAT_WIDE").is_some())
 }
 
 /// `Local_Alignment`: the alignment through diagonals `low..=hgh` on
@@ -920,8 +934,27 @@ mod tests {
     fn complement_twice_restores() {
         let mut s = Seq::new(&[0, 1, 2, 3, 3]);
         s.complement();
-        assert_eq!(s.buf, [4, 0, 0, 1, 2, 3, 4, 0]);
+        assert_eq!(s.bytes(), [4, 0, 0, 1, 2, 3, 4, 0]);
         s.complement();
-        assert_eq!(s.buf, [4, 0, 1, 2, 3, 3, 4, 0]);
+        assert_eq!(s.bytes(), [4, 0, 1, 2, 3, 3, 4, 0]);
+    }
+
+    #[test]
+    fn reused_memory_reads_as_fresh() {
+        // a long sequence, then a shorter one with a tail, then one with
+        // none, in the same memory: each reads as if loaded alone
+        let codes: Vec<u8> = (0..40).map(|i| (i * 7 % 4) as u8).collect();
+        let mut mem = Vec::new();
+        for (len, tail) in [(40, &[][..]), (10, &[2, 1][..]), (5, &[][..]), (12, &[3][..])] {
+            let s = Seq::from_fn_in(mem, len, tail, |o| o.copy_from_slice(&codes[..len]));
+            let fresh = Seq::with_tail(&codes[..len], tail);
+            assert_eq!(s.bytes(), fresh.bytes());
+            let reads = |x: &Seq| (-3..len as i64 + 6).map(|i| x.at(i)).collect::<Vec<_>>();
+            assert_eq!(reads(&s), reads(&fresh));
+            assert_eq!(s.read_past(), fresh.read_past());
+            assert_eq!(wide_for(&s, &s), wide_for(&fresh, &fresh));
+            mem = s.into_buf();
+        }
+        assert!(mem.len() >= 42);
     }
 }

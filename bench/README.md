@@ -229,6 +229,14 @@ bq -n 16 -m 16G -t 4h -J ab -B '-R select[model==EPYC7713]' -- \
 bq -m 3G -t 1h -J counters -- bash $PWD/snap/speed_ab.sh counters $PWD/counters_x.txt chr1.fa mmat-a mmat-b mmat-a mmat-b
 ```
 
+## chain_profile.sh: where the chain phase's time goes
+
+`chain_profile.sh BIN OUT CASE...` runs each case (napi, napiself, bats) once at 8 threads under
+`perf record` with `MMAT_TIMES=1`, and reports the top functions of the whole run and of the chain
+phase alone, whose window it takes from the phases' laps in the log. Ask for 16 slots: with 8, other
+processes on the node share the job's CPUs, and the chains took 98.5 s on the bats against 63.8 s
+on 16 slots for the same CPU time (PLAN.md stage 3, step 15).
+
 ## masks_real.sh: masks and -S, -l, -i on real genome pairs
 
 `fastga OUT MMAT CASE PART` compares `mmat --fastga 1.5.2` with FastGA 1.5.2 (`FG`) on the
