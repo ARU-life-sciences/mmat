@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # mmat net on the birch haplotypes (dhBetPend1 hap2, GCA_965285905.1, against hap1,
-# GCA_965285875.1), against paftools.js call (minimap2 2.28's, r1221).
+# GCA_965285875.1), against paftools.js call (minimap2 2.28-r1209's).
 #   align OUT MMAT   aligns hap2 with hap1 twice: minimap2 2.28 -cx asm5 --cs (paftools.js call's
 #                    input; needs the minimap2/2.28--he4a0461_1 module) and MMAT align -F pafx;
 #                    then paftools.js call on the minimap2 PAF, sorted as its usage says

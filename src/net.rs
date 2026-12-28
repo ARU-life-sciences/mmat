@@ -176,7 +176,7 @@ pub fn net(alns: &[Alignment], opts: &NetOptions) -> Result<Net> {
     if opts.min_len == 0 {
         return Err(Error::invalid("the net's shortest stretch (min_len) must be at least 1"));
     }
-    let scores: Vec<i64> = alns.iter().map(|a| path_score(a.path())).collect();
+    let scores: Vec<i64> = alns.iter().map(|a| path_score(a.stored_cigar())).collect();
     let mut chains = chain(alns, &scores, opts.max_gap);
     let mut chain_of = vec![0; alns.len()];
     for (c, ch) in chains.iter().enumerate() {
@@ -205,7 +205,7 @@ pub fn net(alns: &[Alignment], opts: &NetOptions) -> Result<Net> {
         order.sort_by_key(|&m| (std::cmp::Reverse(scores[m]), m));
         for &m in &order {
             let a = &alns[m];
-            let cols = cigar_columns(a.path());
+            let cols = cigar_columns(a.stored_cigar());
             let free = free_columns(a, [&cover_q, &own_q], [&cover_t, &own_t]);
             if free == [(0, cols)] {
                 // nothing covers it: kept as it is, whatever its length
@@ -217,7 +217,7 @@ pub fn net(alns: &[Alignment], opts: &NetOptions) -> Result<Net> {
             }
             for (f0, f1) in free {
                 let Some(p) = cut(a, f0, f1, opts.min_len)? else { continue };
-                left += path_score(p.aln.path());
+                left += path_score(p.aln.stored_cigar());
                 own_q.insert(p.aln.query.seq, p.aln.query.start, p.aln.query.end);
                 own_t.insert(p.aln.target.seq, p.aln.target.start, p.aln.target.end);
                 pieces.push(Piece { source: m, chain: c, ..p });
@@ -494,7 +494,7 @@ impl Cover {
 /// The columns of `a`'s path none of whose bases is in `cq` (on the query)
 /// or `ct` (on the target), as ranges.
 fn free_columns(a: &Alignment, cq: [&Cover; 2], ct: [&Cover; 2]) -> Vec<(u64, u64)> {
-    let path = a.path();
+    let path = a.stored_cigar();
     let cols = cigar_columns(path);
     let (mut ivq, mut ivt) = (Vec::new(), Vec::new());
     for c in cq {
@@ -572,7 +572,7 @@ fn free_columns(a: &Alignment, cq: [&Cover; 2], ct: [&Cover; 2]) -> Vec<(u64, u6
 fn cut(a: &Alignment, f0: u64, f1: u64, min_len: u64) -> Result<Option<Piece>> {
     let mut runs: Vec<(Op, u64)> = Vec::new();
     let (mut c, mut qpre, mut tpre) = (0u64, 0u64, 0u64);
-    for (op, n) in a.path().iter() {
+    for (op, n) in a.stored_cigar().iter() {
         if c >= f1 {
             break;
         }
@@ -677,7 +677,7 @@ impl Paftools {
 }
 
 /// The target's stretches covered by exactly one alignment, as minimap2's
-/// `paftools.js call` finds them (r1221, its `R` lines): its rule for
+/// `paftools.js call` finds them (minimap2 2.28-r1209's, its `R` lines): its rule for
 /// which variants to call between two assemblies.
 ///
 /// Records are taken in the order of `LC_ALL=C sort -k6,6 -k8,8n`, the
@@ -765,7 +765,7 @@ pub fn piece_record(rec: &Record, piece: &Piece) -> Result<Record> {
     if piece.whole {
         return Ok(rec.clone());
     }
-    let path = piece.aln.path();
+    let path = piece.aln.stored_cigar();
     let n = path.counts();
     let (q, t) = (&piece.aln.query, &piece.aln.target);
     let mut r = Record {
@@ -886,7 +886,7 @@ mod tests {
         assert_eq!(n.kept.len(), 2);
         assert_eq!(n.target_once, [Span::new(0, 0, 50_000), Span::new(0, 70_000, 120_000)]);
         // the same with the copy on the query side, both genomes swapped
-        let b: Vec<Alignment> = a.iter().map(|x| aln((0, x.target.start, x.target.end), (0, x.query.start, x.query.end), false, &x.path().to_string())).collect();
+        let b: Vec<Alignment> = a.iter().map(|x| aln((0, x.target.start, x.target.end), (0, x.query.start, x.query.end), false, &x.stored_cigar().to_string())).collect();
         let n = net(&b, &NetOptions::default()).unwrap();
         assert_eq!(n.kept.iter().map(|p| p.source).collect::<Vec<_>>(), [0, 1]);
         assert_eq!(n.query_once, [Span::new(0, 0, 50_000), Span::new(0, 70_000, 120_000)]);
@@ -907,9 +907,9 @@ mod tests {
         let p: Vec<_> = n.kept.iter().filter(|p| p.source == 2).collect();
         assert_eq!(p.len(), 2);
         assert_eq!((p[0].aln.query, p[0].aln.target, p[0].columns), (Span::new(1, 0, 100), Span::new(0, 0, 100), (0, 100)));
-        assert_eq!(p[0].aln.path().to_string(), "50=1X49=");
+        assert_eq!(p[0].aln.stored_cigar().to_string(), "50=1X49=");
         // the 2I left at the start of the second stretch is trimmed
-        assert_eq!(p[1].aln.path().to_string(), "98=1D1=");
+        assert_eq!(p[1].aln.stored_cigar().to_string(), "98=1D1=");
         assert_eq!((p[1].aln.query, p[1].aln.target, p[1].columns), (Span::new(1, 202, 301), Span::new(0, 200, 300), (202, 302)));
         assert!(!p[0].whole && !p[1].whole);
 
@@ -931,7 +931,7 @@ mod tests {
         let o = NetOptions { min_nonsyntenic: 0, ..opts(0, 10) };
         let n = net(&[best[0].clone(), best[1].clone(), other], &o).unwrap();
         let p = n.kept.iter().find(|p| p.source == 2).unwrap();
-        assert_eq!(p.aln.path().to_string(), "50=");
+        assert_eq!(p.aln.stored_cigar().to_string(), "50=");
         assert_eq!((p.aln.query, p.aln.target, p.columns), (Span::new(1, 101, 151), Span::new(0, 103, 153), (103, 153)));
     }
 

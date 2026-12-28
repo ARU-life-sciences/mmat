@@ -79,7 +79,7 @@ Six commands:
   kept, tagged `nt:A:` (`K` whole, `P` a piece, `D` dropped with `--all`), `nc:i:` (the chain's
   rank) and `ns:i:` (its score), a piece with its own ends, counts, `cg:Z:` and `cs:Z:`;
   `--query-bed` and `--target-bed` write each genome's bases kept. `--paftools` applies
-  `paftools.js call`'s rule instead (minimap2 r1221): the target's bases covered by exactly one
+  `paftools.js call`'s rule instead (minimap2 2.28-r1209's): the target's bases covered by exactly one
   alignment of at least `-l` (10 kb) columns, counted where it has `-L` (50 kb), and the records
   it calls variants from. On the birch
   haplotypes (dhBetPend1 hap2, GCA_965285905.1, against hap1, GCA_965285875.1), `--paftools` on

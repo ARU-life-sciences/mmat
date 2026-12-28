@@ -891,7 +891,7 @@ skipped on each genome). The net takes chains best first and each alignment, bes
 chain, whole if no base of it on either genome is kept already, else cut to the stretches that are
 free (trimmed to start and end with matches, at least `min_len` long; the piece's CIGAR, `cs:Z:`,
 `NM:i:`, `dv:f:` and counts recomputed). A chain whose kept parts score under `min_score` is
-dropped. `--paftools` is a copy of paftools.js call's sweep (r1221), over records sorted as its
+dropped. `--paftools` is a copy of paftools.js call's sweep (minimap2 2.28-r1209's), over records sorted as its
 usage's `sort -k6,6 -k8,8n`.
 
 **The synteny rule.** The first version left 24.4 Mb of mmat's birch net (6.9%) paired off each

@@ -228,7 +228,7 @@ leaves out the record's other tags (AS:i:, s1:i:, de:f: ...), which describe the
 --query-bed and --target-bed write the bases kept (each in one alignment) as BED, -v a summary
 of what was kept and why chains were dropped.
 
---paftools applies paftools.js call's rule (minimap2 r1221) instead, to records as they are, with
+--paftools applies paftools.js call's rule (minimap2 2.28-r1209's) instead, to records as they are, with
 or without paths: records in the order of 'LC_ALL=C sort -k6,6 -k8,8n' (its usage's), less those
 under -l columns (10 kb), under -q mapping quality (5), secondary (s1:i: but no s2:i:) or tagged
 tp:A:S or tp:A:i, then its sweep along each target sequence. --target-bed gets its R lines: the

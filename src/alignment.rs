@@ -349,9 +349,27 @@ impl Alignment {
         }
     }
 
-    /// The path, when it is stored as a CIGAR (so far always): for code
-    /// that has no genomes at hand, such as [`net`](crate::net) on PAF lines.
-    pub(crate) fn path(&self) -> &Cigar {
+    /// The path, without the genomes, when the alignment stores it as a
+    /// CIGAR: so far always (`Some`), for alignments from [`align`](crate::align),
+    /// [`search`](crate::search), [`paf::Record::alignment`](crate::paf::Record::alignment)
+    /// and [`net`](crate::net). A later version may store some paths in a
+    /// form that needs the genomes to expand; for those it gives `None`, and
+    /// [`Alignment::cigar`] the path.
+    ///
+    /// ```
+    /// use mmat::paf::Record;
+    /// let r: Record = "q\t20\t0\t10\t+\tt\t30\t5\t15\t9\t10\t60\tcg:Z:4=1X5=".parse()?;
+    /// let a = r.alignment(0, 0)?;
+    /// assert_eq!(a.path().unwrap().to_string(), "4=1X5=");
+    /// # Ok::<(), mmat::Error>(())
+    /// ```
+    pub fn path(&self) -> Option<&Cigar> {
+        Some(self.stored_cigar())
+    }
+
+    /// The path stored as a CIGAR, for code in the crate that has no genomes
+    /// at hand, such as [`net`](crate::net) on PAF lines.
+    pub(crate) fn stored_cigar(&self) -> &Cigar {
         match &self.path {
             Path::Cigar(c) => c,
         }
