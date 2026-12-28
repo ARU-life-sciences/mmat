@@ -83,7 +83,14 @@ Examples:
   mmat align --index-dir idx REF.fa.gz Q.fa.gz > q.paf            # keep indexes in idx/ for reuse
   mmat align -F sam --eqx A.fa.gz B.fa.gz > a_on_b.sam            # SAM, B the reference
   mmat align -F cram -o a_on_b.cram A.fa.gz B.fa.gz               # the same as CRAM
-  mmat align --counts=tsv A.fa.gz B.fa.gz > counts.tsv            # the counts alone, as a table";
+  mmat align --counts=tsv A.fa.gz B.fa.gz > counts.tsv            # the counts alone, as a table
+  mmat align --one-to-one -F pafx hap2.fa.gz hap1.fa.gz > net.paf # the allelic alignments only
+
+--one-to-one writes only the alignments 'mmat net' keeps (see mmat net --help): each base of either
+genome in at most one alignment, chosen by chain score, cut where a better chain covers part of one,
+tagged nt:A:K (whole) or nt:A:P (a piece), nc:i: (the chain's rank) and ns:i: (its score). It needs
+two genomes, and a format with the path (-F pafx, or one with a cs:Z:); --max-gap, --min-score and
+--min-len tune it as for mmat net. The alignments come in the same order, less those dropped.";
 
 pub const SEARCH_AFTER: &str = "\
 Hits are those blastn finds with the same -task (dc-megablast unless --task says otherwise); e-values
@@ -183,3 +190,52 @@ Examples:
   mmat index genome.fa.gz                                          # writes genome.fa.gz.mmat
   for g in genes/*.fa; do mmat search $g genome.fa.gz > $g.tsv; done   # each uses the index
   mmat place pieces.fa genome.fa.gz.mmat > placed.tsv              # the index without the genome";
+
+pub const NET_AFTER: &str = "\
+The net (the default) keeps the allelic alignments of two genomes: every base of either genome in
+at most one alignment, chosen by chain score, as UCSC's chainNet chooses, so that alignments of
+paralogous copies (segmental duplications, repeats) do not make false differences.
+  1. Chains. Alignments of the same two sequences, on the same strand and in the same order on
+     both, with gaps of at most --max-gap, are joined: the best chain ending at each alignment,
+     then the chains taken best first, each alignment in one.
+  2. Scores. An alignment scores 1 a match, -1 a mismatch, and gap(L) a run of L inserted or
+     deleted bases: L/100 plus twice L's binary digits (1 base 2, 100 bases 15, 1 kb 30, 10 kb
+     128, 100 kb 1,034). A chain scores its alignments, less gap() of the bases between each two
+     on the query and on the target, and less any bases where the two overlap.
+  3. The net. Chains are taken best first, and each alignment of a chain is kept where none of
+     its bases, on either genome, is in an alignment kept before: one partly covered is cut to
+     the stretches that are not, each ending in matches, and stretches under --min-len are
+     dropped; so is a chain whose kept stretches score under --min-score.
+  4. Synteny. Only aligned bases are covered, so the bases between two alignments of a chain are
+     free for another. A chain inside the span of a better chain kept, on either genome, is kept
+     only if it is syntenic with it (on the same two sequences, and on the other genome within
+     --max-gap of the gap it fills: an inversion, or more of the same region), or scores at least
+     --min-nonsyntenic. This drops paralogous pairs filling gaps, such as a transposon only one
+     haplotype has aligned with an unrelated one only the other has (UCSC's netFilter -syn).
+So of a segmental duplication, the copy whose alignment chains with its flanks is kept, and the
+other copy is not, on either genome, and an inversion within a chain is kept too.
+
+Input: the PAF of a query genome's alignments with a target genome (one run of mmat align, FastGA,
+minimap2), each with its path as a cg:Z: of = and X (mmat align -F pafx, minimap2 --eqx) or as a
+cs:Z: (minimap2 --cs), plain or gzip. Unmapped records (target '*') are left out. A genome with
+itself is netted as two genomes.
+
+Output: the records kept, in the input's order, tagged nt:A:K (kept whole) or nt:A:P (a piece of
+one cut where a better chain covers it), nc:i: (the chain's rank by score, from 1) and ns:i: (its
+score); with --all, the records dropped as well, tagged nt:A:D. A piece's ends, columns 10 and 11,
+NM:i:, cg:Z: and cs:Z: (in the input's forms), dv:f: and df:i: are its own; it keeps tp:A: and
+leaves out the record's other tags (AS:i:, s1:i:, de:f: ...), which describe the whole alignment.
+--query-bed and --target-bed write the bases kept (each in one alignment) as BED, -v a summary
+of what was kept and why chains were dropped.
+
+--paftools applies paftools.js call's rule (minimap2 r1221) instead, to records as they are, with
+or without paths: records in the order of 'LC_ALL=C sort -k6,6 -k8,8n' (its usage's), less those
+under -l columns (10 kb), under -q mapping quality (5), secondary (s1:i: but no s2:i:) or tagged
+tp:A:S or tp:A:i, then its sweep along each target sequence. --target-bed gets its R lines: the
+target's bases covered by exactly one alignment, where that alignment has -L columns or more (50
+kb); the output, the records it calls variants from (-L columns or more), tagged nt:A:K.
+
+Examples:
+  mmat align -F pafx hap2.fa.gz hap1.fa.gz | mmat net - > net.paf
+  mmat net aln.paf --query-bed q_once.bed --target-bed t_once.bed -v -o net.paf
+  minimap2 -cx asm5 --cs hap1.fa hap2.fa | mmat net --paftools - --target-bed R.bed > called.paf";

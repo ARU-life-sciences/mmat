@@ -349,6 +349,14 @@ impl Alignment {
         }
     }
 
+    /// The path, when it is stored as a CIGAR (so far always): for code
+    /// that has no genomes at hand, such as [`net`](crate::net) on PAF lines.
+    pub(crate) fn path(&self) -> &Cigar {
+        match &self.path {
+            Path::Cigar(c) => c,
+        }
+    }
+
     /// Matches, mismatches, gaps and gap openings.
     pub fn counts(&self, query: &Genome, target: &Genome) -> Counts {
         self.cigar(query, target).counts()

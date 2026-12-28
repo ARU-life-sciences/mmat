@@ -2,6 +2,7 @@
 
 mod compat;
 mod help;
+mod net;
 
 use std::fs::File;
 use std::io::{self, BufWriter, IsTerminal, Write};
@@ -45,6 +46,10 @@ enum Cmd {
     /// Index a genome for many searches and places (GENOME.mmat)
     #[command(after_help = help::INDEX_AFTER)]
     Index(IndexArgs),
+    /// Keep the one-to-one (allelic) alignments of two genomes from a PAF,
+    /// as chainNet does, or paftools.js call's
+    #[command(after_help = help::NET_AFTER)]
+    Net(net::NetArgs),
     /// Run a FastGA command line as it is: mmat compat FastGA ARGS...
     #[command(subcommand)]
     Compat(CompatCmd),
@@ -264,6 +269,13 @@ struct AlignArgs {
     /// Print FastGA's -v counts to stderr as well as the alignments
     #[arg(short = 'v', long)]
     verbose: bool,
+    /// Keep the one-to-one (allelic) alignments only, as mmat net does: each
+    /// base of either genome in at most one, chosen by chain score (with -F
+    /// pafx, or a cs:Z: format, and two genomes)
+    #[arg(long)]
+    one_to_one: bool,
+    #[command(flatten, next_help_heading = "With --one-to-one")]
+    net: net::NetTuning,
     #[command(flatten)]
     common: Common,
 }
@@ -694,6 +706,15 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
     if a.format == AlignFormat::Cram && a.counts.is_none() {
         check_cram(&a.common.out)?;
     }
+    if a.one_to_one {
+        if a.target.is_none() {
+            bail!("--one-to-one needs two genomes (with itself, a genome has each alignment twice, mirrored)");
+        }
+        let path = matches!(a.format, AlignFormat::Paf(cg, cs) if cg == CigarTag::Eqx || cs != CsTag::None);
+        if !path || a.counts.is_some() {
+            bail!("--one-to-one needs each alignment's path: give -F pafx (or pafs, pafS, pafxs, ...)");
+        }
+    }
     let mut w = output(&a.common.out)?;
     let run = |q: &Genome, t: Option<&Genome>, w: &mut dyn Write| -> anyhow::Result<()> {
         match a.counts {
@@ -725,6 +746,20 @@ fn run_align(a: AlignArgs) -> anyhow::Result<()> {
                     }
                     #[cfg(not(feature = "cram"))]
                     AlignFormat::Cram => unreachable!("refused by check_cram"),
+                    _ if a.one_to_one => {
+                        let mut buf = Vec::new();
+                        let n = mmat::align::align(q, t, &opts, &mut buf)?;
+                        let what = "the alignments";
+                        let text = String::from_utf8(buf).context("the alignments are not text")?;
+                        let (recs, _) = net::records(text.lines().map(|l| Ok(l.to_string())), what)?;
+                        drop(text);
+                        let netted = net::net_records(&recs, &a.net.options(), what)?;
+                        net::write_net(&recs, &netted, false, w)?;
+                        if a.verbose {
+                            net::summary(&netted, recs.len());
+                        }
+                        n
+                    }
                     _ => mmat::align::align(q, t, &opts, w)?,
                 };
                 if a.verbose {
@@ -762,6 +797,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Search(a) => run_search(a),
         Cmd::Place(a) => run_place(a),
         Cmd::Index(a) => run_index(a),
+        Cmd::Net(a) => net::run(a, output),
         Cmd::Compat(CompatCmd::Fastga(a)) => compat::fastga(&a.args),
     }
 }

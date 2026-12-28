@@ -19,10 +19,11 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use std::fmt;
 use std::io::Write;
 use std::str::FromStr;
 
-use crate::{Alignment, Cigar, Error, Genome, Result};
+use crate::{Alignment, Cigar, Error, Genome, Op, Result, Span};
 
 /// Whether and how a [`Writer`] or [`align`](crate::align::align) adds each
 /// alignment's path as a `cg:Z:` tag.
@@ -193,6 +194,153 @@ impl Record {
     pub fn cigar(&self) -> Option<Result<Cigar>> {
         self.tag("cg").map(str::parse)
     }
+
+    /// The alignment the line describes, between sequence number `query` of
+    /// the query genome and `target` of the target genome, with its path
+    /// from the `cg:Z:` tag if it has `=` and `X`, else from the `cs:Z:` tag
+    /// (short or long, as minimap2's `--cs` writes it): an error if it has
+    /// neither, or if the path does not cover the line's spans.
+    ///
+    /// ```
+    /// use mmat::paf::Record;
+    ///
+    /// let r: Record = "q\t10\t0\t10\t-\tt\t20\t5\t14\t8\t10\t60\tNM:i:2\tcg:Z:8M1I1M\tcs:Z::4*ag:3+c:1".parse()?;
+    /// let a = r.alignment(0, 3)?;
+    /// assert_eq!((a.query.end, a.target.seq, a.reverse), (10, 3, true));
+    /// assert_eq!(r.cigar().map(|c| c.is_err()), Some(true)); // M says no more
+    /// # Ok::<(), mmat::Error>(())
+    /// ```
+    pub fn alignment(&self, query: usize, target: usize) -> Result<Alignment> {
+        let path = match self.cigar() {
+            Some(Ok(c)) => c,
+            _ => match self.tag("cs") {
+                Some(cs) => cs_cigar(cs)?,
+                None => {
+                    return Err(Error::format(
+                        format!("PAF line of {} and {}", self.query, self.target),
+                        "no path: it needs a cg:Z: tag with = and X (mmat align -F pafx, minimap2 -c --eqx) or a cs:Z: tag (minimap2 -c --cs)",
+                    ));
+                }
+            },
+        };
+        let (q, t) = (Span::new(query, self.query_start, self.query_end), Span::new(target, self.target_start, self.target_end));
+        Alignment::new(q, t, self.reverse, path).map_err(|e| Error::format(format!("PAF line of {} and {}", self.query, self.target), e.to_string()))
+    }
+}
+
+impl fmt::Display for Record {
+    /// The line, without its newline: the line read, if it was read from
+    /// one with numbers written plainly.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.query,
+            self.query_len,
+            self.query_start,
+            self.query_end,
+            if self.reverse { '-' } else { '+' },
+            self.target,
+            self.target_len,
+            self.target_start,
+            self.target_end,
+            self.matches,
+            self.block_len,
+            self.mapq
+        )?;
+        for t in &self.tags {
+            write!(f, "\t{t}")?;
+        }
+        Ok(())
+    }
+}
+
+/// One element of a `cs` string: its operation letter and what follows.
+fn cs_parts(cs: &str) -> impl Iterator<Item = Result<(u8, &str)>> + '_ {
+    let b = cs.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        if i >= b.len() {
+            return None;
+        }
+        let bad = |msg: &str| Error::format(format!("cs:Z: string '{}'", cs.chars().take(40).collect::<String>()), msg);
+        let op = b[i];
+        let start = i + 1;
+        let mut j = start;
+        match op {
+            b':' => {
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            b'*' => j = (start + 2).min(b.len()),
+            b'=' | b'+' | b'-' => {
+                while j < b.len() && b[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+            }
+            b'~' => return Some(Err(bad("'~' (an intron) is for spliced alignments, not genomes"))),
+            c => return Some(Err(bad(&format!("'{}' is not a cs operation", c as char)))),
+        }
+        if j == start || (op == b'*' && (j - start != 2 || !b[start..j].iter().all(u8::is_ascii_alphabetic))) {
+            return Some(Err(bad(&format!("'{}' has nothing after it", op as char))));
+        }
+        i = j;
+        Some(Ok((op, &cs[start..j])))
+    })
+}
+
+/// The columns of one `cs` element, and their operation.
+fn cs_columns(op: u8, arg: &str) -> Result<(Op, u64)> {
+    Ok(match op {
+        b':' => (Op::Match, arg.parse().map_err(|_| Error::format(format!("cs:Z: ':{arg}'"), "the run is too long"))?),
+        b'=' => (Op::Match, arg.len() as u64),
+        b'*' => (Op::Mismatch, 1),
+        b'+' => (Op::Insertion, arg.len() as u64),
+        _ => (Op::Deletion, arg.len() as u64),
+    })
+}
+
+/// The path a `cs` string describes.
+pub(crate) fn cs_cigar(cs: &str) -> Result<Cigar> {
+    let mut c = Cigar::new();
+    for part in cs_parts(cs) {
+        let (op, arg) = part?;
+        let (o, n) = cs_columns(op, arg)?;
+        c.push(o, n);
+    }
+    Ok(c)
+}
+
+/// Columns `c0..c1` of the path a `cs` string describes, as a `cs` string
+/// of the same form.
+pub(crate) fn cs_cut(cs: &str, c0: u64, c1: u64) -> Result<String> {
+    let mut out = String::new();
+    let mut c = 0u64;
+    for part in cs_parts(cs) {
+        if c >= c1 {
+            break;
+        }
+        let (op, arg) = part?;
+        let (_, n) = cs_columns(op, arg)?;
+        let (s, e) = (c.max(c0), (c + n).min(c1));
+        if s < e {
+            let (from, to) = ((s - c) as usize, (e - c) as usize);
+            match op {
+                b':' => out.push_str(&format!(":{}", e - s)),
+                b'*' => {
+                    out.push('*');
+                    out.push_str(arg);
+                }
+                _ => {
+                    out.push(op as char);
+                    out.push_str(&arg[from..to]);
+                }
+            }
+        }
+        c += n;
+    }
+    Ok(out)
 }
 
 impl FromStr for Record {

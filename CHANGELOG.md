@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `mmat net` and `mmat align --one-to-one` keep the one-to-one (allelic) alignments of two
+  genomes, as UCSC's chainNet chooses them: alignments are joined into chains, chains are taken
+  best first, and each alignment is kept where none of its bases, on either genome, is in one kept
+  before, cut to the stretches that are not; a chain inside a better chain's span is kept only if
+  it is syntenic with it (UCSC's `netFilter -syn`). So of a segmental duplication only the copy
+  that chains with its flanks is kept, and a transposon only one haplotype has is not paired with
+  an unrelated one only the other has. `mmat net` reads a PAF with paths (`cg:Z:` of `=` and `X`, or
+  `cs:Z:`, from mmat, FastGA or minimap2) and writes the records kept, tagged `nt:A:` (kept whole,
+  in part, or with `--all` dropped), `nc:i:` (the chain's rank) and `ns:i:` (its score), with each
+  genome's bases kept as BED (`--query-bed`, `--target-bed`). `mmat net --paftools` applies
+  `paftools.js call`'s rule instead: the target's bases covered by exactly one alignment of 10 kb or
+  more, counted where it is 50 kb or more (`-l`, `-L`, `-q` as its own).
+- Library: `mmat::net` (`net`, `paftools`, `piece_record`, `Fate`), `paf::Record::alignment` (the path from
+  `cg:Z:` or `cs:Z:`) and `Display` for `paf::Record`.
 - `notes/fastga_review.md` now lists only the FastGA bugs that FastGA 1.5.2 still has (25 of
   them), each with an example run on FastGA 1.5.2: small ones from `notes/fastga_bugs.sh`,
   whole-genome ones from `bench/fastga_bugs_real.sh`. Two are new: GIXmake crashes on long poly-A

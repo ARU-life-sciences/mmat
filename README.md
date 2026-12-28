@@ -1,10 +1,9 @@
 # mmat
 
-mmat (my minimal alignment toolkit) is a command-line tool and Rust library for two jobs. It
-aligns two genomes, or a genome with itself, as [FastGA](https://github.com/thegenemyers/FASTGA)
+mmat (my minimal alignment toolkit) is a command-line tool and Rust library. It aligns two genomes, or a genome with itself, as [FastGA](https://github.com/thegenemyers/FASTGA)
 1.5.2 does, with FastGA's bugs fixed, 2.2 to 3.7 times faster. It searches a genome for pieces of
-sequence as blastn 2.16.0 does, with the same hits and e-values, without `makeblastdb`. It reads
-FASTA (plain, gzip, BGZF or zstd) and writes PAF, PSL, BLAST tables, SAM or CRAM.
+sequence as blastn 2.16.0 does, with the same hits and e-values, without `makeblastdb`. It keeps
+two haplotypes' one-to-one alignments. It reads FASTA (plain, gzip, BGZF or zstd) and writes PAF, PSL, BLAST tables, SAM or CRAM.
 
 ## Install
 
@@ -27,6 +26,9 @@ mmat align -F pafx -t 8 ilPieRapa1.fa.gz ilPieNapi1.fa.gz > rapae_napi.paf
 mmat align -M -F pafx genome.fa.gz > self.paf
 # FastGA's own command line, as it is
 mmat compat FastGA -pafx -T8 A.fa.gz B.fa.gz > a_b.paf
+# two haplotypes: each base in at most one alignment (a chainNet), or a PAF's
+mmat align --one-to-one -F pafx -t 8 hap2.fa.gz hap1.fa.gz > net.paf
+mmat net --target-bed once.bed asm5.paf > net.paf
 # pieces against a genome: blastn -task dc-megablast -outfmt 6
 mmat search -e 1e-10 genes.fa genome.fa.gz > hits.tsv
 # the same hits as CRAM (blastn's SAM records), the genome as reference
@@ -41,16 +43,16 @@ mmat index genome.fa.gz
 |---|---|---|
 | `align` | FastGA 1.5.2 | aligns two genomes, or one with itself |
 | `compat FastGA` | FastGA's command line | runs FastGA's arguments as `mmat align`; refuses what mmat does not do |
+| `net` | UCSC chainNet; `paftools.js call` (`--paftools`) | keeps a PAF's best chains, each base of either genome in one alignment at most |
 | `search` | `blastn -outfmt 6` | each query's hits, for blastn's tasks dc-megablast (default), megablast, blastn and blastn-short |
 | `place` | `blastn -max_target_seqs 1` | each query's best place, the best elsewhere and how many places it has |
 | `index` | `makeblastdb` (not needed) | saves `GENOME.mmat`, which `search` and `place` then read in place of the genome |
 
 `mmat --help` maps FastGA and blastn command lines to mmat's, and `mmat COMMAND --help` describes
-each output column by column.
+each output's columns.
 
 By default `align` fixes the FastGA bugs that touch its output, each with a test and its measured
-effect ([`notes/fastga_fixes.md`](notes/fastga_fixes.md)). A genome against itself, for one, is
-searched once per pair of positions, and each alignment is written with its mirror image.
+effect ([`notes/fastga_fixes.md`](notes/fastga_fixes.md)).
 
 | `align` option | What it is for |
 |---|---|
@@ -84,9 +86,9 @@ fn main() -> mmat::Result<()> {
 }
 ```
 
-`search::place` gives each query's place, `Index` searches a saved index, and `paf`, `blast` and
-`sam` write PAF, BLAST tables, SAM and CRAM (CRAM through [mmst](https://crates.io/crates/mmst),
-the default `cram` feature). The library prints nothing, and its results are the same at any
+`search::place` gives each query's place, `Index` searches a saved index and `net::net` nets
+alignments. `paf`, `blast` and `sam` write PAF, BLAST tables, SAM and CRAM (through
+[mmst](https://crates.io/crates/mmst), the default `cram` feature). The library prints nothing, and its results are the same at any
 thread count. API docs: [docs.rs/mmat](https://docs.rs/mmat).
 
 ## Output
@@ -101,6 +103,8 @@ with exit status 1 (2 for a bad command line).
 - **`search`:** blastn's `-outfmt 6` (qseqid sseqid pident length mismatch gapopen qstart qend
   sstart send evalue bitscore), 1-based, with `sstart` above `send` on the minus strand.
   `--format sam` is blastn's `-outfmt '17 SQ SR'`; `cram` the same records as CRAM 3.1.
+- **`net`:** the PAF records kept, tagged `nt:A:K` (whole) or `nt:A:P` (cut to the part no better
+  chain has, with its own ends and CIGAR), and each genome's bases kept as BED.
 - **`place`:** one line per query after a `#` header, or with `--format sam` or `cram` one record
   per query (unplaced queries unmapped).
 
@@ -109,11 +113,8 @@ with exit status 1 (2 for a bad command line).
 | `query`, `qlen`, `qstart`, `qend` | the query, its length and the aligned stretch (0-based, end exclusive) |
 | `strand` | `+` or `-` |
 | `target`, `tlen`, `tstart`, `tend` | the genome sequence, its length and the aligned stretch |
-| `pident`, `length` | percent identity, and the alignment's columns |
-| `evalue`, `bits` | the best hit's e-value and bit score |
-| `hits`, `next_bits` | how many hits pass `-e`, and the bit score of the best hit elsewhere (`*` if none) |
-
-A query with no hit has `*` for its place and 0 hits.
+| `pident`, `length`, `evalue`, `bits` | the best hit's identity, columns, e-value and bit score |
+| `hits`, `next_bits` | how many hits pass `-e`; the best hit elsewhere's bit score (`*` if none, or unplaced) |
 
 ## Performance
 
@@ -128,23 +129,20 @@ A query with no hit has `*` for its place and 0 hits.
 | `search --task blastn`, the same | 16 | 2 m 39 s, 2 m 45 s | 7 m 41 s |
 | `place`, the same | 8 | 28.9 s | — |
 
-Genomes: ilPieRapa1.1 (GCA_905147795.1), ilPieNapi1.2 (GCA_905475465.2), GCA_963924515.1,
-GCA_963455305.1, and mVesMur1's haplotypes GCA_963924515.2 and GCA_963924695.2. For `align` and
-`search`, mmat and the reference ran in turn on one AMD EPYC 7713 node; the scripts are in `bench/`
-([`bench/README.md`](bench/README.md)).
+For `align` and `search`, mmat and the reference ran in turn on one AMD EPYC 7713 node; the
+genomes' accessions and the scripts are in [`bench/README.md`](bench/README.md).
 
 **Correctness.** On those 2,000 pieces `search` writes blastn 2.16.0's output byte for byte: all
 4,260,830 lines for dc-megablast, 1,164,355 for megablast, 3,247,269 for blastn-short and
-6,340,283 of 6,340,285 for blastn. So it did in 3,200 fuzzing cases over the four tasks, and
-`--format sam` differs only in the `@PG` line. `place` gives blastn's best place for 1,971 of
+6,340,283 of 6,340,285 for blastn, and in 3,200 fuzzing cases. `place` gives blastn's best place for 1,971 of
 1,980 pieces (99.55%). `align --fastga 1.5.2` writes FastGA 1.5.2's lines once sorted (with `-M`,
-262,180 on the butterflies and 993,265 on the bats), from the same hits and local alignments.
+262,180 on the butterflies and 993,265 on the bats), from the same hits and local alignments. On
+the birch haplotypes, `net --paftools` gives paftools.js call's 1,429 regions.
 
 ## Limitations
 
 - No FastGA `.1aln`, `.1gdb`, `.gix` or `.1ano` files; `compat` takes BED masks after `#` in place
   of `.1ano`.
-- `compat` masks FASTA input with `-M` and `#`, where FastGA's own front end drops them.
 - `--task blastn` can differ where blastn's own result depends on its query batches (the 2 lines
   above).
 - `place` misses blastn's best place for a few queries; a higher `-k` is slower and closer.
@@ -157,7 +155,6 @@ GCA_963455305.1, and mVesMur1's haplotypes GCA_963924515.2 and GCA_963924695.2. 
 
 - [`docs/details.md`](docs/details.md): each command and the library at length, with the
   measurements behind them.
-- `MMAT_TIMES=1` in the environment makes `align` write each phase's time, CPU and memory to stderr.
 - In the repository, `PLAN.md` has the stages and their results, `bench/` the comparisons with
   FastGA and blastn, `notes/` reviews of FastGA's bugs and what mmat fixes
   (`notes/fastga_fixes.md`), and `docs/scope.pdf` the design.

@@ -6,6 +6,11 @@ scoping baselines made them: `query/queries.fa`, 2,000 random 1-kb pieces of _P.
 without Ns, and `query/blastn_dcmega.out`, BLAST+ 2.16.0 `blastn -task dc-megablast -outfmt 6
 -evalue 1e-10` against _P. napi_ ilPieNapi1.2).
 
+Genomes: _P. rapae_ ilPieRapa1.1 (GCA_905147795.1), _P. napi_ ilPieNapi1.2 (GCA_905475465.2),
+_V. murinus_ GCA_963924515.1, _P. auritus_ GCA_963455305.1, mVesMur1's haplotypes
+GCA_963924515.2 and GCA_963924695.2, and the birch dhBetPend1's haplotypes GCA_965285875.1 and
+GCA_965285905.1.
+
 ## search.sh: mmat search against blastn
 
 ```sh
@@ -273,6 +278,23 @@ anti-diagonal passes 2^31):
 ```sh
 bq -q yesterday -n 4 -m 16G -t 6h -J bugs -- bash $PWD/snap/bench/fastga_bugs_real.sh dedup $PWD/FASTGA $PWD/mmat-new $PWD/bugs
 bq -q yesterday -n 2 -m 32G -t 12h -J fg16 -- bash $PWD/snap/bench/fastga_bugs_real.sh giant $PWD/FASTGA $PWD/mmat-new $PWD/bugs
+```
+
+## net_birch.sh, net_compare.py: `mmat net` on the birch haplotypes
+
+`align OUT MMAT` aligns dhBetPend1 hap2 with hap1 twice: minimap2 2.28 `-cx asm5 --cs` (605 s,
+15.8 GB, 28,961 records), then paftools.js call on it, sorted as its usage says (1,429 R lines,
+127,481,367 bases), and `MMAT align -F pafx` (67 s, 1.1 GB, 940,297 records). `net OUT MMAT` runs
+`MMAT net --paftools` (its R lines must equal paftools.js call's) and `MMAT net` on both PAFs, then
+`net_compare.py`, which checks that no base of either genome is in two kept records, gives the
+share of each hap1 chromosome's kept bases from its main hap2 partner and the R bases kept (all of
+them, and those minimap2 aligns, since paftools counts the bases in its deletions), and samples
+200,000 hap1 bases to see whether the two nets pair them with the same hap2 base, through each
+record's path. Results are in `docs/details.md` and PLAN.md's stage 6:
+
+```sh
+bq -m 24G -n 8 -t 4h -J birch_aln -l minimap2/2.28--he4a0461_1 -- bash $PWD/snap/bench/net_birch.sh align $PWD/net $PWD/bin/mmat-new
+bq -m 8G -n 2 -t 1h -J birch_net -- bash $PWD/snap/bench/net_birch.sh net $PWD/net $PWD/bin/mmat-new
 ```
 
 ## The baselines

@@ -4,16 +4,18 @@ Each command and the library at length, with the measurements behind them. The
 [README](../README.md) has the short version; `mmat --help` and `mmat COMMAND --help` have every
 option. Paths in backticks are in the repository.
 
-## The two jobs
+## The jobs
 
-My minimal alignment toolkit: a Rust library and command for two jobs, aligning two genomes as
+My minimal alignment toolkit: a Rust library and command for aligning two genomes as
 [FastGA](https://github.com/thegenemyers/FASTGA) does (its alignments with its bugs fixed, or exactly its own,
 faster, with no index files),
 and placing pieces of sequence in a genome with e-values as blastn does (without a database step).
+On top of the first, `net` keeps two haplotypes' allelic alignments, each base in one at most, for
+comparing haplotypes.
 
 ## The commands
 
-Five commands:
+Six commands:
 
 - `mmat search QUERIES GENOME`: blastn `-task dc-megablast -outfmt 6`, without `makeblastdb`, reading
   the genome as it is (FASTA, gzip, BGZF, zstd); `--task megablast` (blastn's default), `--task
@@ -62,6 +64,35 @@ Five commands:
   one bucket at a time: on the bat mVesMur1's hap1 against hap2 (3.81 Gb, `-F pafx`, 8 threads)
   the default took 203 to 239 s with a peak of 4.1 GB, `--memory 2G` 160 to 165 s with 5.5 GB,
   and FastGA 1.5.2 521 s with 4.5 GB.
+- `mmat net PAF` (and `mmat align --one-to-one`): the one-to-one, allelic alignments of two
+  genomes, for comparing two haplotypes without paralogous alignments making false differences.
+  Alignments of the same two sequences in the same order on both are joined into chains (gaps up
+  to `--max-gap`, 100 kb); an alignment scores 1 a match, -1 a mismatch and `gap(L)` a run of L
+  gaps (L/100 plus twice L's binary digits), a chain its alignments less `gap()` of what lies
+  between them. Chains are taken best first, and each alignment kept where none of its bases, on
+  either genome, is in one kept before, cut to the stretches that are not (each ending in matches,
+  at least `--min-len` bases). A chain inside a better chain's span is kept only if it is
+  syntenic with it (the same two sequences, within `--max-gap` of the gap it fills: an inversion,
+  say) or scores `--min-nonsyntenic` (20,000), as UCSC's `netFilter -syn` keeps fills; this drops
+  a transposon only one haplotype has paired with an unrelated one only the other has. The input
+  needs each alignment's path (`cg:Z:` of `=` and `X`, or `cs:Z:`); the output is the records
+  kept, tagged `nt:A:` (`K` whole, `P` a piece, `D` dropped with `--all`), `nc:i:` (the chain's
+  rank) and `ns:i:` (its score), a piece with its own ends, counts, `cg:Z:` and `cs:Z:`;
+  `--query-bed` and `--target-bed` write each genome's bases kept. `--paftools` applies
+  `paftools.js call`'s rule instead (minimap2 r1221): the target's bases covered by exactly one
+  alignment of at least `-l` (10 kb) columns, counted where it has `-L` (50 kb), and the records
+  it calls variants from. On the birch
+  haplotypes (dhBetPend1 hap2, GCA_965285905.1, against hap1, GCA_965285875.1), `--paftools` on
+  minimap2 2.28 `-cx asm5` alignments gives paftools.js call's 1,429 R lines (127,481,367 bases).
+  Netting those 28,961 alignments keeps 27,079 records (317.5 Mb of hap1, 78.7%); netting
+  `mmat align`'s 940,297 keeps 47,118 (325.7 Mb, 80.6%; 18 s, 2.6 GB), 99.3% and 99.6% of each chromosome's
+  kept bases from its main partner. At 200,000 sampled bases the two nets pair 97.3% of the bases
+  both keep alike. The mmat net keeps 96.9% of the R bases minimap2 aligns (minimap2's own net,
+  99.9%); paftools also counts as covered the bases in its alignments' deletions, mostly insertions
+  only hap1 has, which the mmat net leaves unpaired. Without the synteny rule
+  (`--min-nonsyntenic 0`) the mmat net keeps 26 Mb more of each genome, but only 93.1% of it from
+  the main partner, and pairs 94.6% alike: transposons only one haplotype has, paired with
+  unrelated ones only the other has. `bench/net_birch.sh` has the run.
 - `mmat compat FastGA ARGS...`: FastGA 1.5.2's command line (`-pafx -T16 A.fa B.fa`; with
   `--fastga=1.5.2`, FastGA 1.5.2's own lines; `#FILE.bed` takes standard BED masks as an extension where FastGA takes
   `.1ano`), run as `mmat align`; what mmat does not do (FastGA's `.1aln`, `.1gdb`, `.gix` and
@@ -75,6 +106,7 @@ Five commands:
   with the index given in place of the genome, which skips checking it against the genome), and
   through the library 0.09 s rather than 2.4 s (median, one thread).
 
+`MMAT_TIMES=1` in the environment makes `align` write each phase's time, CPU and memory to stderr.
 Not written yet: FastGA's `.1aln` output. `mmat --help` maps FastGA
 and blastn command lines to mmat's, and `mmat COMMAND --help` describes each output column by
 column.
@@ -86,5 +118,8 @@ each genome alignment, `mmat::search::search` each query's hits and `mmat::searc
 place, with the alignment's CIGAR if asked for (`AlignOptions::cigar`), and writers for PAF,
 BLAST tables, SAM and CRAM (`mmat::sam`, and `mmat::align::align_sam` for genome alignments; CRAM
 through [mmst](https://crates.io/crates/mmst), the default `cram` feature); `mmat::Index` searches
-a saved index, one query at a time if need be.
+a saved index, one query at a time if need be. `mmat::net::net` nets alignments in memory (from
+`GenomeAlignment::alignment`, or `paf::Record::alignment` for PAF lines), giving the pieces kept,
+each chain's fate and each genome's bases kept; `mmat::net::paftools` applies paftools.js call's
+rule to PAF records.
 Its documentation is on [docs.rs](https://docs.rs/mmat).

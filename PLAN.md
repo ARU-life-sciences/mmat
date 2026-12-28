@@ -33,6 +33,7 @@ One pure-Rust library and one command, `mmat`, for two jobs:
 | 2 | Genome seeds: syncmer tables in memory in parts, adaptive merge, chains | seed and chain counts = `FastGA -v` | **gate met** (6 Dec 2026): all counts equal on four genome pairs and the test fixtures; speed and memory still short of stage 3's targets |
 | 3 | FastGA's aligner, tracepoints, PAF and PSL; `align`, `compat` | sorted PAF = FastGA's on all pairs; fuzzing clean; ≥ 2x faster | **gate met** (8 Dec 2026, steps 1-10): sorted PAF and `-v` counts = FastGA's on all four pairs; wave fuzzing clean; 2.5 to 4.3x faster at 8 threads. **CIGARs, PSL and `compat`** (9 Dec, step 13): sorted `-pafx`, `-pafm` and `-psl` = FastGA's on all four pairs |
 | 5 | `index`, SAM/CRAM through mmst, docs, release | relcheck | |
+| 6 | `net`: one-to-one chains of two haplotypes' alignments, for mmhap; `--paftools` | planted duplication: one copy kept; `--paftools` = paftools.js call's R lines on birch; one-to-one on both genomes | **gate met** (28 Dec 2026), on branch `net` |
 
 ## Stage 1: what was built, and choices made
 
@@ -875,6 +876,39 @@ many queries are worth looking up (wall seconds, lookup / scan, napi, 1 kb queri
 threads 0.55 / 0.76 for one query, 0.43 / 0.79 for 4, 0.91 / 0.97 for 16, 5.0 / 4.2 for 64 and
 27 / 21 for 256; at one thread 0.51 / 2.66, 0.63 / 2.85, 1.61 / 3.72 and 17.8 / 19.3 for 1, 4,
 16 and 64, and 111 / 106 for 256.
+
+## Stage 6: `mmat net` (28 Dec 2026)
+
+Asked for by mmhap (hub note from tools, 28 Dec): keep two haplotypes' allelic alignments, each
+base in one at most, chosen by chain score, as UCSC's chainNet does, and offer paftools.js call's
+rule, which mmhap's first output must match.
+
+**What was built** (`src/net.rs`, `src/bin/mmat/net.rs`). Alignments of the same two sequences and
+strand are chained by a dynamic programme over query starts (gaps up to `max_gap` on both genomes,
+overlaps under half the shorter alignment; an alignment scores 1 a match, -1 a mismatch and
+`gap(L) = L/100 + 2·bits(L)` a run of L gaps; a link costs its overlap plus `gap()` of the bases
+skipped on each genome). The net takes chains best first and each alignment, best first within its
+chain, whole if no base of it on either genome is kept already, else cut to the stretches that are
+free (trimmed to start and end with matches, at least `min_len` long; the piece's CIGAR, `cs:Z:`,
+`NM:i:`, `dv:f:` and counts recomputed). A chain whose kept parts score under `min_score` is
+dropped. `--paftools` is a copy of paftools.js call's sweep (r1221), over records sorted as its
+usage's `sort -k6,6 -k8,8n`.
+
+**The synteny rule.** The first version left 24.4 Mb of mmat's birch net (6.9%) paired off each
+hap1 chromosome's main partner, against 2.8 Mb in minimap2's net: in the gaps between an allelic
+chain's alignments, a transposon only hap1 has was paired with an unrelated one only hap2 has
+(6,075 chains nested in a better chain's span, 23.6 Mb). minimap2 avoids it because its chains
+span their gaps. So a chain inside a better kept chain's span, on either genome, is now kept only if
+it is syntenic with it (same two sequences, and on the other genome within `max_gap` of the gap it
+fills) or scores `min_nonsyntenic` (20,000): UCSC's `netSyntenic` and `netFilter -syn`, made
+symmetric. Of the chains kept without it, 6,993 go (27.3 Mb of hap1), and 284 others are kept in their place
+(0.97 Mb); the main-partner share goes from 93.1%
+to 99.6% and pairing agreement with minimap2's net from 94.6% to 97.3%. The R bases it gives up
+(4.50 Mb of 127.48 Mb) are 96.8% inside minimap2's deletions (hap1 only) and had been paired with
+another hap2 sequence; of the R bases minimap2 aligns, 96.99% were kept before and 96.87% after.
+
+**Results** (birch, `bench/net_birch.sh`; docs/details.md has the numbers). `--paftools` gives
+paftools.js call's 1,429 R lines exactly, in 1.2 s.
 
 ## Builds
 

@@ -38,6 +38,11 @@
 //!   words, so that many searches of it, one query at a time for
 //!   instance, read no FASTA and look each query's words up rather than
 //!   scanning the genome: the same hits, sooner.
+//! - [`net::net`] (`mmat net`, `mmat align --one-to-one`) keeps the best
+//!   chains of two genomes' alignments so that each base of either is in
+//!   one alignment at most, as UCSC's chainNet does: two haplotypes'
+//!   allelic alignments, without those of repeats and duplications.
+//!   [`net::paftools`] applies `paftools.js call`'s rule instead.
 //!
 //! Not written yet: FastGA's `.1aln` output.
 //! The repository's `PLAN.md` has the stages and their results.
@@ -127,6 +132,7 @@ pub mod blast;
 mod error;
 pub mod genome;
 mod mem;
+pub mod net;
 pub mod paf;
 mod par;
 pub mod sam;
