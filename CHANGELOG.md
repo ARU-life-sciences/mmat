@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (Tetrodontium)
+
+`mmat net` and `mmat align --one-to-one`: the one-to-one alignments of two haplotypes, for
+haplotype comparison (mmhap), with `paftools.js call`'s rule as an option. The output of the other
+commands does not change.
 
 - `mmat net` and `mmat align --one-to-one` keep the one-to-one (allelic) alignments of two
   genomes, as UCSC's chainNet chooses them: alignments are joined into chains, chains are taken
@@ -15,12 +19,14 @@
   `paftools.js call`'s rule instead: the target's bases covered by exactly one alignment of 10 kb or
   more, counted where it is 50 kb or more (`-l`, `-L`, `-q` as its own).
 - Library: `mmat::net` (`net`, `paftools`, `piece_record`, `Fate`), `paf::Record::alignment` (the path from
-  `cg:Z:` or `cs:Z:`) and `Display` for `paf::Record`.
+  `cg:Z:` or `cs:Z:`), `Display` for `paf::Record`, and `Alignment::path`, the path without the
+  genomes (`Option`, `Some` for every alignment so far).
 - `notes/fastga_review.md` now lists only the FastGA bugs that FastGA 1.5.2 still has (25 of
   them), each with an example run on FastGA 1.5.2: small ones from `notes/fastga_bugs.sh`,
   whole-genome ones from `bench/fastga_bugs_real.sh`. Two are new: GIXmake crashes on long poly-A
-  runs (FG-33), and FastGA's cleanup after a failed helper never runs (FG-34). FastGA 1.2's
-  repros (`notes/fastga_repros.md`, `.sh`) are gone.
+  runs (FG-33), and FastGA's cleanup after a failed helper never runs (FG-34).
+  `notes/fastga_repros.md` has a self-contained repro of each, with its output from FastGA 1.5.2,
+  in place of FastGA 1.2's.
 
 ## 0.3.0 (Chlaenandra)
 
