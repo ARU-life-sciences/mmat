@@ -131,7 +131,7 @@ pub(super) fn wave<W: Way>(w: &mut Work, spec: &Spec, a: &Seq, b: &Seq, low: i32
     // lane's bytes
     let rev = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
     // a lane reads its four bases with a gather where they lie in the buffer
-    let (abuf, bbuf) = (&a.buf[..], &b.buf[..]);
+    let (abuf, bbuf) = (a.bytes(), b.bytes());
     // (0 <= i < end as one unsigned comparison: signed, with the sign bit
     // flipped on both sides; an end of 0 passes nothing)
     let sign = _mm256_set1_epi32(i32::MIN);
@@ -329,7 +329,7 @@ pub(super) fn wave<W: Way>(w: &mut Work, spec: &Spec, a: &Seq, b: &Seq, low: i32
 /// Diagonal `k`'s run of matches from `y`, history `bv`, as the scalar loop
 /// reads it (base by base, noting reads past a buffer's end).
 fn extend<W: Way>(a: &Seq, b: &Seq, k: i32, y: &mut i32, bv: &mut u64, run: &mut Run) {
-    let (abuf, bbuf) = (&a.buf[..], &b.buf[..]);
+    let (abuf, bbuf) = (a.bytes(), b.bytes());
     let o = if W::FORWARD { 0 } else { -1 };
     loop {
         let c = super::base(bbuf, *y + o);

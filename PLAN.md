@@ -783,6 +783,31 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    paf`'s 34, 65 and 189 s (jobs 596640, 596649, 590026). Before the bases were compared again only
    where a span holds a letter other than a, c, g or t, comparing every alignment's cost up to 14 s
    more (napiself and the bats).
+15. The chain phase (27 Dec 2026). A profile of 9c54bd2 over the chain phase alone
+   (`bench/chain_profile.sh`, job 767970) puts 65 to 76% of its CPU in the waves, 7 to 12% in
+   sorting each bucket's seeds, 1 to 6% in unpacking contigs (the bats unpack 449 Gb, as B is loaded
+   again for each pair) and 0.6 to 1.5% more in clearing the buffers they go into, and under 5% in
+   the chain merge and the hit loop. Calls of the aligner that repeat an earlier call's inputs in the
+   same pair are too few to keep answers for: 4 of 697,054 on napi, 51 of 824,199 on napi with itself
+   and 39 of 2,081,048 on the bats (job 768309). The threads had been off the CPU for a quarter to a
+   third of their bucket time: with 8 threads on 8 slots other processes run on the job's CPUs
+   (28,887 and 34,893 involuntary context switches in two napi runs against 718 and 829 on 16 slots,
+   109,234 against 3,824 on the bats), and the chains took 22.1 s on napi and 98.5 s on the bats
+   against 13.7 and 63.8 s on 16 slots, for the same CPU time (jobs 768218 and 768219, two nodes).
+   So time with 16 slots for 8 threads, as `speed_ab.sh` does. Two faster sorts were tried, each
+   giving exactly `sort_unstable`'s order (jobs 770377 and 770555: two rounds of 9c54bd2 and each
+   variant in turn on one node, every sorted PAF the same). A least significant digit radix sort over
+   only the bits in which a bucket's seeds differ (9 passes of 11 bits on the bats; 8 bits a pass
+   did no better) took twice as long, sorting in 110 to 119 thread-seconds on the bats against 52 to
+   53 and in 34 against 19 on napi with itself, with 0.5 GB more memory on the bats. Sorting 64-bit
+   keys, each field as its offset from the bucket's smallest, fits every bucket of napi (51 to 63
+   bits) and none of the bats' (67 to 71), and was no faster where it fits (6.5 to 7.0
+   thread-seconds against 6.8 to 7.0): `sort_unstable` is bound by its comparisons, not by the 16
+   bytes it moves, and stays. Kept: a contig buffer keeps the length of the longest contig it has
+   held and a sequence's bytes end at its own (`Seq::bytes`), so loading a contig clears only memory
+   never used before; `reused_memory_reads_as_fresh` compares every byte and every read past either
+   end with a fresh load. Its gain is within the noise of these runs (the bats' runs took 116.6 to
+   129.0 s against 120.9 to 128.1 s).
 
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;
