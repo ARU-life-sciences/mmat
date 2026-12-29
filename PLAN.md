@@ -809,6 +809,26 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    end with a fresh load. Its gain is within the noise of these runs (the bats' runs took 116.6 to
    129.0 s against 120.9 to 128.1 s).
 
+16. The waves again (29 Dec 2026). On chromosome 1 of ilPieNapi1.2 with itself at one thread
+   (EPYC 7713, job 834916), d2a7f2b's two AVX2 wave functions take 49.6% of the cycles, about 890
+   cycles a wave. A wave is 6.0 groups of eight diagonals (92% of lanes in use), a group takes 1.20
+   rounds of gathers, and 4.3 lanes a wave are handled one at a time (1.1 pass a trace point; 3.4
+   are flagged as a possible best point, of which 2.1 are). Within the waves about 20% of the
+   samples fall on the two gathers, 14% on the lanes handled one at a time, 13% on widening masks to
+   64 bits and updating the history, and 7% on the runs of matches. Three rewrites were timed, each
+   giving d2a7f2b's counts exactly, with d2a7f2b in turn on one node, two rounds each: the history
+   as two 32-bit halves (no widening; 1.5% fewer instructions); sixteen plain loads in place of the
+   two gathers (the eight lanes' reads lie within 16 bytes on both sequences in 78% of rounds and
+   within 32 in 97%; 12% more instructions); and the halves with the one-at-a-time lanes done in one
+   pass after the wave's groups, the best lanes found exactly from a running maximum (3% more
+   instructions, 180 million branch misses against 209). None changed the cycles: d2a7f2b took 30.0
+   to 33.6 billion, the rewrites 30.6 to 34.0 billion, and cycles drift about 5% within a job. So on
+   Zen 3 the loop is bound neither by its instructions nor by its branch misses, more likely by each
+   group's chain of loads, gathers and comparisons, and none was kept. The patches, timings and
+   `wave_prof.sh` are in `wave_experiments/` in the bench folder on Lustre. Left: a 32-byte load and
+   a permute in place of each gather (at most about 5%, by the gathers' share), and a NEON loop for
+   Apple Silicon, which runs the scalar loop.
+
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;
 jobs 93721-93723, 95591-95592, 97411-97412). The waves (forward_wave and reverse_wave) are 76 to
