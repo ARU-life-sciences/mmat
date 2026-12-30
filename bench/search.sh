@@ -9,7 +9,9 @@
 # BINARY is a frozen copy of target/release/mmat; give 'blast' to rerun blastn (else reuse
 # query/blastn_dcmega.out, or query/blastn_TASK.out for another task, and time only mmat). With REF=OTHER_BINARY in the environment, OTHER_BINARY
 # is timed too, before BINARY in each round (ref.N in times.tsv), and its output compared with
-# BINARY's (ref_vs_mmat in compare.tsv).
+# BINARY's (ref_vs_mmat in compare.tsv). MMAT_ARGS (and REF_ARGS for REF) add options to mmat search:
+# MMAT_ARGS=--one-batch searches the pieces as blastn's whole-file run does, one batch, for the
+# byte-for-byte comparison; by default mmat searches each piece as blastn does a file of one query.
 set -uo pipefail
 export TMPDIR=/tmp
 H=/lustre/scratch122/tol/teams/blaxter/users/mb39/mmat/bench
@@ -41,8 +43,8 @@ timed() {
 
 REF=${REF:-}
 for r in $(seq $R); do
-  [ -n "$REF" ] && timed ref.$r $REF search --task $TASK -e 1e-10 -t $T $Q/queries.fa $G > $W/ref.out
-  timed mmat.$r $M search --task $TASK -e 1e-10 -t $T $Q/queries.fa $G > $W/mmat.out
+  [ -n "$REF" ] && timed ref.$r $REF search --task $TASK -e 1e-10 ${REF_ARGS:-} -t $T $Q/queries.fa $G > $W/ref.out
+  timed mmat.$r $M search --task $TASK -e 1e-10 ${MMAT_ARGS:-} -t $T $Q/queries.fa $G > $W/mmat.out
 done
 [ -n "$REF" ] && echo "ref $REF ($($REF --version))" >> $O/env.txt
 B=$Q/blastn_$TASK.out

@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+`mmat search` searches each query as if it were alone, as blastn does a file of one query, so a
+query's hits no longer depend on the queries next to it in the file; `--one-batch` gives the
+output of 0.4.0.
+
+- blastn searches a file's queries in batches, joined end to end, and a query's hits can depend on
+  its neighbours in the batch: the approximate first pass of an ungapped extension (blastn,
+  megablast) reads on past the query's end into the next query, a pair of words can span two
+  queries (dc-megablast), megablast's lookup words (8, 11 or 12 letters) are chosen for the
+  batch's length, and blastn-short's gapped X-drop comes from the smallest λ of the batch's
+  strands. mmat 0.4.0 searched all the queries as one batch. Now each query is searched as blastn
+  searches it alone: on 2,000 1-kb pieces, 2,000 consecutive 100-bp tiles and 200 queries of 1 to
+  200 kb, 13 of 16,600 searches of a query change (16 lines lost and 3 gained of 34.2 million, all
+  with blastn or megablast; no best hit changes), and 183 searches compared with blastn run on one
+  query, those 13 among them, give blastn's output (3 long queries with dc-megablast keep the one
+  extra line they had in 0.4.0). In 960 fuzzing cases the output is 0.4.0's run on each query
+  alone.
+- megablast picks its lookup word (8, 11 or 12 letters) for each query, and checks the 4 letters
+  on each side of a lookup word before extending it, so it is a little faster than 0.4.0 and
+  uses less memory (the 2,000 pieces: 19.5 s against 20.1 s, 533 against 594 MB).
+- `search --one-batch` (`SearchOptions::one_batch`) searches the queries as one batch, as 0.4.0
+  did: blastn's output for a file it searches in one batch.
+- `align`: loading a contig clears only memory not used before (output unchanged).
+
 ## 0.4.0 (Tetrodontium)
 
 `mmat net` and `mmat align --one-to-one`: the one-to-one alignments of two haplotypes, for

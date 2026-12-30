@@ -132,9 +132,11 @@ with exit status 1 (2 for a bad command line).
 For `align` and `search`, mmat and the reference ran in turn on one AMD EPYC 7713 node; the
 genomes' accessions and the scripts are in [`bench/README.md`](bench/README.md).
 
-**Correctness.** On those 2,000 pieces `search` writes blastn 2.16.0's output byte for byte: all
-4,260,830 lines for dc-megablast, 1,164,355 for megablast, 3,247,269 for blastn-short and
-6,340,283 of 6,340,285 for blastn, and in 3,200 fuzzing cases. `place` gives blastn's best place for 1,971 of
+**Correctness.** `search` writes for each query what blastn 2.16.0 writes for that query alone
+(183 searches checked, queries of 100 bp to 200 kb). With `--one-batch` it writes blastn's output
+for the whole file, byte for byte on those 2,000 pieces: all 4,260,830 lines for dc-megablast,
+1,164,355 for megablast, 3,247,269 for blastn-short and 6,340,283 of 6,340,285 for blastn, and in
+3,200 fuzzing cases. Without it, 9 pieces differ (7 with blastn, 2 with megablast). `place` gives blastn's best place for 1,971 of
 1,980 pieces (99.55%). `align --fastga 1.5.2` writes FastGA 1.5.2's lines once sorted (with `-M`,
 262,180 on the butterflies and 993,265 on the bats), from the same hits and local alignments. On
 the birch haplotypes, `net --paftools` gives paftools.js call's 1,429 regions.
@@ -143,8 +145,9 @@ the birch haplotypes, `net --paftools` gives paftools.js call's 1,429 regions.
 
 - No FastGA `.1aln`, `.1gdb`, `.gix` or `.1ano` files; `compat` takes BED masks after `#` in place
   of `.1ano`.
-- `--task blastn` can differ where blastn's own result depends on its query batches (the 2 lines
-  above).
+- blastn's output for a file depends on how it batches the queries: `search` gives blastn's
+  output for each query alone, `--one-batch` its whole-file output but for the 2 lines above.
+- With dc-megablast, 3 of 200 queries of 1 to 200 kb get one line more than blastn gives.
 - `place` misses blastn's best place for a few queries; a higher `-k` is slower and closer.
 - `index` holds dc-megablast's seeds; the other tasks scan its genome.
 - Contigs of 4 Gb or more are refused.

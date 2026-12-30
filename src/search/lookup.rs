@@ -126,6 +126,11 @@ impl Lookup {
         Lookup { word, presence, offsets: counts, positions }
     }
 
+    /// A lookup with no words.
+    pub fn empty() -> Lookup {
+        Lookup::build(Word::contiguous(1), &[], |_| false)
+    }
+
     /// The query positions whose word has key `k` (empty if none).
     #[inline]
     #[cfg(test)]
@@ -145,7 +150,18 @@ impl Lookup {
     /// The query positions whose word has key `k`.
     #[inline]
     pub fn slice(&self, k: u32) -> &[u32] {
-        &self.positions[self.offsets[k as usize] as usize..self.offsets[k as usize + 1] as usize]
+        &self.positions[self.range(k)]
+    }
+
+    /// Where key `k`'s query positions are in [`Lookup::positions`].
+    #[inline]
+    pub fn range(&self, k: u32) -> std::ops::Range<usize> {
+        self.offsets[k as usize] as usize..self.offsets[k as usize + 1] as usize
+    }
+
+    /// The query positions of every key, key by key.
+    pub fn positions(&self) -> &[u32] {
+        &self.positions
     }
 
     /// Starts loading where key `k`'s positions are: the first of the two

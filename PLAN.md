@@ -272,6 +272,45 @@ mmst's: a read with an IUPAC letter other than N and no qualities is stored with
 decoders then give its QUAL as `?`s (htslib always stores qualities in CRAM 3). mmst is pure Rust, so
 the `cram` feature is on by default (2.29 to 2.62 MB stripped).
 
+**Queries searched apart** (30 Dec 2026). blastn searches a file's queries in batches joined end to
+end, and four things let a query's hits depend on its neighbours there: the approximate first pass
+of an ungapped extension reads on past the query's end (blastn, megablast); a pair of words for
+the two-hit rule can span two queries (dc-megablast); megablast's lookup word (8 letters under
+8,500 lookup entries, 11 under 300,000, else 12) is chosen for the batch; and blastn-short's
+gapped X-drop comes from the smallest gapped λ of the batch's strands. mmat searched all the
+queries as one batch, so it matched blastn's whole-file output only where blastn made one batch.
+Measured first with the library (job 854424): searched apart, 12 of 14,000 searches of the pieces
+and tiles change (15 lines lost and 3 gained of 13.2 million, no best line), and mmat apart equals
+blastn with a one-query file on all 152 searches checked. So `search` now searches each query as
+if alone, and `--one-batch` (`SearchOptions::one_batch`) keeps 0.4.0's way. Queries are separated
+by `window + word` masked sentinels, so no pair of words spans two; the approximate extension reads
+only its own query's two strands (`Prep::approx_query`); megablast chooses the lookup word per
+query and groups the queries by word and packing, each group with its own `Stride` and lookup,
+scanned over the genome in step in blocks of 2,048 positions, with the hits sorted before they are
+extended so their order is as before; and blastn-short's X-drops are per query (`Ctx::gap_x`). The
+gate (jobs 856467, 867761, 867778) covers the 2,000 pieces (4 tasks), 2,000 consecutive 100-bp
+tiles of P. rapae (4 tasks) and 200 queries of 1 to 200 kb (3 tasks): the default writes byte for
+byte what the library writes run once per query, and `--one-batch` what 0.4.0 writes, in all 11
+sets, and `place` is unchanged. 13 of the 16,600 searches change (8 pieces, 2 tiles and 1 long
+query with blastn, 2 pieces with megablast): 16 lines lost and 3 gained of 34.2 million, no best
+line. On the long queries the default equals blastn's whole-file run for blastn and megablast
+(200 of 200 each), and blastn run per query on the 31 searches checked. In the search fuzz
+(`bench/search_screen.sh`, 8 task-and-mode pairs of 60 seeds, job 867827) `--one-batch` equals
+0.4.0 and the default equals 0.4.0 run per query in all 960 cases; 0.4.0's whole-file output
+differs from its per-query output in 20 of them (blastn on short queries, job 868181), so the
+screen can fail. The cost was in megablast: with an 8-letter lookup word per query, a probe found
+about 61 candidates, and the pieces took 44.6 to 49.3 s against 19.6 s (job 856467). A flank prefilter (`Stride::flank`)
+removed it: an exact match of the word length (28) that holds the probe's lookup word must cover
+the 4 letters before it or the 4 after it, so each lookup entry keeps its query's 4 letters on
+each side (2 bits each), and a candidate is extended only if one side equals the genome's. It
+rejects only candidates that could not become a word hit, so the output is unchanged (the test
+`the_flank_filter_loses_no_hit` compares it with the filter cleared, and fails with a wrong
+filter), and megablast is a little faster than 0.4.0 (job 867761: pieces 19.5 s against 20.1 s,
+533 against 594 MB; tiles 1.56 s against 1.75 s; long queries 50 s against 55 s). Found on the
+way: with dc-megablast 3 long queries (m087, m090, m098) get one line more from mmat than from
+blastn, whole-file or run alone, in both modes and in 0.4.0 (m098's is on FR997695.1 at query
+7,542-7,649 of 8 kb); not explained yet.
+
 ## Stage 2: genome seeds and chains
 
 `mmat align --counts A B` (or `A` alone, a genome with itself) prints the counts FastGA 1.2's `-v`

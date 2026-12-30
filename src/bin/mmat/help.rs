@@ -93,9 +93,11 @@ two genomes, and a format with the path (-F pafx, or one with a cs:Z:); --max-ga
 --min-len tune it as for mmat net. The alignments come in the same order, less those dropped.";
 
 pub const SEARCH_AFTER: &str = "\
-Hits are those blastn finds with the same -task (dc-megablast unless --task says otherwise); e-values
-count the whole genome as the database, as makeblastdb would. Each task has blastn's defaults: -e 10
-(1000 for blastn-short), and DUST on the queries for all but blastn-short.
+Hits are those blastn finds with the same -task (dc-megablast unless --task says otherwise), each
+query's as blastn finds them with that query alone (--one-batch: as blastn finds them in one batch of
+all the queries); e-values count the whole genome as the database, as makeblastdb would. Each task
+has blastn's defaults: -e 10 (1000 for blastn-short), and DUST on the queries for all but
+blastn-short.
 
 Output (--format):
   blast  blastn -outfmt 6, the default: qseqid sseqid pident length mismatch gapopen qstart qend

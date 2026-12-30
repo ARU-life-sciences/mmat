@@ -322,6 +322,12 @@ struct SearchArgs {
     /// Seed in low-complexity stretches of the queries too (blastn -dust no)
     #[arg(long)]
     no_dust: bool,
+    /// Search all queries as one of blastn's batches, joined end to end, so
+    /// that a query's hits can depend on the queries next to it (blastn's
+    /// output for a file it searches in one batch); by default each query is
+    /// searched as if alone
+    #[arg(long)]
+    one_batch: bool,
     /// Output format (see Output below)
     #[arg(long, value_enum, default_value = "blast", value_name = "FORMAT")]
     format: SearchFormat,
@@ -524,6 +530,7 @@ fn run_search(a: SearchArgs) -> anyhow::Result<()> {
     }
     opts.max_target_seqs = a.max_target_seqs;
     opts.dust &= !a.no_dust;
+    opts.one_batch = a.one_batch;
     opts.threads = a.common.threads;
     if a.format == SearchFormat::Cram {
         check_cram(&a.common.out)?;
