@@ -28,7 +28,12 @@ On one node: `mmat search -e 1e-10` three times (reading the gzipped genome itse
 mmat's output is kept (`mmat.out`) only if it differs from blastn's. To time a change, give the
 binary before it as `REF` (`bq ... -- env REF=$PWD/bin/mmat-OLD .../search.sh $PWD/bin/mmat-NEW 2`):
 each round runs `REF` then the new binary on the same node (`ref.N` in `times.tsv`), and
-`compare.tsv` says whether their outputs are the same (`ref_vs_mmat`).
+`compare.tsv` says whether their outputs are the same (`ref_vs_mmat`). `MMAT_ARGS` (and `REF_ARGS`
+for `REF`) add options to `mmat search`. blastn searches the 2,000 pieces in batches, and a piece's
+hits can depend on its neighbours there; mmat searches each piece as blastn does a file of one
+query, so for the byte-for-byte comparison with the whole-file run give `MMAT_ARGS=--one-batch`.
+By default 9 pieces differ from it (2 with megablast, 7 with blastn; none with dc-megablast or
+blastn-short), each as blastn gives it alone.
 
 `compare_search.py MMAT BLAST QUERIES` reads both outputs a query at a time and reports whether they
 are byte-identical, lines in common and apart, and the stage-4 gate: pieces found (a hit of at least

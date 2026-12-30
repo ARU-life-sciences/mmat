@@ -11,6 +11,15 @@
 //! statistics are ported from BLAST+ (public domain), so the alignments
 //! and numbers are BLAST's.
 //!
+//! Each query is searched as if it were alone: its hits are blastn's with
+//! that one query. blastn searches a file's queries in batches, joined end
+//! to end, and a query's hits can depend on the queries next to it in its
+//! batch (a seed near one query's end can pair with one near the next
+//! query's start, an approximate extension reads on into the next query,
+//! and megablast's word size and blastn-short's X-drop are chosen for the
+//! batch); [`SearchOptions::one_batch`] searches them that way, as one
+//! batch.
+//!
 //! ```
 //! use mmat::Genome;
 //! use mmat::search::{SearchOptions, search};
@@ -242,13 +251,19 @@ pub struct SearchOptions {
     /// For [`place`]: how many of a query's best preliminary alignments
     /// are redone with traceback (and a quarter as many of its best loci).
     pub candidates: usize,
+    /// Search all queries as one batch, joined end to end as blastn joins
+    /// a batch's, so that a query's hits can depend on the queries next to
+    /// it: blastn's output for the whole file when blastn makes one batch
+    /// of it. Default false: each query as if alone (blastn with that one
+    /// query).
+    pub one_batch: bool,
 }
 
 impl SearchOptions {
     /// blastn's defaults for `task`: its e-value cut-off and DUST setting.
     pub fn for_task(task: Task) -> SearchOptions {
         let spec = task.spec();
-        SearchOptions { task, evalue: spec.evalue, max_target_seqs: 500, dust: spec.dust, threads: 0, candidates: 64 }
+        SearchOptions { task, evalue: spec.evalue, max_target_seqs: 500, dust: spec.dust, threads: 0, candidates: 64, one_batch: false }
     }
 }
 
@@ -281,12 +296,19 @@ pub(crate) struct Ctx {
     /// strand but with blastn-short, whose gap costs BLAST has no table
     /// for, so it uses each strand's ungapped values)
     pub kbp: Karlin,
+    /// gapped X-drop of the preliminary and traceback stages, from the
+    /// smallest gapped λ of the batch's strands (the query's two, or with
+    /// [`SearchOptions::one_batch`] every query's)
+    pub gap_x: i32,
+    pub gap_x_final: i32,
 }
 
 /// Everything the threads share: the query strands, their words, and the
 /// parameters.
 pub(crate) struct Prep {
-    /// every query strand in blastn's letters, each after a sentinel
+    /// every query strand in blastn's letters, each after a sentinel, and
+    /// unless [`SearchOptions::one_batch`] more sentinels between queries
+    /// ([`query_gap`]), so that no pair of words spans two queries
     pub seq: Vec<u8>,
     /// `seq` backwards, for extensions to the left
     pub rev: Vec<u8>,
@@ -295,7 +317,8 @@ pub(crate) struct Prep {
     /// blastn-short's word hits makes one, and [`Ctx`]s are large)
     starts: Vec<usize>,
     /// the queries' words, by the first `lookup.word.len` letters of each
-    /// (all of a discontiguous word)
+    /// (all of a discontiguous word); empty for megablast, whose
+    /// [`Prep::strides`] hold theirs
     pub lookup: Lookup,
     /// letters a seed spans: those after the lookup's must match exactly
     pub word_len: usize,
@@ -310,14 +333,16 @@ pub(crate) struct Prep {
     /// the e-value an alignment must reach, after the preliminary stage
     /// as after the traceback (`-evalue`)
     pub max_evalue: f64,
-    /// gapped X-drop of the preliminary and traceback stages
-    pub gap_x: i32,
-    pub gap_x_final: i32,
     /// diagonals apart within which one alignment's end can be contained
     /// in another's (`-min_diag_separation`, 6 for megablast tasks)
     pub min_diag_sep: i64,
-    /// megablast's seeding, for contiguous words longer than 12 letters
-    pub stride: Option<Stride>,
+    /// megablast's seeding, for contiguous words longer than 12 letters:
+    /// one [`Stride`] for all queries, or with queries apart one for each
+    /// lookup word size among them, `stride_of` giving each query's
+    pub strides: Vec<Stride>,
+    stride_of: Vec<u8>,
+    /// [`SearchOptions::one_batch`]
+    one_batch: bool,
     /// the gapped extensions are BLAST's greedy ones ([`Spec::greedy`])
     pub greedy: bool,
     /// genome letters around a piece that its extensions may use
@@ -345,6 +370,29 @@ impl Prep {
     pub fn evalue(&self, ci: usize, score: i32) -> f64 {
         let c = &self.ctx[ci];
         c.kbp.evalue(if self.round_down { score & !1 } else { score }, c.searchsp)
+    }
+
+    /// The query letters an approximate ungapped extension of strand `ci`
+    /// reads, joined as BLAST joins a batch's strands (a sentinel apart,
+    /// none at either end), and where they start in [`Prep::seq`]: every
+    /// query's with [`SearchOptions::one_batch`], else the query's own two
+    /// strands.
+    pub fn approx_query(&self, ci: usize) -> (&[u8], usize) {
+        if self.one_batch {
+            (&self.seq[1..self.seq.len() - 1], 1)
+        } else {
+            let (plus, minus) = (&self.ctx[ci & !1], &self.ctx[ci | 1]);
+            (&self.seq[plus.start..minus.start + minus.len], plus.start)
+        }
+    }
+
+    /// The megablast [`Stride`] that seeds query strand `ci`.
+    #[inline]
+    pub fn stride(&self, ci: usize) -> &Stride {
+        match self.stride_of.get(self.ctx[ci].query) {
+            Some(&g) => &self.strides[g as usize],
+            None => &self.strides[0],
+        }
     }
 
     /// The query strand holding position `q` of [`Prep::seq`].
@@ -445,7 +493,12 @@ impl Prep {
                 }
                 seq.push(SENTINEL);
                 masked.push(true);
-                ctx.push(Ctx { start, len, query: i, minus, cutoff, ungapped_cutoff, ungapped_x, reduced_cutoff, searchsp, kbp });
+                ctx.push(Ctx { start, len, query: i, minus, cutoff, ungapped_cutoff, ungapped_x, reduced_cutoff, searchsp, kbp, gap_x: 0, gap_x_final: 0 });
+            }
+            if !opts.one_batch && i + 1 < queries.len() {
+                let gap = query_gap(spec.window, word_len);
+                seq.resize(seq.len() + gap, SENTINEL);
+                masked.resize(masked.len() + gap, true);
             }
         }
         if seq.len() >= u32::MAX as usize / 2 {
@@ -461,21 +514,45 @@ impl Prep {
         for (&m, &c) in masked.iter().zip(&seq) {
             before.push(before.last().unwrap() + (m || c > 3) as u32);
         }
-        let (lookup, stride) = if spec.template.is_none() && spec.word > 12 {
-            let (st, usable) = Stride::new(&seq, &masked, word_len);
-            (Lookup::build(Word::contiguous(st.lut), &seq, |p| usable[p]), Some(st))
+        let (lookup, strides, stride_of) = if spec.template.is_none() && spec.word > 12 {
+            // BLAST chooses megablast's lookup for the batch: for all the
+            // queries, or for each query alone, grouped by the choice
+            let batches: Vec<(usize, usize)> = if opts.one_batch {
+                vec![(1, seq.len())]
+            } else {
+                ctx.chunks(2).map(|s| (s[0].start, s[1].start + s[1].len)).collect()
+            };
+            let mut groups: std::collections::BTreeMap<(usize, bool), Vec<(usize, usize)>> = Default::default();
+            let mut chosen = Vec::with_capacity(batches.len());
+            let mut segs = Vec::new();
+            for &(first, end) in &batches {
+                segs.clear();
+                let choice = Stride::choose(&masked, first, end, &mut segs);
+                groups.entry(choice).or_default().extend_from_slice(&segs);
+                chosen.push(choice);
+            }
+            let keys: Vec<(usize, bool)> = groups.keys().copied().collect();
+            let stride_of = if keys.len() > 1 { chosen.iter().map(|c| keys.binary_search(c).unwrap() as u8).collect() } else { Vec::new() };
+            let strides = groups.into_iter().map(|((lut, packed), segs)| Stride::new(&seq, &segs, lut, packed, word_len)).collect();
+            (Lookup::empty(), strides, stride_of)
         } else {
-            (Lookup::build(word, &seq, |p| p + word_len <= seq.len() && before[p + word_len] == before[p]), None)
+            (Lookup::build(word, &seq, |p| p + word_len <= seq.len() && before[p + word_len] == before[p]), Vec::new(), Vec::new())
         };
-        // the smallest gapped λ of the strands with statistics
-        let min_lambda = ctx
-            .iter()
-            .filter(|c| c.cutoff < i32::MAX)
-            .map(|c| c.kbp.lambda)
-            .fold(f64::INFINITY, f64::min);
-        let min_lambda = if min_lambda.is_finite() { min_lambda } else { 1.0 };
-        let gap_x = (spec.x_gapped * LN_2 / min_lambda) as i32;
-        let gap_x_final = (spec.x_final * LN_2 / min_lambda).max(gap_x as f64) as i32;
+        // the gapped X-drops, from the smallest gapped λ of the batch's
+        // strands with statistics (BlastExtensionParametersNew)
+        let x_drops = |batch: &[Ctx]| {
+            let l = batch.iter().filter(|c| c.cutoff < i32::MAX).map(|c| c.kbp.lambda).fold(f64::INFINITY, f64::min);
+            let l = if l.is_finite() { l } else { 1.0 };
+            let x = (spec.x_gapped * LN_2 / l) as i32;
+            (x, (spec.x_final * LN_2 / l).max(x as f64) as i32)
+        };
+        let per = if opts.one_batch { ctx.len().max(1) } else { 2 };
+        for batch in ctx.chunks_mut(per) {
+            let (x, x_final) = x_drops(batch);
+            for c in batch {
+                (c.gap_x, c.gap_x_final) = (x, x_final);
+            }
+        }
         let diag_size = (seq.len() + max_len + 128).next_power_of_two();
         let rev = seq.iter().rev().copied().collect();
         let approx = spec.approx_ungapped && word_len >= 11;
@@ -492,10 +569,10 @@ impl Prep {
             approx: approx.then(|| Box::new(align::approx_table(spec.reward, spec.penalty))),
             round_down: values.round_down,
             max_evalue: opts.evalue,
-            gap_x,
-            gap_x_final,
             min_diag_sep: spec.min_diag_sep,
-            stride,
+            strides,
+            stride_of,
+            one_batch: opts.one_batch,
             greedy: spec.greedy,
             margin: 2 * max_len as u64 + 3100 + word_len as u64,
             // inside the margin, with a whole query's ungapped extension to
@@ -521,30 +598,43 @@ pub(crate) struct Stride {
     /// one bit per query position: is the lookup word starting there in
     /// the lookup?
     indexed: Vec<u64>,
+    /// the lookup words of its queries
+    pub lookup: Lookup,
+    /// for each lookup entry (as [`Lookup::positions`] lists them), the
+    /// [`FLANK`] query letters before its word and the [`FLANK`] after it,
+    /// 2 bits each (the letter's low two), before in the high byte; empty
+    /// when a whole word is too short to hold one side or the other
+    pub flank: Vec<u16>,
 }
 
+/// A whole word of `w` letters around a lookup word of `lut` holds the
+/// `FLANK` letters before the lookup word or the `FLANK` after it, if
+/// `w + 1 >= lut + 2 * FLANK`: so the scan passes over lookup entries that
+/// match the genome on neither side ([`Stride::flank`]), which would make
+/// no whole word.
+pub(crate) const FLANK: usize = 4;
+
 impl Stride {
-    /// The seeding for words of `word` letters of the query strands `seq`
-    /// (sentinels and DUST-masked letters marked in `masked`), and which
-    /// positions' lookup words are indexed (before checking their letters).
-    fn new(seq: &[u8], masked: &[bool], word: usize) -> (Stride, Vec<bool>) {
-        // BLAST's lookup segments: the strands' unmasked stretches
-        let mut segs = Vec::new();
+    /// BLAST's lookup segments of the batch of query strands `first..end`
+    /// of [`Prep::seq`] (sentinels and DUST-masked letters marked in
+    /// `masked`): its unmasked stretches, added to `segs`; and the lookup
+    /// word size and table BLAST chooses for them, as `(lut, packed)`.
+    fn choose(masked: &[bool], first: usize, end: usize, segs: &mut Vec<(usize, usize)>) -> (usize, bool) {
         let (mut entries, mut max_off) = (0usize, 0usize);
-        let mut i = 0;
-        while i < seq.len() {
+        let mut i = first;
+        while i < end {
             if masked[i] {
                 i += 1;
                 continue;
             }
             let a = i;
-            while i < seq.len() && !masked[i] {
+            while i < end && !masked[i] {
                 i += 1;
             }
             // EstimateNumTableEntries: each stretch's length less one;
-            // BLAST's offsets lack mmat's leading sentinel
+            // BLAST's offsets count from the batch's first letter
             entries += i - a - 1;
-            max_off = max_off.max(i - 2);
+            max_off = max_off.max(i - 1 - first);
             segs.push((a, i));
         }
         let lut = if entries < 8500 {
@@ -555,11 +645,16 @@ impl Stride {
             12
         };
         // the small table, unless BLAST's 15-bit offsets would not do
-        let packed = lut == 8 && max_off < 32768;
+        (lut, lut == 8 && max_off < 32768)
+    }
+
+    /// The seeding for words of `word` letters of the query strands `seq`
+    /// from the lookup segments `segs`, with lookup words of `lut` letters.
+    fn new(seq: &[u8], segs: &[(usize, usize)], lut: usize, packed: bool, word: usize) -> Stride {
         // s_FillContigMBTable: no word from a stretch shorter than a whole
         // word
         let mut usable = vec![false; seq.len()];
-        for (a, b) in segs {
+        for &(a, b) in segs {
             if b - a >= word {
                 usable[a..=b - lut].fill(true);
             }
@@ -573,7 +668,15 @@ impl Stride {
                 indexed[w / 64] |= 1 << (w % 64);
             }
         }
-        (Stride { lut, step: (word - lut + 1) as u64, packed, indexed }, usable)
+        let lookup = Lookup::build(Word::contiguous(lut), seq, |p| usable[p]);
+        let flank = if word + 1 >= lut + 2 * FLANK {
+            let at = |i: Option<usize>| i.and_then(|i| seq.get(i)).map_or(0, |&c| (c & 3) as u16);
+            let side = |from: Option<usize>| (0..FLANK).fold(0, |f, k| (f << 2) | at(from.map(|i| i + k)));
+            lookup.positions().iter().map(|&q| (side(q.checked_sub(FLANK as u32).map(|i| i as usize)) << 8) | side(Some(q as usize + lut))).collect()
+        } else {
+            Vec::new()
+        };
+        Stride { lut, step: (word - lut + 1) as u64, packed, indexed, lookup, flank }
     }
 
     /// Is the lookup word starting at query position `p` in the lookup?
@@ -581,6 +684,12 @@ impl Stride {
     pub fn indexed(&self, p: usize) -> bool {
         self.indexed[p / 64] & (1 << (p % 64)) != 0
     }
+}
+
+/// Sentinels added between two queries searched apart: more than the
+/// two-hit window, so that no pair of words joins two queries.
+fn query_gap(window: u32, word_len: usize) -> usize {
+    window as usize + word_len
 }
 
 /// The genome is searched in pieces of this many letters.
@@ -600,13 +709,21 @@ where
 
 /// [`search`], with the word hits taken from `index` (of `genome`) when
 /// that is quicker than scanning the genome for them.
-fn search_in<F>(queries: &Genome, genome: &Genome, index: Option<&Index>, opts: &SearchOptions, mut each: F) -> Result<()>
+fn search_in<F>(queries: &Genome, genome: &Genome, index: Option<&Index>, opts: &SearchOptions, each: F) -> Result<()>
 where
     F: FnMut(usize, Vec<Hit>) -> Result<()>,
 {
     let p = Prep::new(queries, genome, opts)?;
-    let given = index.and_then(|ix| ix.word_hits(&p, par::resolve(opts.threads)));
-    let per_query = prelim_stage(&p, genome, opts, false, given.as_deref())?;
+    search_prep(&p, queries, genome, index, opts, each)
+}
+
+/// [`search_in`] with the queries prepared.
+fn search_prep<F>(p: &Prep, queries: &Genome, genome: &Genome, index: Option<&Index>, opts: &SearchOptions, mut each: F) -> Result<()>
+where
+    F: FnMut(usize, Vec<Hit>) -> Result<()>,
+{
+    let given = index.and_then(|ix| ix.word_hits(p, par::resolve(opts.threads)));
+    let per_query = prelim_stage(p, genome, opts, false, given.as_deref())?;
     // the traceback stage, as BLAST runs it: per query strand and genome
     // sequence, on the preliminary alignments from all of the sequence
     let groups = per_query.into_iter().enumerate().flat_map(|(qi, (mut list, mut skipped))| {
@@ -641,10 +758,10 @@ where
         16,
         groups,
         Worker::for_traceback,
-        |w, (qi, seq, ci, prelim, skipped)| Ok((qi, seq, w.traceback(&p, genome, seq, ci, prelim, skipped))),
+        |w, (qi, seq, ci, prelim, skipped)| Ok((qi, seq, w.traceback(p, genome, seq, ci, prelim, skipped))),
         |(qi, seq, fs)| {
             while next < qi {
-                each(next, finish(&p, next, std::mem::take(&mut found), opts)?)?;
+                each(next, finish(p, next, std::mem::take(&mut found), opts)?)?;
                 next += 1;
             }
             found.extend(fs.into_iter().map(|f| (seq, f)));
@@ -652,7 +769,7 @@ where
         },
     )?;
     while next < queries.len() {
-        each(next, finish(&p, next, std::mem::take(&mut found), opts)?)?;
+        each(next, finish(p, next, std::mem::take(&mut found), opts)?)?;
         next += 1;
     }
     Ok(())
@@ -1523,6 +1640,157 @@ AATAGgcaatcttttaaaaaaagcttATCTAcacttattaacattaaagacccacataaaaatgtaatacttCGGaccta
                 assert_eq!(String::from_utf8(w.into_inner()).unwrap(), want, "{task}, {threads} threads");
             }
         }
+    }
+
+    /// `search`'s output as blastn -outfmt 6.
+    fn tabular(queries: &Genome, genome: &Genome, opts: &SearchOptions) -> String {
+        let mut w = crate::blast::Writer::new(Vec::new());
+        search(queries, genome, opts, |_, hits| {
+            for h in &hits {
+                w.write(h, queries, genome)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        String::from_utf8(w.into_inner()).unwrap()
+    }
+
+    /// Each query is searched as if alone: one search of all the queries
+    /// gives what a search of each query gives, for every task. The
+    /// queries are neighbouring pieces of the genome, changed a little, of
+    /// 60 to 6,000 letters (so megablast's lookup words differ between
+    /// them), with more copies of their ends in the genome.
+    #[test]
+    fn queries_are_searched_as_if_alone() {
+        let mut rng = Rng::new(0x005e_a10e);
+        let mut g = random(&mut rng, 40_000);
+        let lens = [60, 1200, 120, 6000, 300, 4500, 90, 2000];
+        let mut seqs = Vec::new();
+        let mut at = 1000;
+        for (i, &n) in lens.iter().enumerate() {
+            let piece = g[at..at + n].to_vec();
+            seqs.push(if i % 2 == 0 { mutate(&mut rng, &piece, 25) } else { revcomp(&mutate(&mut rng, &piece, 12)) });
+            at += n;
+            // more copies of the piece's two ends, one of them reversed
+            for end in [&piece[..n.min(80)], &piece[n - n.min(80)..]] {
+                g.extend(random(&mut rng, 300));
+                let copy = if rng.below(2) == 0 { end.to_vec() } else { revcomp(end) };
+                g.extend(mutate(&mut rng, &copy, 10));
+            }
+        }
+        g.extend(random(&mut rng, 1000));
+        let genome = Genome::from_seqs([("chr", &g)]);
+        let names: Vec<String> = (0..seqs.len()).map(|i| format!("q{i}")).collect();
+        let queries = Genome::from_seqs(names.iter().zip(&seqs));
+        for task in Task::ALL {
+            let opts = SearchOptions { threads: 2, ..SearchOptions::for_task(task) };
+            let all = tabular(&queries, &genome, &opts);
+            let each: String = names.iter().zip(&seqs).map(|q| tabular(&Genome::from_seqs([q]), &genome, &opts)).collect();
+            assert!(!all.is_empty(), "{task}");
+            assert_eq!(all, each, "{task}");
+        }
+    }
+
+    /// Queries apart are seeded as if alone: megablast's lookup words
+    /// are each query's own size, an approximate extension reads only
+    /// its query's strands, and no pair of words can join two queries.
+    /// One batch: one lookup for all, extensions across queries.
+    /// megablast's scan passes over lookup entries by the letters around
+    /// their word ([`Stride::flank`]) and loses no hit by it: the same
+    /// output as without, with queries apart (8-letter lookup words in the
+    /// small table, which reads a query's ambiguity code as its low two
+    /// bits, and 11 for the longest query) and in one batch (11), on copies
+    /// with changes near their words and ambiguity codes in both.
+    #[test]
+    fn the_flank_filter_loses_no_hit() {
+        let mut rng = Rng::new(0x00f1_a24b);
+        let n0 = 30_000;
+        let mut g = random(&mut rng, n0);
+        let iupac = |rng: &mut Rng, s: Vec<u8>| -> Vec<u8> {
+            s.into_iter().map(|b| if rng.below(150) == 0 { b"NRYKM"[rng.below(5) as usize] } else { b }).collect()
+        };
+        let mut seqs = Vec::new();
+        for i in 0..25 {
+            let n = if i == 0 { 5000 } else { 150 + rng.below(1200) as usize };
+            let at = rng.below((n0 - n) as u64) as usize;
+            let piece = g[at..at + n].to_vec();
+            let q = if i % 2 == 0 { mutate(&mut rng, &piece, 30) } else { revcomp(&mutate(&mut rng, &piece, 30)) };
+            seqs.push(iupac(&mut rng, q));
+            for every in [12, 25, 50] {
+                g.extend(random(&mut rng, 200));
+                let copy = mutate(&mut rng, &piece, every);
+                g.extend(iupac(&mut rng, copy));
+            }
+        }
+        let genome = Genome::from_seqs([("chr", &g)]);
+        let names: Vec<String> = (0..seqs.len()).map(|i| format!("q{i}")).collect();
+        let queries = Genome::from_seqs(names.iter().zip(&seqs));
+        for (one_batch, luts) in [(false, vec![8, 11]), (true, vec![11])] {
+            let opts = SearchOptions { threads: 2, one_batch, ..SearchOptions::for_task(Task::Megablast) };
+            let run = |filter: bool| {
+                let mut p = Prep::new(&queries, &genome, &opts).unwrap();
+                assert_eq!(p.strides.iter().map(|st| st.lut).collect::<Vec<_>>(), luts);
+                assert!(p.strides.iter().all(|st| !st.flank.is_empty() && st.packed == (st.lut == 8)));
+                if !filter {
+                    p.strides.iter_mut().for_each(|st| st.flank.clear());
+                }
+                let mut w = crate::blast::Writer::new(Vec::new());
+                search_prep(&p, &queries, &genome, None, &opts, |_, hits| {
+                    for h in &hits {
+                        w.write(h, &queries, &genome)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                String::from_utf8(w.into_inner()).unwrap()
+            };
+            let with = run(true);
+            assert!(with.lines().count() > 60, "{luts:?}: {} lines", with.lines().count());
+            assert_eq!(with, run(false), "{luts:?}");
+        }
+    }
+
+    #[test]
+    fn queries_apart_have_their_own_lookup_and_extensions() {
+        let mut rng = Rng::new(7);
+        let (a, b) = (random(&mut rng, 1000), random(&mut rng, 6000));
+        let queries = Genome::from_seqs([("a", &a), ("b", &b)]);
+        let genome = Genome::from_seqs([("chr", random(&mut rng, 2000))]);
+        let mut opts = SearchOptions::for_task(Task::Megablast);
+        let apart = Prep::new(&queries, &genome, &opts).unwrap();
+        // 2 x 999 words: 8 letters; 2 x 5,999: 11
+        assert_eq!(apart.strides.iter().map(|s| s.lut).collect::<Vec<_>>(), [8, 11]);
+        assert_eq!([0, 1, 2, 3].map(|ci| apart.stride(ci).lut), [8, 8, 11, 11]);
+        let (qs, first) = apart.approx_query(3);
+        assert_eq!((first, qs.len()), (apart.ctx[2].start, 2 * 6000 + 1));
+        assert_eq!(apart.ctx[2].start - (apart.ctx[1].start + apart.ctx[1].len), 1 + query_gap(0, 28));
+        opts.one_batch = true;
+        let batch = Prep::new(&queries, &genome, &opts).unwrap();
+        assert_eq!(batch.strides.iter().map(|s| s.lut).collect::<Vec<_>>(), [11]);
+        let (qs, first) = batch.approx_query(3);
+        assert_eq!((first, qs.len()), (1, batch.seq.len() - 2));
+        assert_eq!(batch.ctx[2].start, batch.ctx[1].start + batch.ctx[1].len + 1);
+        // dc-megablast's pairs of words: queries more than the window apart
+        let dc = Prep::new(&queries, &genome, &SearchOptions::default()).unwrap();
+        assert!(dc.ctx[2].start - (dc.ctx[1].start + dc.ctx[1].len) > dc.window as usize + dc.word_len);
+    }
+
+    /// blastn-short's gapped X-drops come from the smallest λ of the
+    /// batch's strands (each strand has its own, which ambiguity codes
+    /// change): a query's own apart, every query's in one batch.
+    #[test]
+    fn blastn_shorts_x_drop_is_the_querys_own() {
+        let (plain, ns) = ("GCGGCCGCGCAGGCCGCGGCGCCGGCAGCG", "ANNTNNCNNGNNANNTNNCNNGNNANNTNN");
+        let genome = Genome::from_seqs([("chr", "ACGT".repeat(50))]);
+        let opts = SearchOptions::for_task(Task::BlastnShort);
+        let both = Genome::from_seqs([("plain", plain), ("ns", ns)]);
+        let alone = |q: &str| Prep::new(&Genome::from_seqs([("q", q)]), &genome, &opts).unwrap().ctx[0].gap_x;
+        let apart = Prep::new(&both, &genome, &opts).unwrap();
+        assert_ne!(alone(plain), alone(ns));
+        assert_eq!([apart.ctx[0].gap_x, apart.ctx[2].gap_x], [alone(plain), alone(ns)]);
+        let batch = Prep::new(&both, &genome, &SearchOptions { one_batch: true, ..opts.clone() }).unwrap();
+        // the smallest λ: the larger X-drop
+        assert!(batch.ctx.iter().all(|c| c.gap_x == alone(plain).max(alone(ns))));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 use super::align::{self, Dp, Edit};
 use super::greedy::Greedy;
 use super::score;
-use super::{Prep, Stride};
+use super::{Prep, Stride, FLANK};
 use crate::genome::Genome;
 use crate::{Cigar, Op};
 
@@ -728,9 +728,10 @@ impl Worker {
         match given {
             None => {
                 score::decode(genome, c.seq, rs, re, &mut self.subj);
-                match &p.stride {
-                    Some(st) => self.scan_strided(p, st, &c, rs),
-                    None => self.scan(p, &c, rs),
+                match p.strides.as_slice() {
+                    [] => self.scan(p, &c, rs),
+                    [st] => self.scan_strided(p, st, &c, rs),
+                    _ => self.scan_strided_groups(p, &c, rs),
                 }
             }
             Some(given) => {
@@ -1013,31 +1014,120 @@ impl Worker {
         hits.clear();
         let mut s = first;
         while s < end {
-            let so = (s - rs) as usize;
-            let mut key = 0u32;
-            let mut clean = true;
-            for &b in &self.subj[so..so + st.lut] {
-                if b > 3 {
-                    clean = false;
-                    break;
-                }
-                key = (key << 2) | b as u32;
-            }
-            if clean && p.lookup.present(key) {
-                for &q in p.lookup.slice(key) {
-                    if let Some((q0, s0)) = self.word_hit(p, st, q as usize, s, c, rs) {
-                        let sr = s0 - base;
-                        hits.push(((sr + qn - q0 as u64) << 32) | sr);
-                    }
-                }
-                if hits.len() >= HIT_BATCH {
-                    self.stride_hits(p, st, &mut hits, base, c, rs, qn);
-                }
+            // (hits grow only where a word is looked up)
+            self.probe(p, st, s, c, rs, base, qn, &mut hits);
+            if hits.len() >= HIT_BATCH {
+                self.stride_hits(p, st, &mut hits, base, c, rs, qn);
             }
             s += st.step;
         }
         self.stride_hits(p, st, &mut hits, base, c, rs, qn);
         self.hits = hits;
+    }
+
+    /// [`Worker::scan_strided`] for queries searched apart whose lookup
+    /// words differ in size (each query's own, [`Prep::stride`]): each
+    /// [`Stride`]'s scan of the piece, the scans in step a block of genome
+    /// positions at a time, and their hits taken in genome order on each
+    /// diagonal, as when each query is searched alone. (Queries apart, no
+    /// two queries' words share a diagonal within a hit's reach.)
+    fn scan_strided_groups(&mut self, p: &Prep, c: &Chunk, rs: u64) {
+        let ws = c.start.saturating_sub(p.warmup).max(rs);
+        let ext_max = p.strides.iter().map(|st| p.word_len - st.lut).max().unwrap_or(0) as u64;
+        let base = ws.saturating_sub(ext_max).max(rs);
+        let qn = p.seq.len() as u64;
+        // each scan's next genome position, and where it ends
+        let mut at: Vec<(u64, u64)> = p
+            .strides
+            .iter()
+            .map(|st| {
+                let ext = (p.word_len - st.lut) as u64;
+                let first = c.lo + (ws - c.lo).div_ceil(st.step) * st.step;
+                (first, (c.end + ext).min((c.hi + 1).saturating_sub(st.lut as u64)))
+            })
+            .collect();
+        let mut hits = std::mem::take(&mut self.hits);
+        hits.clear();
+        let mut block_end = ws;
+        loop {
+            block_end += SCAN_BLOCK;
+            let mut more = false;
+            for (st, (s, end)) in p.strides.iter().zip(at.iter_mut()) {
+                while *s < (*end).min(block_end) {
+                    self.probe(p, st, *s, c, rs, base, qn, &mut hits);
+                    *s += st.step;
+                }
+                more |= *s < *end;
+            }
+            if hits.len() >= HIT_BATCH || !more {
+                self.stride_hits_groups(p, &mut hits, base, c, rs, qn);
+            }
+            if !more {
+                break;
+            }
+        }
+        self.hits = hits;
+    }
+
+    /// [`Worker::stride_hits`] for [`Worker::scan_strided_groups`]: the
+    /// hits sorted by diagonal and genome position (the scans' hits are not
+    /// in genome order), each extended with its query's [`Stride`].
+    fn stride_hits_groups(&mut self, p: &Prep, hits: &mut Vec<u64>, base: u64, c: &Chunk, rs: u64, qn: u64) {
+        hits.sort_unstable();
+        for &h in hits.iter() {
+            let sr = h & 0xffff_ffff;
+            let s = base + sr;
+            let q = (sr + qn - (h >> 32)) as usize;
+            let st = p.stride(p.ctx_of(q));
+            self.stride_hit(p, st, q, s, base, (c.start..c.end).contains(&s), rs);
+        }
+        hits.clear();
+    }
+
+    /// The lookup word of `st` at genome position `s`, if its letters are
+    /// all a, c, g or t, looked up, and each query position with it made
+    /// into a whole word ([`Worker::word_hit`]), pushed to `hits` by
+    /// diagonal and position from `base`. An entry whose letters on neither
+    /// side of the word ([`Stride::flank`]) match the genome's is passed
+    /// over: [`Worker::word_hit`] would make no whole word of it.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn probe(&self, p: &Prep, st: &Stride, s: u64, c: &Chunk, rs: u64, base: u64, qn: u64, hits: &mut Vec<u64>) {
+        let so = (s - rs) as usize;
+        let mut key = 0u32;
+        for &b in &self.subj[so..so + st.lut] {
+            if b > 3 {
+                return;
+            }
+            key = (key << 2) | b as u32;
+        }
+        if !st.lookup.present(key) {
+            return;
+        }
+        let range = st.lookup.range(key);
+        let qs = &st.lookup.positions()[range.clone()];
+        let mut push = |q: u32| {
+            if let Some((q0, s0)) = self.word_hit(p, st, q as usize, s, c, rs) {
+                let sr = s0 - base;
+                hits.push(((sr + qn - q0 as u64) << 32) | sr);
+            }
+        };
+        // the genome's letters on each side, as the flank: an ambiguity code
+        // as 0x100, which no query side equals; no filter where a side is
+        // not loaded
+        let side = |from: usize| {
+            self.subj[from..from + FLANK].iter().try_fold(0u16, |f, &b| (b < 4).then_some((f << 2) | b as u16)).unwrap_or(0x100)
+        };
+        if st.flank.is_empty() || so < FLANK || so + st.lut + FLANK > self.subj.len() {
+            qs.iter().for_each(|&q| push(q));
+            return;
+        }
+        let (before, after) = (side(so - FLANK), side(so + st.lut));
+        for (&q, &f) in qs.iter().zip(&st.flank[range]) {
+            if f >> 8 == before || f & 0xff == after {
+                push(q);
+            }
+        }
     }
 
     /// `s_BlastNaExtend` (`s_BlastSmallNaExtend` for the small table): the
@@ -1107,9 +1197,9 @@ impl Worker {
         let ctx = &p.ctx[ci];
         let fail = self.off + (s + p.word_len as u64 - base) as u32;
         if let Some(table) = &p.approx {
-            let qs = &p.seq[1..p.seq.len() - 1];
+            let (qs, q_first) = p.approx_query(ci);
             let (base_rel, s_rel, s_len) = ((rs - self.lo) as usize, (s - self.lo) as usize, (self.hi - self.lo) as usize);
-            if align::ungapped_approx(qs, q - 1, &self.subj, base_rel, s_rel, s_len, table, ctx.ungapped_x) < ctx.reduced_cutoff {
+            if align::ungapped_approx(qs, q - q_first, &self.subj, base_rel, s_rel, s_len, table, ctx.ungapped_x) < ctx.reduced_cutoff {
                 self.diag[d] = fail;
                 return;
             }
@@ -1262,9 +1352,9 @@ impl Worker {
         if let Some(table) = &p.approx {
             // BLAST's offsets: its queries lack mmat's first sentinel, its
             // subject offsets count from the BLAST chunk
-            let qs = &p.seq[1..p.seq.len() - 1];
+            let (qs, q_first) = p.approx_query(ci);
             let (base_rel, s_rel, s_len) = ((rs - self.lo) as usize, (s - self.lo) as usize, (self.hi - self.lo) as usize);
-            if align::ungapped_approx(qs, q - 1, &self.subj, base_rel, s_rel, s_len, table, ctx.ungapped_x) < ctx.reduced_cutoff {
+            if align::ungapped_approx(qs, q - q_first, &self.subj, base_rel, s_rel, s_len, table, ctx.ungapped_x) < ctx.reduced_cutoff {
                 self.diag[d] = fail;
                 return;
             }
@@ -1405,7 +1495,7 @@ impl Worker {
             ql -= 4;
             sl -= 4;
         }
-        let x = p.gap_x.min(init.score);
+        let x = p.ctx[init.ctx as usize].gap_x.min(init.score);
         let sc = &p.scoring;
         let q_rev = p.strand_rev(init.ctx as usize);
         let Worker { dp, subj, .. } = self;
@@ -1441,7 +1531,7 @@ impl Worker {
         let s_off = init.s0 as i64 + init.len as i64 / 2;
         let sc = &p.scoring;
         let Worker { greedy, subj, .. } = self;
-        let g = greedy.extend(q, subj, rs, q_off, s_off, (rs, re), p.gap_x, (sc.reward, sc.penalty), false);
+        let g = greedy.extend(q, subj, rs, q_off, s_off, (rs, re), p.ctx[init.ctx as usize].gap_x, (sc.reward, sc.penalty), false);
         Hsp { q0: g.q0, q1: g.q1, s0: g.s0, s1: g.s1, score: g.score, gq: g.seed_q, gs: g.seed_s, ops: Vec::new(), seed: *init }
     }
 
@@ -1452,7 +1542,7 @@ impl Worker {
     fn prelim_from_ends(&mut self, p: &Prep, qlen: usize, q: &[u8], init: &Init, rs: i64, re: i64) -> Hsp {
         let (q0, q1) = (init.q0 as usize, (init.q0 + init.len) as usize);
         let (s0, s1) = (init.s0 as i64, init.s0 as i64 + init.len as i64);
-        let x = p.gap_x.min(init.score);
+        let x = p.ctx[init.ctx as usize].gap_x.min(init.score);
         let sc = &p.scoring;
         let q_rev = p.strand_rev(init.ctx as usize);
         let Worker { dp, subj, .. } = self;
@@ -1481,6 +1571,7 @@ impl Worker {
     /// of a sequence of `seq_len`); false if no start is found.
     fn trace_one(&mut self, p: &Prep, q: &[u8], h: &mut Hsp, rs: i64, re: i64, seq_len: i64) -> bool {
         let sc = &p.scoring;
+        let gap_x_final = p.ctx[h.seed.ctx as usize].gap_x_final;
         let qlen = q.len() as i64;
         let Worker { dp, greedy, subj, ops_l, ops_r, rev, .. } = self;
         let subj: &[u8] = subj;
@@ -1498,7 +1589,7 @@ impl Worker {
         }
         if p.greedy {
             // BLAST_GreedyGappedAlignment with traceback, from the start
-            let g = greedy.extend(q, subj, rs, gq, gs, (lo, hi), p.gap_x_final, (sc.reward, sc.penalty), true);
+            let g = greedy.extend(q, subj, rs, gq, gs, (lo, hi), gap_x_final, (sc.reward, sc.penalty), true);
             (h.q0, h.q1, h.s0, h.s1, h.score) = (g.q0, g.q1, g.s0, g.s1, g.score);
             (h.gq, h.gs) = (gq, gs);
             h.ops = g.ops;
@@ -1511,10 +1602,10 @@ impl Worker {
         // B to the left: the subject backwards from the start letter
         rev.clear();
         rev.extend(subj[(lo - rs) as usize..=gsr].iter().rev());
-        let (left, pq_l, ps_l) = dp.traceback(gqu + 1, |i| q[gqu + 1 - i], rev, &sc.m, sc.open, sc.extend, p.gap_x_final, ops_l);
+        let (left, pq_l, ps_l) = dp.traceback(gqu + 1, |i| q[gqu + 1 - i], rev, &sc.m, sc.open, sc.extend, gap_x_final, ops_l);
         let n_r = (hi - gs - 1).max(0) as usize;
         let (right, pq_r, ps_r) =
-            dp.traceback((qlen - gq - 1) as usize, |i| q[gqu + i], &subj[gsr + 1..gsr + 1 + n_r], &sc.m, sc.open, sc.extend, p.gap_x_final, ops_r);
+            dp.traceback((qlen - gq - 1) as usize, |i| q[gqu + i], &subj[gsr + 1..gsr + 1 + n_r], &sc.m, sc.open, sc.extend, gap_x_final, ops_r);
         h.q0 = gq - pq_l as i64 + 1;
         h.s0 = gs - ps_l as i64 + 1;
         h.q1 = gq + pq_r as i64 + 1;
