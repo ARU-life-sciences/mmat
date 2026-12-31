@@ -49,6 +49,7 @@
 //! ```
 
 mod align;
+mod dust;
 mod engine;
 mod greedy;
 mod index;
@@ -133,15 +134,14 @@ impl Task {
             greedy: false,
         };
         match self {
-            // approx_ungapped: BLAST computes dc-megablast's ungapped
-            // extensions approximately first too, but mmat 0.1.0 did not,
-            // and its output, blastn's on every case tried, is kept
+            // BLAST computes dc-megablast's ungapped extensions four letters
+            // at a time first too (word length 18): mmat 0.4.0 did not, and
+            // found 3 alignments of 200 long queries that blastn misses
             Task::DcMegablast => Spec {
                 template: Some(lookup::TEMPLATE_11_18_CODING),
                 word: 18,
                 window: 40,
                 min_diag_sep: 6,
-                approx_ungapped: false,
                 ..base
             },
             Task::Blastn => base,
@@ -257,13 +257,20 @@ pub struct SearchOptions {
     /// of it. Default false: each query as if alone (blastn with that one
     /// query).
     pub one_batch: bool,
+    /// Mask every interval DUST finds whole. blastn's DUST (the default)
+    /// merges an interval with only the last one saved before it, so of an
+    /// interval found on a restart pass (after a run of one letter, or at a
+    /// query's end) that starts before the last one, only the part from
+    /// that one's start on is masked (blastn-rs's BLAST bug 1.2). On 114,320
+    /// test sequences, the masks were the same either way.
+    pub dust_union: bool,
 }
 
 impl SearchOptions {
     /// blastn's defaults for `task`: its e-value cut-off and DUST setting.
     pub fn for_task(task: Task) -> SearchOptions {
         let spec = task.spec();
-        SearchOptions { task, evalue: spec.evalue, max_target_seqs: 500, dust: spec.dust, threads: 0, candidates: 64, one_batch: false }
+        SearchOptions { task, evalue: spec.evalue, max_target_seqs: 500, dust: spec.dust, threads: 0, candidates: 64, one_batch: false, dust_union: false }
     }
 }
 
@@ -290,8 +297,9 @@ pub(crate) struct Ctx {
     /// the approximate ungapped score below which a seed is dropped without
     /// an exact extension (`reduced_nucl_cutoff_score`, 0.8 of the cut-off)
     pub reduced_cutoff: i32,
-    /// effective search space, for e-values
-    pub searchsp: i64,
+    /// effective search space, for e-values (exact: BLAST's 64 bits wrap
+    /// for long queries against big databases)
+    pub searchsp: i128,
     /// gapped λ and K, for e-values and bit scores (the same for every
     /// strand but with blastn-short, whose gap costs BLAST has no table
     /// for, so it uses each strand's ungapped values)
@@ -418,7 +426,7 @@ impl Prep {
         let mut seq = vec![SENTINEL];
         let mut masked = vec![true];
         let mut ctx = Vec::with_capacity(2 * queries.len());
-        let mut dust = mmft::Dust::new(64, 20);
+        let merge = if opts.dust_union { dust::Merge::Union } else { dust::Merge::Blast };
         let (mut codes, mut letters, mut low) = (Vec::new(), Vec::new(), Vec::new());
         let mut max_len = 0;
         for i in 0..queries.len() {
@@ -430,18 +438,9 @@ impl Prep {
             if opts.dust {
                 letters.clear();
                 queries.letters(i, 0, len as u64, &mut letters);
-                low.clear();
-                dust.run(&letters, &mut low);
-                // linker 1: intervals at most one letter apart are one
-                let mut merged: Vec<(usize, usize)> = Vec::new();
+                dust::symdust(&letters, merge, &mut low);
                 for &(a, b) in &low {
-                    match merged.last_mut() {
-                        Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
-                        _ => merged.push((a, b)),
-                    }
-                }
-                for (a, b) in merged {
-                    mask[a..b].fill(true);
+                    mask[a..=b].fill(true);
                 }
             }
             let mut counts = [0u64; 16];
@@ -1748,6 +1747,47 @@ AATAGgcaatcttttaaaaaaagcttATCTAcacttattaacattaaagacccacataaaaatgtaatacttCGGaccta
             assert!(with.lines().count() > 60, "{luts:?}: {} lines", with.lines().count());
             assert_eq!(with, run(false), "{luts:?}");
         }
+    }
+
+    /// Regression: BLAST extends dc-megablast's paired word hits four
+    /// letters at a time first, and drops those that score below the
+    /// reduced cutoff that way. mmat extended them exactly only, and found
+    /// 3 alignments of the 200 long queries that blastn lacks. One of them:
+    /// P. rapae LR990594.1:2329607-2329806 against P. napi
+    /// FR997695.1:1511601-1511780 (ilPieNapi1.2), 115 letters at 81.7%,
+    /// which blastn drops; the Ns make the subject long enough that the
+    /// ungapped cutoff is the gap trigger's.
+    #[test]
+    fn dc_megablast_drops_what_scores_low_four_letters_at_a_time() {
+        let q = concat!(
+            "aataacaaattaaaaaaataatcagtggcgttacaacctctttaggtcttgacctcagatttctgaatctgtttcgtgatcacttttaaatctaataggc",
+            "aagtagctgtccagtgcctgacatacgtcgtcgactttttgggtctaagacatgtcggtttcctcacgatgttttccttcaccgttcgagcaaatgttaa",
+        );
+        let mut s = concat!(
+            "AAATGCAACGCTACCTCCCGGActattaggtctgggcctcagatttttgaatctatttcatgatcatttttcgatctaataggcaattaggtgatcagc",
+            "ctccagtgcctgacacacgctgtcgactttctGGGTCTAAGGTATGAGACAGgcttaacaatgctttctttaaaattgatc",
+        )
+        .to_string();
+        s.push_str(&"N".repeat(3000));
+        let queries = Genome::from_seqs([("q", q)]);
+        let genome = Genome::from_seqs([("s", &s)]);
+        let opts = SearchOptions { threads: 1, ..SearchOptions::for_task(Task::DcMegablast) };
+        let run = |approx: bool| {
+            let mut p = Prep::new(&queries, &genome, &opts).unwrap();
+            assert!(p.approx.is_some());
+            if !approx {
+                p.approx = None;
+            }
+            let mut n = 0;
+            search_prep(&p, &queries, &genome, None, &opts, |_, hits| {
+                n += hits.len();
+                Ok(())
+            })
+            .unwrap();
+            n
+        };
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 1);
     }
 
     #[test]
