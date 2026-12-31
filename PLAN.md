@@ -868,6 +868,46 @@ aligner must do FastGA's alignment work in about a minute on 8 threads. Steps, e
    a permute in place of each gather (at most about 5%, by the gathers' share), and a NEON loop for
    Apple Silicon, which runs the scalar loop.
 
+17. The chain phase again (30 Dec 2026). A profile of b4f96b2 (napi at 8 threads on 16 slots under
+   perf, job 909528) gives a run of 22.8 s: the index scan 2.3 s (72% of the 8 threads busy), the
+   tables and merge 6.4 s (97%), the chains 11.9 s (97%; 99% of the threads' time in buckets) and the
+   PAF 0.2 s. In the chains the waves take 71% of the samples and the narrow waves 5%, sorting each
+   bucket's seeds 7.3%, unpacking contigs 2.9% and `Searcher::pair` 2.1%; in the tables and merge,
+   sorting each index part takes 28%. On the bats (job 909829) the chains are 59% waves and 5.5% narrow
+   waves, 10.7% seed sort, 5.2% unpacking (449 Gb) and 3.8% `pair`, with 96% of the threads busy. So the threads that
+   step 15 found off the CPU were the 8 slots' doing; on 16 only napi with itself idles, keeping 83%
+   of its threads busy in the chains, as its last bucket starts at 20.2 s of 22.0 (a bucket's time
+   follows its seeds poorly: 4.2 s for 1.67 million, 2.0 s for 2.88 million). Whether the waves wait
+   on their chains of dependent steps was measured with the node's second hardware threads (job
+   909528, one node): `-t 8` on one hardware thread of each of 8 cores against `-t 16` on both
+   threads of the same cores (15 threads, as the job held 7 whole cores and 2 halves). The bats'
+   chains took 43.6 and 43.3 s against 50.3 and 54.1 s (whole runs 84 s against 101 and 107), napi's
+   11.1 and 11.6 s against 11.5 and 11.5 (its biggest buckets bound the phase; whole runs 18.4 and
+   18.9 s against 20.7 and 20.5), every sorted PAF the same. A second thread on a core gives the
+   chains about a sixth more, an ordinary gain for two hardware threads, so running a seed's forward
+   and reverse waves in step in one thread, whose gain that would bound (less what a second wave's
+   state takes of AVX2's 16 registers), was not tried; on a machine with two threads a core, `-t`
+   twice the cores is the cheaper way to that sixth. Unpacking only B's windows was not tried either:
+   it would save at most the bats' 5.2% of the chains (1.4 to 2.9% on the butterflies; about 2% of a
+   bats run), and as an alignment's reach in B is known only after its waves, every reader of B (the
+   AVX2 gathers, the scalar runs, the realigner) would have to notice a read outside the window and
+   the pair be searched again, in both modes. Two seed sorts were tried, each giving
+   `sort_unstable`'s order (`sort_experiments.patch` in `chain/` in the bench folder; job 909789:
+   main and each variant in turn, two rounds, on napi, napi with itself, pieris and the bats, every
+   sorted PAF the same). Sorting each 1,024-seed block as it is made, and the bucket then with the
+   stable sort, which merges runs, took 12.1 to 12.7 thread-seconds on napi against 8.0 to 9.2, and
+   35.0 to 35.1 against 22.4 to 24.3 on napi with itself. A most significant digit radix sort (the 11 bits
+   below the highest bit in which a range differs, then `sort_unstable` on ranges of up to 4,096)
+   took 13.6 to 17.2 and 38.2 to 40.1, and on the index parts gained nothing (21.0 to 22.6
+   thread-seconds against 21.6 to 23.6 on napi). On the bats, on a busy node (one build's runs took
+   167 to 267 s), the runs took 113.2 and 153.4 thread-seconds and the radix sort 134.8 and 135.1,
+   with 0.55 to 0.75 GB more memory, against 64.5 to 112.7. On made-up keys (1.75 million index entries, 3
+   million seeds) every digit and leaf tried, 6 to 11 bits and 32 to 4,096 values, was slower than
+   `sort_unstable` (157 ms or more against 110 to 142; 253 or more against 186 to 317): it spends
+   about 2.7 ns a value a level even in cache, and a pass of scattering costs more than the levels
+   it saves. Nothing was kept. Left: napi with itself's last bucket (17% of its chains' thread
+   time idle), which a better guess of a bucket's time, or splitting the biggest, might shorten.
+
 **Where FastGA's time goes** (step 1; `bench/s3/prof/`: `prof.sh` runs FastGA under perf on prebuilt
 indexes, `agg.py` sorts the samples by FastGA function and source line, `cmp.sh` compares builds;
 jobs 93721-93723, 95591-95592, 97411-97412). The waves (forward_wave and reverse_wave) are 76 to
