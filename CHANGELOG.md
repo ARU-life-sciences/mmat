@@ -15,9 +15,23 @@ output of 0.4.0.
   searches it alone: on 2,000 1-kb pieces, 2,000 consecutive 100-bp tiles and 200 queries of 1 to
   200 kb, 13 of 16,600 searches of a query change (16 lines lost and 3 gained of 34.2 million, all
   with blastn or megablast; no best hit changes), and 183 searches compared with blastn run on one
-  query, those 13 among them, give blastn's output (3 long queries with dc-megablast keep the one
-  extra line they had in 0.4.0). In 960 fuzzing cases the output is 0.4.0's run on each query
-  alone.
+  query, those 13 among them, give blastn's output. In 960 fuzzing cases the output is 0.4.0's
+  run on each query alone.
+- dc-megablast scores a paired word hit's ungapped extension four letters at a time first, as
+  BLAST does, and drops it there if that falls below the reduced cutoff. mmat extended them exactly
+  only, which gave 3 alignments of the 200 long queries that blastn lacks (m087, m090, m098; one
+  line each); they are gone.
+- DUST is now blastn's own (NCBI's symdust, ported step for step) rather than sdust: it restarts
+  its scan after a run of one letter and at a query's end, so it can mask a query's last window
+  further, and it reads N as a pseudo-random base, as blastn does. Its masks equal dustmasker
+  2.16.0's on 114,320 test sequences. sdust left 6 letters of a low-complexity tail unmasked where
+  blastn masks them, and mmat reported a 40-letter hit there that blastn does not.
+- `search --dust-union` (`SearchOptions::dust_union`) masks every interval DUST finds whole:
+  blastn merges a newly found interval with only the last one, so one found on a restart pass that
+  starts before the last loses its front (blastn-rs's BLAST bug 1.2). The masks were the same
+  either way on all 114,320 test sequences.
+- E-values and cutoffs use the effective search space in 128 bits: BLAST's 64 bits wrap past
+  9.2e18 (a 1e12-letter database and a 10-Mb query), and every e-value becomes 0.
 - megablast picks its lookup word (8, 11 or 12 letters) for each query, and checks the 4 letters
   on each side of a lookup word before extending it, so it is a little faster than 0.4.0 and
   uses less memory (the 2,000 pieces: 19.5 s against 20.1 s, 533 against 594 MB).

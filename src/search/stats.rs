@@ -17,7 +17,7 @@ pub(crate) struct Karlin {
 impl Karlin {
     /// Expected number of alignments scoring `score` or more in a search
     /// space of `searchsp` (`BLAST_KarlinStoE_simple`).
-    pub fn evalue(&self, score: i32, searchsp: i64) -> f64 {
+    pub fn evalue(&self, score: i32, searchsp: i128) -> f64 {
         searchsp as f64 * (-self.lambda * score as f64 + self.log_k).exp()
     }
 
@@ -28,7 +28,7 @@ impl Karlin {
 
     /// The smallest score with an e-value of at most `e` in `searchsp`
     /// (`BlastKarlinEtoS_simple`).
-    pub fn cutoff(&self, e: f64, searchsp: i64) -> i32 {
+    pub fn cutoff(&self, e: f64, searchsp: i128) -> i32 {
         let e = e.max(1.0e-297);
         (((self.k * searchsp as f64 / e).ln()) / self.lambda).ceil() as i32
     }
@@ -429,10 +429,14 @@ pub(crate) fn length_adjustment(k: f64, log_k: f64, alpha_d_lambda: f64, beta: f
 
 /// The effective search space of a query strand of `query_len` against a
 /// database of `db_len` bases in `db_seqs` sequences (`BLAST_CalcEffLengths`).
-pub(crate) fn search_space(kbp: &Karlin, alpha: f64, beta: f64, query_len: i64, db_len: i64, db_seqs: i64) -> i64 {
+/// BLAST multiplies in 64 bits, which wraps past 9.2e18 (a 300-Mb query
+/// against 30 Gb, say): the space turns negative, the cut-off falls to 1 and
+/// every e-value prints as 0. The product here is exact, so it equals BLAST's
+/// wherever BLAST's doesn't wrap.
+pub(crate) fn search_space(kbp: &Karlin, alpha: f64, beta: f64, query_len: i64, db_len: i64, db_seqs: i64) -> i128 {
     let adj = length_adjustment(kbp.k, kbp.log_k, alpha / kbp.lambda, beta, query_len, db_len, db_seqs);
     let eff_db = (db_len - db_seqs * adj).max(1);
-    eff_db * (query_len - adj)
+    eff_db as i128 * (query_len - adj) as i128
 }
 
 #[cfg(test)]
@@ -490,5 +494,31 @@ mod tests {
         let sp = search_space(&kbp, alpha, beta, 1000, 319_202_095, 43);
         assert_eq!(crate::blast::evalue(kbp.evalue(442, sp)), "1.35e-109");
         assert_eq!(crate::blast::bits(kbp.bits(442)), "399");
+    }
+
+    /// blastn-rs's BLAST bug 1.1: BLAST's 64-bit search space wraps for a
+    /// long query against a big database. mmat's equals BLAST's 64-bit
+    /// product where that doesn't wrap, and is exact where it does.
+    #[test]
+    fn search_space_past_64_bits() {
+        let (kbp, alpha, beta) = gapped(2, -3, 5, 2).unwrap();
+        let blast = |q: i64, db: i64, n: i64| {
+            let adj = length_adjustment(kbp.k, kbp.log_k, alpha / kbp.lambda, beta, q, db, n);
+            ((db - n * adj).max(1)).checked_mul(q - adj).map(|sp| (sp, adj))
+        };
+        for (q, db, n) in [(1000, 319_202_095, 43), (500_000, 3_000_000_000, 25), (300_000_000, 30_000_000_000, 1)] {
+            let (sp, _) = blast(q, db, n).unwrap();
+            assert_eq!(search_space(&kbp, alpha, beta, q, db, n), sp as i128);
+        }
+        // a 1-Gb query against 30 Gb: 3e19, past i64::MAX
+        let (q, db, n) = (1_000_000_000, 30_000_000_000, 1);
+        assert!(blast(q, db, n).is_none());
+        let sp = search_space(&kbp, alpha, beta, q, db, n);
+        let adj = length_adjustment(kbp.k, kbp.log_k, alpha / kbp.lambda, beta, q, db, n);
+        assert_eq!(sp, (db - adj) as i128 * (q - adj) as i128);
+        assert!(sp > i64::MAX as i128);
+        let e = kbp.evalue(100, sp);
+        assert!(e > 0.0 && (e / (sp as f64 * kbp.evalue(100, 1)) - 1.0).abs() < 1e-12, "{e}");
+        assert!(kbp.cutoff(1e-10, sp) > kbp.cutoff(1e-10, i64::MAX as i128), "a larger space, a higher cut-off");
     }
 }

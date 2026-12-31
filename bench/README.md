@@ -59,6 +59,31 @@ named by `TASK` in the environment (default dc-megablast), with its default e-va
 every run are in `fuzz/summary.tsv`; the tandem-repeat cases that stayed open until stage 4's tasks
 are in `fuzz/repeat_open.tar.gz`.
 
+## search_checks_gate.sh, search_long.sh, search_reads.sh, search_many.sh, search_prof.sh: the search checks
+
+```sh
+cd bench/search_checks   # on Lustre; each script's header has its bq line
+bq -a 1-11 -n 8 -m 16G -t 12h -J srch_gate -- $PWD/gate.sh
+```
+
+The checks of branch search-checks (blastn's DUST, dc-megablast's approximate ungapped extension,
+the search space in 128 bits), each against blastn 2.16.0; `search_cmp.py` compares two `-outfmt 6`
+files query by query. `search_checks_gate.sh` runs a build against main on the 2,000 pieces, the
+tiles and the 200 mixed queries, each query alone and `--one-batch`, and blastn where they differ:
+all 10 sets were byte-identical but mixed dc-megablast, which lost exactly its 3 lines blastn lacks
+(and then equals blastn on the whole file, 6,574,287 lines). `search_long.sh`: 20 Asteraceae
+organelle contigs (150-451 kb) against Arctium minus (1.9 Gb): byte-identical to blastn in both
+modes with megablast (203,191 lines; 17 s against blastn's 59 s) and dc-megablast (284,849 lines;
+123 s against 391 s), and blastn's task (308,582 lines; 797 s against 735 s). `search_reads.sh`: simulated 150-bp reads with megablast; at 20,000 reads mmat
+takes 76 s and 2.1 GB, blastn 304 s and 4.3 GB, and `--one-batch` equals blastn's output (7,188,043
+lines); but mmat holds every query's preliminary alignments until the end (about 0.1 MB a read
+here, 360 lines a read), so 100,000 reads took 9.9 GB, and a million would not fit. `search_many.sh`:
+the genome as 319,300 pieces of 500-1,500 letters; where a query hits more than 500 sequences,
+mmat keeps other ones than blastn's 500 (284 of 2,000 queries with megablast); with
+`-max_target_seqs 1000000` the two are identical. `search_prof.sh`: perf's self time per function:
+gapped extension dominates (`trace_one` 58-82% with blastn and dc-megablast, greedy extension
+62-79% with megablast).
+
 ## place.sh: mmat place against blastn's best hit
 
 ```sh

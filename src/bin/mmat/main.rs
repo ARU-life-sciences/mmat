@@ -328,6 +328,11 @@ struct SearchArgs {
     /// searched as if alone
     #[arg(long)]
     one_batch: bool,
+    /// Mask every interval DUST finds whole: blastn leaves unmasked the part
+    /// of an interval found on a restart pass that lies before the last
+    /// interval found
+    #[arg(long)]
+    dust_union: bool,
     /// Output format (see Output below)
     #[arg(long, value_enum, default_value = "blast", value_name = "FORMAT")]
     format: SearchFormat,
@@ -531,6 +536,7 @@ fn run_search(a: SearchArgs) -> anyhow::Result<()> {
     opts.max_target_seqs = a.max_target_seqs;
     opts.dust &= !a.no_dust;
     opts.one_batch = a.one_batch;
+    opts.dust_union = a.dust_union;
     opts.threads = a.common.threads;
     if a.format == SearchFormat::Cram {
         check_cram(&a.common.out)?;

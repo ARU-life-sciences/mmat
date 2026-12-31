@@ -1389,8 +1389,9 @@ impl Worker {
     /// `s_BlastnDiagHashExtendInitialHit` for dc-megablast (window 40, no
     /// off-diagonal search): a hit is extended if it is the second on its
     /// diagonal, starting at or after the end of the first and ending at
-    /// most `window` after it. Subject positions in the table count from
-    /// `base`; the hit is kept only if `keep`.
+    /// most `window` after it, with [`Prep::approx`] as in `one_hit`.
+    /// Subject positions in the table count from `base`; the hit is kept
+    /// only if `keep`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn two_hit(&mut self, p: &Prep, q: usize, s: u64, base: u64, keep: bool, rs: u64) {
@@ -1408,6 +1409,16 @@ impl Worker {
         }
         let ci = p.ctx_of(q);
         let ctx = &p.ctx[ci];
+        if let Some(table) = &p.approx {
+            // as in one_hit: below the reduced cutoff four letters at a
+            // time, the hit fails without an exact extension
+            let (qs, q_first) = p.approx_query(ci);
+            let (base_rel, s_rel, s_len) = ((rs - self.lo) as usize, (s - self.lo) as usize, (self.hi - self.lo) as usize);
+            if align::ungapped_approx(qs, q - q_first, &self.subj, base_rel, s_rel, s_len, table, ctx.ungapped_x) < ctx.reduced_cutoff {
+                self.diag[d] = s_end_pos;
+                return;
+            }
+        }
         let qo = q - ctx.start;
         let qs = &p.seq[ctx.start..ctx.start + ctx.len];
         let so = (s - rs) as usize;
