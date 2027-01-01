@@ -15,20 +15,11 @@
 //!   every other letter but C, G and T is A.
 //! - A saved interval is merged only with the last one before it, by moving
 //!   that one's end, so an interval a restart pass saves that starts before
-//!   the last one loses its front ([`Merge::Blast`]; blastn-rs's BLAST bug
-//!   1.2). [`Merge::Union`] keeps every interval whole.
+//!   the last one loses its front (blastn-rs's BLAST bug 1.2). Masking
+//!   every interval whole instead changed no mask on 114,320 test
+//!   sequences (bench/search_checks), so mmat keeps blastn's merge.
 
 use std::collections::VecDeque;
-
-/// How a newly saved interval joins those saved before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Merge {
-    /// symdust's: if it reaches the last one, that one's end moves to its
-    /// end, and anything of it before the last one's start is lost
-    Blast,
-    /// the union of every interval saved
-    Union,
-}
 
 /// NCBI's `CRandom` (util/random_gen.cpp, public domain): a lagged
 /// Fibonacci generator from its fixed initial state.
@@ -235,35 +226,18 @@ impl<'a> Window<'a> {
 }
 
 /// `save_masked_regions`: saves the perfect interval with the smallest
-/// start if the window has passed it, and drops those it has passed.
-fn save(res: &mut Vec<(usize, usize)>, p: &mut VecDeque<Perfect>, wstart: usize, start: usize, linker: usize, merge: Merge) {
+/// start if the window has passed it, and drops those it has passed. If it
+/// reaches the last interval saved, that one's end moves to its end, and
+/// anything of it before the last one's start is lost.
+fn save(res: &mut Vec<(usize, usize)>, p: &mut VecDeque<Perfect>, wstart: usize, start: usize, linker: usize) {
     let Some(b) = p.back() else { return };
     if b.first >= wstart {
         return;
     }
-    let mut b1 = (b.first + start, b.second + start);
-    match (res.last_mut(), merge) {
-        (None, _) => res.push(b1),
-        (Some(last), Merge::Blast) => {
-            if last.1 + linker >= b1.0 {
-                last.1 = last.1.max(b1.1);
-            } else {
-                res.push(b1);
-            }
-        }
-        (Some(_), Merge::Union) => {
-            // the intervals after it stay; those it reaches join it
-            let mut after = res.len();
-            while after > 0 && res[after - 1].0 > b1.1 + linker {
-                after -= 1;
-            }
-            let mut from = after;
-            while from > 0 && res[from - 1].1 + linker >= b1.0 {
-                from -= 1;
-                b1 = (b1.0.min(res[from].0), b1.1.max(res[from].1));
-            }
-            res.splice(from..after, [b1]);
-        }
+    let b1 = (b.first + start, b.second + start);
+    match res.last_mut() {
+        Some(last) if last.1 + linker >= b1.0 => last.1 = last.1.max(b1.1),
+        _ => res.push(b1),
     }
     while p.back().is_some_and(|q| q.first < wstart) {
         p.pop_back();
@@ -273,7 +247,7 @@ fn save(res: &mut Vec<(usize, usize)>, p: &mut VecDeque<Perfect>, wstart: usize,
 /// blastn's DUST masks of `seq` (letters as read, any case) into `out`, as
 /// intervals `first..=last` in order: `CSymDustMasker::operator()` with
 /// level 20, window 64 and linker 1.
-pub(crate) fn symdust(seq: &[u8], merge: Merge, out: &mut Vec<(usize, usize)>) {
+pub(crate) fn symdust(seq: &[u8], out: &mut Vec<(usize, usize)>) {
     const LEVEL: u32 = 20;
     const WINDOW: usize = 64;
     const LINKER: usize = 1;
@@ -295,7 +269,7 @@ pub(crate) fn symdust(seq: &[u8], merge: Merge, out: &mut Vec<(usize, usize)>) {
         let mut pos = start + w.stop + 2;
         let mut done = false;
         while !done && pos <= stop {
-            save(out, &mut p, w.start, start, LINKER, merge);
+            save(out, &mut p, w.start, start, LINKER);
             t = ((t << 2) & 0x3f) + (code(&mut rng, seq[pos]) & 3);
             pos += 1;
             if w.shift_window(t, &mut p) {
@@ -304,7 +278,7 @@ pub(crate) fn symdust(seq: &[u8], merge: Merge, out: &mut Vec<(usize, usize)>) {
                 }
             } else {
                 while pos <= stop {
-                    save(out, &mut p, w.start, start, LINKER, merge);
+                    save(out, &mut p, w.start, start, LINKER);
                     t = ((t << 2) & 0x3f) + (code(&mut rng, seq[pos]) & 3);
                     if w.shift_window(t, &mut p) {
                         done = true;
@@ -317,7 +291,7 @@ pub(crate) fn symdust(seq: &[u8], merge: Merge, out: &mut Vec<(usize, usize)>) {
         // the perfect intervals left
         let mut wstart = w.start;
         while !p.is_empty() {
-            save(out, &mut p, wstart, start, LINKER, merge);
+            save(out, &mut p, wstart, start, LINKER);
             wstart += 1;
         }
         if w.start > 0 {
@@ -332,9 +306,9 @@ pub(crate) fn symdust(seq: &[u8], merge: Merge, out: &mut Vec<(usize, usize)>) {
 mod tests {
     use super::*;
 
-    fn dust(seq: &[u8], merge: Merge) -> Vec<(usize, usize)> {
+    fn dust(seq: &[u8]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        symdust(seq, merge, &mut out);
+        symdust(seq, &mut out);
         out
     }
 
@@ -345,8 +319,8 @@ mod tests {
         let mut seq = b"ACGTTGCAAGCTAGCTAGGATCGATCGTAGCTAGCT".to_vec();
         seq.extend_from_slice(&[b'A'; 60]);
         seq.extend_from_slice(b"CGATCGGCTAGCTAGGCATCGA");
-        assert_eq!(dust(&seq, Merge::Blast), [(36, 95)]);
-        assert_eq!(dust(&seq.to_ascii_lowercase(), Merge::Blast), [(36, 95)]);
+        assert_eq!(dust(&seq), [(36, 95)]);
+        assert_eq!(dust(&seq.to_ascii_lowercase()), [(36, 95)]);
     }
 
     /// NCBI's `CRandom` from its fixed state: the first draws, from its
@@ -383,51 +357,33 @@ mod tests {
         }
         seq.extend_from_slice(tail);
         assert_eq!(seq.len(), 488);
-        assert_eq!(dust(&seq, Merge::Blast), [(402, 482)]);
-        assert_eq!(dust(&seq, Merge::Union), [(402, 482)]);
+        assert_eq!(dust(&seq), [(402, 482)]);
     }
 
-    /// An interval saved on a restart pass that starts before the last one:
-    /// symdust keeps only the part from the last one's start; the union
-    /// keeps all of it. The intervals of either cover what the other's do
-    /// otherwise.
+    /// An interval saved on a restart pass that starts before the last one
+    /// loses its front, as in symdust: only the part from the last one's
+    /// start is kept (22-29 stays unmasked).
     #[test]
-    fn the_union_keeps_what_symdusts_merge_loses() {
+    fn a_restart_pass_interval_before_the_last_loses_its_front() {
         let mut res = vec![(10, 20), (30, 40)];
         let mut p = VecDeque::from([Perfect { first: 22, second: 45, score: 1, len: 1 }]);
-        save(&mut res, &mut p, 100, 0, 1, Merge::Blast);
+        save(&mut res, &mut p, 100, 0, 1);
         assert_eq!(res, [(10, 20), (30, 45)]);
-        let mut res = vec![(10, 20), (30, 40)];
-        let mut p = VecDeque::from([Perfect { first: 22, second: 45, score: 1, len: 1 }]);
-        save(&mut res, &mut p, 100, 0, 1, Merge::Union);
-        assert_eq!(res, [(10, 20), (22, 45)]);
-        // reaching both: one interval
-        let mut res = vec![(10, 20), (30, 40)];
-        let mut p = VecDeque::from([Perfect { first: 21, second: 35, score: 1, len: 1 }]);
-        save(&mut res, &mut p, 100, 0, 1, Merge::Union);
-        assert_eq!(res, [(10, 40)]);
-        // before both, reaching neither: inserted in order
-        let mut res = vec![(10, 20), (30, 40)];
-        let mut p = VecDeque::from([Perfect { first: 2, second: 5, score: 1, len: 1 }]);
-        save(&mut res, &mut p, 100, 0, 1, Merge::Union);
-        assert_eq!(res, [(2, 5), (10, 20), (30, 40)]);
     }
 
     /// Writes the masks of every sequence of the FASTA $MMAT_SYMDUST_IN to
-    /// $MMAT_SYMDUST_OUT as `dustmasker -outfmt interval` does (the union's
-    /// with $MMAT_SYMDUST_UNION set), to compare with dustmasker's
-    /// (bench/search_checks).
+    /// $MMAT_SYMDUST_OUT as `dustmasker -outfmt interval` does, to compare
+    /// with dustmasker's (bench/search_checks).
     #[test]
     #[ignore]
     fn symdust_intervals_of_a_file() {
         use std::io::Write;
         let (Ok(input), Ok(output)) = (std::env::var("MMAT_SYMDUST_IN"), std::env::var("MMAT_SYMDUST_OUT")) else { return };
-        let merge = if std::env::var_os("MMAT_SYMDUST_UNION").is_some() { Merge::Union } else { Merge::Blast };
         let mut r = mmft::open(input.as_str()).unwrap();
         let mut w = std::io::BufWriter::new(std::fs::File::create(output).unwrap());
         let mut out = Vec::new();
         while let Some(rec) = r.next().unwrap() {
-            symdust(&rec.bases(), merge, &mut out);
+            symdust(&rec.bases(), &mut out);
             w.write_all(b">").unwrap();
             w.write_all(rec.id()).unwrap();
             w.write_all(b"\n").unwrap();

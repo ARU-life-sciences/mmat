@@ -146,8 +146,8 @@ the birch haplotypes, `net --paftools` gives paftools.js call's 1,429 regions.
 - No FastGA `.1aln`, `.1gdb`, `.gix` or `.1ano` files; `compat` takes BED masks after `#` in place
   of `.1ano`.
 - blastn's output for a file depends on how it batches the queries: `search` gives blastn's
-  output for each query alone, `--one-batch` its whole-file output but for the 2 lines above.
-- With dc-megablast, 3 of 200 queries of 1 to 200 kb get one line more than blastn gives.
+  output for each query alone, `--one-batch` its whole-file output but for the 2 lines above and
+  1 more of 9.3 million on 200 queries of 1 to 200 kb (blastn's task).
 - `place` misses blastn's best place for a few queries; a higher `-k` is slower and closer.
 - `index` holds dc-megablast's seeds; the other tasks scan its genome.
 - Contigs of 4 Gb or more are refused.

@@ -25,18 +25,33 @@ output of 0.4.0.
   its scan after a run of one letter and at a query's end, so it can mask a query's last window
   further, and it reads N as a pseudo-random base, as blastn does. Its masks equal dustmasker
   2.16.0's on 114,320 test sequences. sdust left 6 letters of a low-complexity tail unmasked where
-  blastn masks them, and mmat reported a 40-letter hit there that blastn does not.
-- `search --dust-union` (`SearchOptions::dust_union`) masks every interval DUST finds whole:
-  blastn merges a newly found interval with only the last one, so one found on a restart pass that
-  starts before the last loses its front (blastn-rs's BLAST bug 1.2). The masks were the same
-  either way on all 114,320 test sequences.
+  blastn masks them, and mmat reported a 40-letter hit there that blastn does not. blastn merges a
+  newly found interval with only the last one, so one found on a restart pass that starts before
+  the last loses its front (blastn-rs's BLAST bug 1.2); masking every interval whole changed no
+  mask on those 114,320 sequences, so mmat keeps blastn's merge.
 - E-values and cutoffs use the effective search space in 128 bits: BLAST's 64 bits wrap past
   9.2e18 (a 1e12-letter database and a 10-Mb query), and every e-value becomes 0.
 - megablast picks its lookup word (8, 11 or 12 letters) for each query, and checks the 4 letters
   on each side of a lookup word before extending it, so it is a little faster than 0.4.0 and
   uses less memory (the 2,000 pieces: 19.5 s against 20.1 s, 533 against 594 MB).
+- `--max-target-seqs` keeps the genome sequences blastn keeps: blastn ranks a query's sequences
+  by their preliminary alignments, before the traceback, and traces only the best
+  (`-max_target_seqs` + 50 of them, or twice as many if fewer: 550 for the default 500), then
+  writes the best `-max_target_seqs` of those. mmat traced every sequence and wrote the best,
+  which differed from blastn where a query hits more than 550 sequences and one ranked lower
+  before the traceback than after it. On the 2,000 pieces against P. napi cut into 319,300
+  sequences, 284 queries differed with megablast and 459 with dc-megablast; now all are
+  byte-identical to blastn, at the default and at 1, 5, 50 and 2,000 (megablast) and 50
+  (dc-megablast), and the sequences left out are not traced: dc-megablast there takes 72 s
+  against 228 s (8 threads, one node), in the same memory (1.14 GB against 1.11 GB).
 - `search --one-batch` (`SearchOptions::one_batch`) searches the queries as one batch, as 0.4.0
   did: blastn's output for a file it searches in one batch.
+- `search` takes the queries in batches of at most 2,000,000 letters (`--batch-letters`,
+  `SearchOptions::batch_letters`) and scans the genome once per batch, so memory no longer grows
+  with the number of queries; the output is the same at any size. 100,000 simulated 150-bp reads
+  with megablast took 9.7 GB in one batch and 1.8 GB in batches of 2,000,000 letters (399 s against
+  536 s). The 2,000 1-kb pieces stay one batch; in 4 batches they took 25.5 s against 26.7 s with
+  megablast, and 676 s against 582 to 627 s (two runs) with blastn's task.
 - `align`: loading a contig clears only memory not used before (output unchanged).
 
 ## 0.4.0 (Tetrodontium)

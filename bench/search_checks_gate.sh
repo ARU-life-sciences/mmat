@@ -1,9 +1,11 @@
 #!/bin/bash
 # Gate for the search checks (branch search-checks: BLAST's DUST, dc-megablast's approximate
 # ungapped extension): the new build against main, each query alone (the default) and with
-# --one-batch, on the benchmark sets; --dust-union against the default; where new and main differ,
+# --one-batch, on the benchmark sets; where new and main differ,
 # blastn 2.16.0 on those queries alone (and on the whole file for pieces, stored, and mixed).
 # Array index -> set:task; index 11 runs the mixed set against FR997696.1 alone with blastn's task.
+# NEW, OLD and OUT (default $D/gate) may be set in the environment, and NEW_ARGS adds options to
+# NEW's default-mode runs (e.g. --batch-letters 300000).
 #   cd bench/search_checks && bq -a 1-11 -n 8 -m 16G -t 12h -J srch_gate -- $PWD/gate.sh
 set -uo pipefail
 export TMPDIR=/tmp BLAST_USAGE_REPORT=false
@@ -11,15 +13,15 @@ H=/lustre/scratch122/tol/teams/blaxter/users/mb39/mmat/bench
 D=$H/search_checks; CMP=$D/search_cmp.py
 G=/lustre/scratch122/tol/data/6/7/3/5/c/1/Pieris_napi/assembly/release/ilPieNapi1.2/insdc/GCA_905475465.2.fa.gz
 BL=/software/team301/ncbi-blast-2.16.0+/bin
-NEW=$D/bin/mmat-sd3; OLD=$D/bin/mmat-main
+NEW=${NEW:-$D/bin/mmat-sd3}; OLD=${OLD:-$D/bin/mmat-main}
 COMBOS=(pieces:blastn pieces:megablast pieces:dc-megablast tiles:blastn tiles:megablast tiles:dc-megablast
-  tiles:blastn-short mixed:blastn mixed:megablast mixed:dc-megablast probe:blastn)
+  tiles:blastn-short mixed:blastn mixed:megablast mixed:dc-megablast probe:blastn pieces:blastn-short)
 C=${COMBOS[$((${LSB_JOBINDEX:-1} - 1))]}; SET=${C%%:*}; TASK=${C#*:}
 case $SET in pieces) Q=$H/query/queries.fa ;; tiles) Q=$H/alone/tiles.fa ;; mixed|probe) Q=$H/alone/mixed.fa ;; esac
 case $TASK in blastn) STORED=$H/query/blastn_blastn.out ;; megablast) STORED=$H/query/blastn_megablast.out ;;
   dc-megablast) STORED=$H/query/blastn_dcmega.out ;; *) STORED= ;; esac
 T=${LSB_DJOB_NUMPROC:-8}
-O=$D/gate/${SET}_$TASK; mkdir -p "$O"; : > "$O/times.tsv"
+O=${OUT:-$D/gate}/${SET}_$TASK; mkdir -p "$O"; : > "$O/times.tsv"
 W=/tmp/srch_gate_${LSB_JOBID:-$$}_${LSB_JOBINDEX:-0}; mkdir -p "$W"; trap 'rm -rf "${W:?}"' EXIT
 echo "host $(hostname); $(lscpu | rg 'Model name' | sed 's/  */ /g'); threads $T; $SET $TASK" > "$O/env.txt"
 md5sum $NEW $OLD >> "$O/env.txt"
@@ -42,16 +44,13 @@ if [ $SET = probe ]; then
 fi
 
 timed old $OLD search --task $TASK -e 1e-10 -t $T $Q $G > $W/old.tsv
-timed new $NEW search --task $TASK -e 1e-10 -t $T $Q $G > $W/new.tsv
+timed new $NEW search --task $TASK ${NEW_ARGS:-} -e 1e-10 -t $T $Q $G > $W/new.tsv
 timed old1 $OLD search --task $TASK --one-batch -e 1e-10 -t $T $Q $G > $W/old1.tsv
 timed new1 $NEW search --task $TASK --one-batch -e 1e-10 -t $T $Q $G > $W/new1.tsv
-timed new_bd $NEW search --task $TASK --dust-union -e 1e-10 -t $T $Q $G > $W/new_bd.tsv
 { same new old "GATE new = main, each query alone"
-  same new1 old1 "GATE new = main, --one-batch"
-  same new_bd new "GATE --dust-union = default"; } > $O/gate.txt
+  same new1 old1 "GATE new = main, --one-batch"; } > $O/gate.txt
 python3 $CMP $W/old.tsv $W/new.tsv $Q main new --diff $O/diff_queries.txt --lines $O/main_vs_new_lines.tsv > $O/main_vs_new.txt
 python3 $CMP $W/old1.tsv $W/new1.tsv $Q main_one_batch new_one_batch --diff $O/diff_queries1.txt --lines $O/main_vs_new_lines1.tsv > $O/main_vs_new1.txt
-python3 $CMP $W/new.tsv $W/new_bd.tsv $Q new new_dust_union > $O/new_vs_dust_union.txt
 if [ $SET = pieces ] && [ -n "$STORED" ]; then
   python3 $CMP $W/new1.tsv $STORED $Q new_one_batch blastn_batch > $O/new1_vs_blastn_batch.txt
   python3 $CMP $W/old1.tsv $STORED $Q main_one_batch blastn_batch > $O/main1_vs_blastn_batch.txt

@@ -876,8 +876,22 @@ impl Worker {
     /// ends and rescored (`Blast_HSPReevaluateWithAmbiguitiesGapped`);
     /// then those inside a better one are dropped.
     pub fn traceback(&mut self, p: &Prep, genome: &Genome, seq: usize, ci: u32, prelim: Vec<Hsp>, skipped: Vec<Init>) -> Vec<Found> {
+        let prelim = self.prelim_list(p, genome, seq, ci, prelim, skipped);
+        self.traceback_list(p, genome, seq, ci, prelim)
+    }
+
+    /// The preliminary alignments BLAST saves for query strand `ci` against
+    /// genome sequence `seq` ([`Worker::join`], less those whose e-value
+    /// misses `-evalue`), which rank the sequence among the query's
+    /// (`select_targets`).
+    pub fn prelim_list(&mut self, p: &Prep, genome: &Genome, seq: usize, ci: u32, prelim: Vec<Hsp>, skipped: Vec<Init>) -> Vec<Hsp> {
         let mut prelim = self.join(p, genome, seq, ci, prelim, skipped);
         prelim.retain(|h| p.evalue(ci as usize, h.score) <= p.max_evalue);
+        prelim
+    }
+
+    /// [`Worker::traceback`] on the list [`Worker::prelim_list`] gave.
+    pub fn traceback_list(&mut self, p: &Prep, genome: &Genome, seq: usize, ci: u32, mut prelim: Vec<Hsp>) -> Vec<Found> {
         let ctx = &p.ctx[ci as usize];
         let q = &p.seq[ctx.start..ctx.start + ctx.len];
         let qlen = ctx.len as i64;

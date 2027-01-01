@@ -328,11 +328,12 @@ struct SearchArgs {
     /// searched as if alone
     #[arg(long)]
     one_batch: bool,
-    /// Mask every interval DUST finds whole: blastn leaves unmasked the part
-    /// of an interval found on a restart pass that lies before the last
-    /// interval found
-    #[arg(long)]
-    dust_union: bool,
+    /// Search the queries in batches of at most this many letters (e.g. 1M;
+    /// a longer query on its own), scanning the genome once per batch: the
+    /// output is the same at any size, and less uses less memory [default:
+    /// 2000000]
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    batch_letters: Option<u64>,
     /// Output format (see Output below)
     #[arg(long, value_enum, default_value = "blast", value_name = "FORMAT")]
     format: SearchFormat,
@@ -536,7 +537,9 @@ fn run_search(a: SearchArgs) -> anyhow::Result<()> {
     opts.max_target_seqs = a.max_target_seqs;
     opts.dust &= !a.no_dust;
     opts.one_batch = a.one_batch;
-    opts.dust_union = a.dust_union;
+    if let Some(n) = a.batch_letters {
+        opts.batch_letters = n;
+    }
     opts.threads = a.common.threads;
     if a.format == SearchFormat::Cram {
         check_cram(&a.common.out)?;
