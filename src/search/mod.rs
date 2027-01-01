@@ -257,20 +257,24 @@ pub struct SearchOptions {
     /// of it. Default false: each query as if alone (blastn with that one
     /// query).
     pub one_batch: bool,
-    /// Mask every interval DUST finds whole. blastn's DUST (the default)
-    /// merges an interval with only the last one saved before it, so of an
-    /// interval found on a restart pass (after a run of one letter, or at a
-    /// query's end) that starts before the last one, only the part from
-    /// that one's start on is masked (blastn-rs's BLAST bug 1.2). On 114,320
-    /// test sequences, the masks were the same either way.
-    pub dust_union: bool,
+    /// Query letters searched together (default
+    /// [`SearchOptions::DEFAULT_BATCH_LETTERS`]): the queries are taken in
+    /// batches of at most this many letters (a longer query on its own), the
+    /// genome scanned once per batch, so that memory is bounded however
+    /// many queries there are. Each query is searched as if alone, so the
+    /// output is the same at any size; with `one_batch` all the queries are
+    /// one batch.
+    pub batch_letters: u64,
 }
 
 impl SearchOptions {
+    /// [`SearchOptions::batch_letters`]' default.
+    pub const DEFAULT_BATCH_LETTERS: u64 = 2_000_000;
+
     /// blastn's defaults for `task`: its e-value cut-off and DUST setting.
     pub fn for_task(task: Task) -> SearchOptions {
         let spec = task.spec();
-        SearchOptions { task, evalue: spec.evalue, max_target_seqs: 500, dust: spec.dust, threads: 0, candidates: 64, one_batch: false, dust_union: false }
+        SearchOptions { task, evalue: spec.evalue, max_target_seqs: 500, dust: spec.dust, threads: 0, candidates: 64, one_batch: false, batch_letters: SearchOptions::DEFAULT_BATCH_LETTERS }
     }
 }
 
@@ -349,6 +353,9 @@ pub(crate) struct Prep {
     /// lookup word size among them, `stride_of` giving each query's
     pub strides: Vec<Stride>,
     stride_of: Vec<u8>,
+    /// the index in the queries given of the first query here (the
+    /// queries are prepared in batches, [`SearchOptions::batch_letters`])
+    pub first: usize,
     /// [`SearchOptions::one_batch`]
     one_batch: bool,
     /// the gapped extensions are BLAST's greedy ones ([`Spec::greedy`])
@@ -410,6 +417,11 @@ impl Prep {
     }
 
     fn new(queries: &Genome, genome: &Genome, opts: &SearchOptions) -> Result<Prep> {
+        Prep::batch(queries, 0..queries.len(), genome, opts)
+    }
+
+    /// The queries `range` of `queries`, prepared to search together.
+    fn batch(queries: &Genome, range: std::ops::Range<usize>, genome: &Genome, opts: &SearchOptions) -> Result<Prep> {
         let spec = opts.task.spec();
         let scoring = Scoring::blastn(spec.reward, spec.penalty, spec.gap_open, spec.gap_extend);
         let values = stats::NuclValues::of(spec.reward, spec.penalty)
@@ -425,11 +437,11 @@ impl Prep {
         };
         let mut seq = vec![SENTINEL];
         let mut masked = vec![true];
-        let mut ctx = Vec::with_capacity(2 * queries.len());
-        let merge = if opts.dust_union { dust::Merge::Union } else { dust::Merge::Blast };
+        let mut ctx = Vec::with_capacity(2 * range.len());
         let (mut codes, mut letters, mut low) = (Vec::new(), Vec::new(), Vec::new());
         let mut max_len = 0;
-        for i in 0..queries.len() {
+        let first = range.start;
+        for i in range.clone() {
             let len = queries.seq_len(i) as usize;
             max_len = max_len.max(len);
             codes.clear();
@@ -438,7 +450,7 @@ impl Prep {
             if opts.dust {
                 letters.clear();
                 queries.letters(i, 0, len as u64, &mut letters);
-                dust::symdust(&letters, merge, &mut low);
+                dust::symdust(&letters, &mut low);
                 for &(a, b) in &low {
                     mask[a..=b].fill(true);
                 }
@@ -492,9 +504,9 @@ impl Prep {
                 }
                 seq.push(SENTINEL);
                 masked.push(true);
-                ctx.push(Ctx { start, len, query: i, minus, cutoff, ungapped_cutoff, ungapped_x, reduced_cutoff, searchsp, kbp, gap_x: 0, gap_x_final: 0 });
+                ctx.push(Ctx { start, len, query: i - first, minus, cutoff, ungapped_cutoff, ungapped_x, reduced_cutoff, searchsp, kbp, gap_x: 0, gap_x_final: 0 });
             }
-            if !opts.one_batch && i + 1 < queries.len() {
+            if !opts.one_batch && i + 1 < range.end {
                 let gap = query_gap(spec.window, word_len);
                 seq.resize(seq.len() + gap, SENTINEL);
                 masked.resize(masked.len() + gap, true);
@@ -571,6 +583,7 @@ impl Prep {
             min_diag_sep: spec.min_diag_sep,
             strides,
             stride_of,
+            first,
             one_batch: opts.one_batch,
             greedy: spec.greedy,
             margin: 2 * max_len as u64 + 3100 + word_len as u64,
@@ -712,44 +725,39 @@ fn search_in<F>(queries: &Genome, genome: &Genome, index: Option<&Index>, opts: 
 where
     F: FnMut(usize, Vec<Hit>) -> Result<()>,
 {
-    let p = Prep::new(queries, genome, opts)?;
-    search_prep(&p, queries, genome, index, opts, each)
+    let n = queries.len();
+    if opts.one_batch || n == 0 {
+        let p = Prep::new(queries, genome, opts)?;
+        return search_prep(&p, genome, index, opts, each);
+    }
+    let mut each = each;
+    let mut a = 0;
+    while a < n {
+        let (mut b, mut letters) = (a + 1, queries.seq_len(a));
+        while b < n && letters + queries.seq_len(b) <= opts.batch_letters {
+            letters += queries.seq_len(b);
+            b += 1;
+        }
+        let p = Prep::batch(queries, a..b, genome, opts)?;
+        search_prep(&p, genome, index, opts, &mut each)?;
+        a = b;
+    }
+    Ok(())
 }
 
-/// [`search_in`] with the queries prepared.
-fn search_prep<F>(p: &Prep, queries: &Genome, genome: &Genome, index: Option<&Index>, opts: &SearchOptions, mut each: F) -> Result<()>
+/// [`search_in`] for the queries prepared in `p`, passed to `each` by
+/// their index in all the queries.
+fn search_prep<F>(p: &Prep, genome: &Genome, index: Option<&Index>, opts: &SearchOptions, mut each: F) -> Result<()>
 where
     F: FnMut(usize, Vec<Hit>) -> Result<()>,
 {
     let given = index.and_then(|ix| ix.word_hits(p, par::resolve(opts.threads)));
-    let per_query = prelim_stage(p, genome, opts, false, given.as_deref())?;
+    let mut per_query = prelim_stage(p, genome, opts, false, given.as_deref())?;
     // the traceback stage, as BLAST runs it: per query strand and genome
-    // sequence, on the preliminary alignments from all of the sequence
-    let groups = per_query.into_iter().enumerate().flat_map(|(qi, (mut list, mut skipped))| {
-        list.sort_by_key(|&(seq, ci, _)| (seq, ci));
-        skipped.sort_by_key(|&(seq, ci, _)| (seq, ci));
-        let mut groups: Vec<Group> = Vec::new();
-        for (seq, ci, h) in list {
-            match groups.last_mut() {
-                Some(g) if (g.1, g.2) == (seq, ci) => g.3.push(h),
-                _ => groups.push((qi, seq, ci, vec![h], Vec::new())),
-            }
-        }
-        // (a piece skips an ungapped alignment only inside one of its own
-        // preliminary alignments, so each has its group already)
-        let mut k = 0;
-        for (seq, ci, i) in skipped {
-            let key = (seq as usize, ci);
-            while k < groups.len() && (groups[k].1, groups[k].2) < key {
-                k += 1;
-            }
-            if k == groups.len() || (groups[k].1, groups[k].2) != key {
-                groups.insert(k, (qi, key.0, key.1, Vec::new(), Vec::new()));
-            }
-            groups[k].4.push(i);
-        }
-        groups
-    });
+    // sequence, on the preliminary alignments from all of the sequence;
+    // the groups of a query with many sequences are made ahead
+    let mut ready = select_targets(p, genome, opts, &mut per_query)?;
+    let groups = per_query.into_iter().enumerate().flat_map(move |(qi, (list, skipped))| ready[qi].take().unwrap_or_else(|| groups_of(qi, list, skipped)));
     let mut next = 0;
     let mut found: Vec<(usize, Found)> = Vec::new();
     par::ordered_window(
@@ -757,26 +765,152 @@ where
         16,
         groups,
         Worker::for_traceback,
-        |w, (qi, seq, ci, prelim, skipped)| Ok((qi, seq, w.traceback(p, genome, seq, ci, prelim, skipped))),
+        |w, (qi, seq, ci, prelim, skipped, joined)| {
+            let fs = if joined { w.traceback_list(p, genome, seq, ci, prelim) } else { w.traceback(p, genome, seq, ci, prelim, skipped) };
+            Ok((qi, seq, fs))
+        },
         |(qi, seq, fs)| {
             while next < qi {
-                each(next, finish(p, next, std::mem::take(&mut found), opts)?)?;
+                each(p.first + next, finish(p, next, std::mem::take(&mut found), opts)?)?;
                 next += 1;
             }
             found.extend(fs.into_iter().map(|f| (seq, f)));
             Ok(true)
         },
     )?;
-    while next < queries.len() {
-        each(next, finish(p, next, std::mem::take(&mut found), opts)?)?;
+    while next < p.ctx.len() / 2 {
+        each(p.first + next, finish(p, next, std::mem::take(&mut found), opts)?)?;
         next += 1;
     }
     Ok(())
 }
 
 /// One traceback: query, genome sequence, query strand, and the
-/// preliminary alignments and skipped ungapped ones of that strand there.
-type Group = (usize, usize, u32, Vec<Hsp>, Vec<Init>);
+/// preliminary alignments and skipped ungapped ones of that strand there,
+/// or (true last) the alignments [`Worker::prelim_list`] made of them.
+type Group = (usize, usize, u32, Vec<Hsp>, Vec<Init>, bool);
+
+/// One query's [`Group`]s, by genome sequence, then strand.
+fn groups_of(qi: usize, mut list: Vec<(usize, u32, Hsp)>, mut skipped: Vec<(u32, u32, Init)>) -> Vec<Group> {
+    list.sort_by_key(|&(seq, ci, _)| (seq, ci));
+    skipped.sort_by_key(|&(seq, ci, _)| (seq, ci));
+    let mut groups: Vec<Group> = Vec::new();
+    for (seq, ci, h) in list {
+        match groups.last_mut() {
+            Some(g) if (g.1, g.2) == (seq, ci) => g.3.push(h),
+            _ => groups.push((qi, seq, ci, vec![h], Vec::new(), false)),
+        }
+    }
+    // (a piece skips an ungapped alignment only inside one of its own
+    // preliminary alignments, so each has its group already)
+    let mut k = 0;
+    for (seq, ci, i) in skipped {
+        let key = (seq as usize, ci);
+        while k < groups.len() && (groups[k].1, groups[k].2) < key {
+            k += 1;
+        }
+        if k == groups.len() || (groups[k].1, groups[k].2) != key {
+            groups.insert(k, (qi, key.0, key.1, Vec::new(), Vec::new(), false));
+        }
+        groups[k].4.push(i);
+    }
+    groups
+}
+
+/// `GetPrelimHitlistSize` for a gapped search without composition-based
+/// statistics: how many genome sequences BLAST keeps per query after the
+/// preliminary stage, 550 for `-max_target_seqs 500`.
+fn prelim_hitlist_size(max_target_seqs: usize) -> usize {
+    max_target_seqs.saturating_mul(2).max(10).min(max_target_seqs.saturating_add(50))
+}
+
+/// BLAST's preliminary hit list (`Blast_HitListUpdate`): of a query's
+/// genome sequences with preliminary alignments that pass `-evalue`, only
+/// the best [`prelim_hitlist_size`] go on to the traceback, ranked as
+/// `s_EvalueCompareHSPLists` ranks them: by their best preliminary e-value
+/// (`s_EvalueComp`), then the score of the alignment first in e-value
+/// order (`Blast_HSPListSortByEvalue`), then the later sequence first. The
+/// heap that keeps them holds the best by that order whatever order the
+/// sequences come in. A query with more sequences than that has its
+/// groups made here, joined ([`Worker::prelim_list`]) so the traceback
+/// takes them as they are, and those of the sequences left out dropped;
+/// they are returned in its place, its preliminary alignments taken. The
+/// traceback's own hit list, [`SearchOptions::max_target_seqs`] long, is
+/// [`finish`]'s cut. Other queries are left as they are.
+fn select_targets(p: &Prep, genome: &Genome, opts: &SearchOptions, per_query: &mut [Prelims]) -> Result<Vec<Option<Vec<Group>>>> {
+    let keep = prelim_hitlist_size(opts.max_target_seqs);
+    let mut ready: Vec<Option<Vec<Group>>> = (0..per_query.len()).map(|_| None).collect();
+    let over: Vec<bool> = per_query
+        .iter()
+        .map(|(list, skipped)| {
+            let seqs: std::collections::HashSet<usize> = list.iter().map(|x| x.0).chain(skipped.iter().map(|x| x.0 as usize)).collect();
+            seqs.len() > keep
+        })
+        .collect();
+    if !over.contains(&true) {
+        return Ok(ready);
+    }
+    // a query's groups are made as they are taken and ranked once all are
+    // joined, so only the alignments of the sequences kept stay in memory
+    let jobs = per_query.iter_mut().enumerate().filter(|(qi, _)| over[*qi]).flat_map(|(qi, (list, skipped))| groups_of(qi, std::mem::take(list), std::mem::take(skipped)));
+    let mut query: Vec<Group> = Vec::new();
+    par::ordered_window(
+        opts.threads,
+        16,
+        jobs,
+        Worker::for_traceback,
+        |w, (qi, seq, ci, prelim, skipped, _)| Ok((qi, seq, ci, w.prelim_list(p, genome, seq, ci, prelim, skipped))),
+        |(qi, seq, ci, list)| {
+            if let Some(&(last, ..)) = query.last().filter(|g| g.0 != qi) {
+                ready[last] = Some(rank_targets(p, keep, std::mem::take(&mut query)));
+            }
+            query.push((qi, seq, ci, list, Vec::new(), true));
+            Ok(true)
+        },
+    )?;
+    if let Some(&(last, ..)) = query.last() {
+        ready[last] = Some(rank_targets(p, keep, query));
+    }
+    Ok(ready)
+}
+
+/// The ranges of `groups` whose members are `same` as the range's first.
+fn runs(groups: &[Group], same: impl Fn(&Group, &Group) -> bool) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < groups.len() {
+        let start = i;
+        while i < groups.len() && same(&groups[start], &groups[i]) {
+            i += 1;
+        }
+        out.push(start..i);
+    }
+    out
+}
+
+/// [`select_targets`] for one query, whose groups are joined: those of
+/// the best `keep` genome sequences that have an alignment left, in order.
+fn rank_targets(p: &Prep, keep: usize, groups: Vec<Group>) -> Vec<Group> {
+    // per genome sequence: its best e-value, the score of the alignment
+    // first by e-value then score, and its groups
+    let mut ranked: Vec<(f64, i32, usize, std::ops::Range<usize>)> = Vec::new();
+    for s in runs(&groups, |a, b| a.1 == b.1) {
+        let hs: Vec<(f64, i32)> = groups[s.clone()].iter().flat_map(|g| g.3.iter().map(|h| (p.evalue(g.2 as usize, h.score), h.score))).collect();
+        if let Some(best) = hs.iter().map(|x| x.0).min_by(|a, b| a.total_cmp(b)) {
+            let score = hs.iter().filter(|x| evalue_cmp(x.0, best).is_eq()).map(|x| x.1).max().unwrap_or(0);
+            ranked.push((best, score, groups[s.start].1, s));
+        }
+    }
+    if ranked.len() > keep {
+        ranked.sort_by(|a, b| evalue_cmp(a.0, b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+        ranked.truncate(keep);
+    }
+    let mut kept = vec![false; groups.len()];
+    for r in ranked {
+        kept[r.3].fill(true);
+    }
+    groups.into_iter().zip(kept).filter_map(|(g, k)| k.then_some(g)).collect()
+}
 
 /// One query's alignments by score only, and (for [`search`]) the ungapped
 /// alignments skipped as inside them, each with its genome sequence and
@@ -986,7 +1120,7 @@ fn to_hit(p: &Prep, qi: usize, seq: usize, f: Found, evalue: f64) -> Result<Hit>
     let ctx = &p.ctx[f.ctx as usize];
     let len = ctx.len as u64;
     let (q0, q1) = if ctx.minus { (len - f.q1 as u64, len - f.q0 as u64) } else { (f.q0 as u64, f.q1 as u64) };
-    let aln = Alignment::new(Span::new(qi, q0, q1), Span::new(seq, f.s0 as u64, f.s1 as u64), ctx.minus, f.cigar)?;
+    let aln = Alignment::new(Span::new(p.first + qi, q0, q1), Span::new(seq, f.s0 as u64, f.s1 as u64), ctx.minus, f.cigar)?;
     Ok(Hit { aln, score: f.score, bits: ctx.kbp.bits(f.score), evalue })
 }
 
@@ -1658,7 +1792,8 @@ AATAGgcaatcttttaaaaaaagcttATCTAcacttattaacattaaagacccacataaaaatgtaatacttCGGaccta
     /// gives what a search of each query gives, for every task. The
     /// queries are neighbouring pieces of the genome, changed a little, of
     /// 60 to 6,000 letters (so megablast's lookup words differ between
-    /// them), with more copies of their ends in the genome.
+    /// them), with more copies of their ends in the genome. The batches
+    /// ([`SearchOptions::batch_letters`]) change nothing either.
     #[test]
     fn queries_are_searched_as_if_alone() {
         let mut rng = Rng::new(0x005e_a10e);
@@ -1687,6 +1822,12 @@ AATAGgcaatcttttaaaaaaagcttATCTAcacttattaacattaaagacccacataaaaatgtaatacttCGGaccta
             let each: String = names.iter().zip(&seqs).map(|q| tabular(&Genome::from_seqs([q]), &genome, &opts)).collect();
             assert!(!all.is_empty(), "{task}");
             assert_eq!(all, each, "{task}");
+            // in batches: each query on its own (1), two or three together,
+            // and a batch the 6,000-letter query starts
+            for batch_letters in [1, 1500, 7000] {
+                let o = SearchOptions { batch_letters, ..opts.clone() };
+                assert_eq!(tabular(&queries, &genome, &o), all, "{task}, batches of {batch_letters}");
+            }
         }
     }
 
@@ -1734,7 +1875,7 @@ AATAGgcaatcttttaaaaaaagcttATCTAcacttattaacattaaagacccacataaaaatgtaatacttCGGaccta
                     p.strides.iter_mut().for_each(|st| st.flank.clear());
                 }
                 let mut w = crate::blast::Writer::new(Vec::new());
-                search_prep(&p, &queries, &genome, None, &opts, |_, hits| {
+                search_prep(&p, &genome, None, &opts, |_, hits| {
                     for h in &hits {
                         w.write(h, &queries, &genome)?;
                     }
@@ -1779,7 +1920,7 @@ AATAGgcaatcttttaaaaaaagcttATCTAcacttattaacattaaagacccacataaaaatgtaatacttCGGaccta
                 p.approx = None;
             }
             let mut n = 0;
-            search_prep(&p, &queries, &genome, None, &opts, |_, hits| {
+            search_prep(&p, &genome, None, &opts, |_, hits| {
                 n += hits.len();
                 Ok(())
             })
@@ -1850,5 +1991,59 @@ AATAGgcaatcttttaaaaaaagcttATCTAcacttattaacattaaagacccacataaaaatgtaatacttCGGaccta
         let mega = SearchOptions::for_task(Task::Megablast);
         assert_eq!((mega.evalue, mega.dust), (10.0, true));
         assert_eq!(SearchOptions::default().task, Task::DcMegablast);
+    }
+
+    /// blastn 2.16.0's output at `-max_target_seqs 1` and 500 for
+    /// [`only_the_best_sequences_by_their_preliminary_alignments_are_traced`].
+    const TARGETS_BLASTN_1: &str = "q\ts2\t99.443\t359\t2\t0\t12\t370\t192\t550\t0.0\t639\n";
+    const TARGETS_BLASTN_500: &str = "q\ts1\t96.840\t633\t14\t4\t1\t630\t201\t830\t0.0\t1040
+q\ts2\t99.443\t359\t2\t0\t12\t370\t192\t550\t0.0\t639
+q\ts10\t100.000\t351\t0\t0\t20\t370\t200\t550\t0.0\t634
+q\ts8\t100.000\t351\t0\t0\t21\t371\t201\t551\t0.0\t634
+q\ts6\t100.000\t351\t0\t0\t20\t370\t200\t550\t0.0\t634
+q\ts5\t100.000\t351\t0\t0\t21\t371\t201\t551\t0.0\t634
+q\ts3\t100.000\t351\t0\t0\t20\t370\t200\t550\t0.0\t634
+q\ts3\t100.000\t11\t0\t0\t408\t418\t634\t624\t2.2\t21.1
+q\ts11\t100.000\t350\t0\t0\t21\t370\t201\t550\t0.0\t632
+q\ts9\t100.000\t350\t0\t0\t21\t370\t201\t550\t0.0\t632
+q\ts7\t100.000\t350\t0\t0\t21\t370\t201\t550\t0.0\t632
+q\ts7\t100.000\t13\t0\t0\t392\t404\t575\t587\t0.18\t24.7
+q\ts4\t100.000\t350\t0\t0\t21\t370\t201\t550\t0.0\t632
+";
+
+    /// blastn keeps a query's best `GetPrelimHitlistSize` sequences (10 for
+    /// `-max_target_seqs 1`) by their preliminary alignments, and only those
+    /// go on to the traceback. s1 holds two 300-letter copies of the
+    /// query's ends with 30 changed letters between them: the preliminary
+    /// X-drop stops there and the traceback's crosses it, so s1 is last of
+    /// the 11 by its preliminary score (600) and first by its final one
+    /// (1,040 bits). s2 to s11 hold one 350-letter copy each (about 700;
+    /// s2's runs on a little by chance). At `-max_target_seqs 1` blastn
+    /// writes s2, not s1; at 500 every sequence is traced and s1 comes
+    /// first. (Inputs as FASTA: set `MMAT_DUMP_TARGETS` to a directory.)
+    #[test]
+    fn only_the_best_sequences_by_their_preliminary_alignments_are_traced() {
+        let mut rng = Rng::new(0x07a2_6e75);
+        let (a, x, c) = (random(&mut rng, 300), random(&mut rng, 30), random(&mut rng, 300));
+        let q = [a.clone(), x.clone(), c.clone()].concat();
+        let changed: Vec<u8> = x.iter().map(|&b| b"CGTA"[b"ACGT".iter().position(|&l| l == b).unwrap()]).collect();
+        let mut seqs = vec![[random(&mut rng, 200), a, changed, c, random(&mut rng, 200)].concat()];
+        for _ in 0..10 {
+            seqs.push([random(&mut rng, 200), q[20..370].to_vec(), random(&mut rng, 200)].concat());
+        }
+        let names: Vec<String> = (1..=seqs.len()).map(|i| format!("s{i}")).collect();
+        let genome = Genome::from_seqs(names.iter().zip(&seqs));
+        let queries = Genome::from_seqs([("q", &q)]);
+        if let Ok(dir) = std::env::var("MMAT_DUMP_TARGETS") {
+            let fasta = |recs: Vec<(&str, &[u8])>| recs.iter().map(|(n, s)| format!(">{n}\n{}\n", String::from_utf8_lossy(s))).collect::<String>();
+            std::fs::write(format!("{dir}/q.fa"), fasta(vec![("q", &q)])).unwrap();
+            std::fs::write(format!("{dir}/g.fa"), fasta(names.iter().map(|n| n.as_str()).zip(seqs.iter().map(|s| s.as_slice())).collect())).unwrap();
+        }
+        for one_batch in [false, true] {
+            let opts = SearchOptions { threads: 2, one_batch, max_target_seqs: 1, ..SearchOptions::for_task(Task::Blastn) };
+            assert_eq!(tabular(&queries, &genome, &opts), TARGETS_BLASTN_1, "one_batch {one_batch}");
+            let all = tabular(&queries, &genome, &SearchOptions { max_target_seqs: 500, ..opts.clone() });
+            assert_eq!(all, TARGETS_BLASTN_500, "one_batch {one_batch}");
+        }
     }
 }

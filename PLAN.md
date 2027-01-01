@@ -309,7 +309,64 @@ filter), and megablast is a little faster than 0.4.0 (job 867761: pieces 19.5 s 
 533 against 594 MB; tiles 1.56 s against 1.75 s; long queries 50 s against 55 s). Found on the
 way: with dc-megablast 3 long queries (m087, m090, m098) get one line more from mmat than from
 blastn, whole-file or run alone, in both modes and in 0.4.0 (m098's is on FR997695.1 at query
-7,542-7,649 of 8 kb); not explained yet.
+7,542-7,649 of 8 kb); explained under the search checks below.
+
+**Search checks** (31 Dec 2026). The 3 lines that m087, m090 and m098 got from dc-megablast beyond
+blastn's came from its ungapped extension: BLAST first scores a paired word hit four letters at a
+time and drops it there if that falls below the reduced cutoff, and mmat extended it exactly only.
+With that first pass the mixed dc-megablast set loses exactly those 3 lines and equals blastn's
+whole-file run (6,574,287 lines), and the other 10 sets of the gate (`bench/search_checks_gate.sh`)
+are byte-identical to main in both modes. DUST is now blastn's (NCBI's symdust, ported step for
+step to `src/search/dust.rs`): its masks equal dustmasker 2.16.0's on 114,320 test sequences, where
+sdust left 6 letters of a low-complexity tail unmasked and mmat reported a 40-letter hit there.
+blastn merges a newly found interval with only the last one, so one from a restart pass that starts
+before the last loses its front; merging every interval whole changed no mask on those sequences,
+so the option that did so (`--dust-union`) was dropped and mmat keeps blastn's merge. The effective
+search space is held in 128 bits (BLAST's 64 wrap past 9.2e18, and every e-value becomes 0). Long
+queries (`search_long.sh`): 20 Asteraceae organelle contigs of 150-451 kb against Arctium minus
+(1.9 Gb) are byte-identical to blastn in both modes with megablast (17 s against 59 s),
+dc-megablast (123 s against 391 s) and blastn's task (797 s against 735 s). perf
+(`search_prof.sh`) puts the time in gapped extension: `trace_one` 58-82% with blastn and
+dc-megablast, the greedy extension 62-79% with megablast.
+
+Reads (`search_reads.sh`): at 20,000 simulated 150-bp reads with megablast mmat took 76 s and 2.1 GB
+against blastn's 304 s and 4.3 GB, and `--one-batch` equals blastn's output (7,188,043 lines), but
+mmat held every query's preliminary alignments until the end, so 100,000 reads took 9.9 GB. So
+`search` now takes the queries in batches of at most 2,000,000 letters (`--batch-letters`,
+`SearchOptions::batch_letters`; a longer query is a batch of its own), each made by `Prep::batch`
+(whose `first` is its first query's place in the file), searched and written before the next, with
+the genome scanned once per batch; `--one-batch` stays one batch. The queries are searched apart, so
+the size cannot change the output: the test `queries_are_searched_as_if_alone` compares 1, 1,500
+and 7,000 letters with the default for every task, and the gate at 150,000 letters (the pieces in
+14 batches; job 942300) is byte-identical to main in all 11 sets in both modes. 100,000 reads (job
+937453, EPYC 7713, 8 threads; one output throughout) took 536 s and 9.68 GB in one batch, 431 s and
+3.87 GB at 5,000,000 letters, 399 s and 1.77 GB at 2,000,000, 395 s and 1.12 GB at 1,000,000, and
+407 s and 0.65 GB at 500,000; 2,000,000 keeps the pieces (2,000,000 letters) in one batch. Small
+batches cost little: in that gate the pieces took 485 s against 448 s with blastn's task and 23.5 s
+against 23.6 s with megablast, and the mixed queries 881 s against 811 s with blastn's task (in 0.87
+against 3.09 GB), the most being megablast on the mixed queries (64 s against 50 s); against the
+genome cut into 319,300 sequences, 14 batches of the pieces took 69-77 CPU seconds with megablast
+against 60-64 in one (job 959357). Pieces with blastn-short (6,899 s against 4,752 s) cannot be
+read, since the two `--one-batch` runs, which batching does not touch, differed by 13% on that node.
+
+Target sequences: where a query hits more than 500 genome sequences, mmat kept other ones than
+blastn's 500 (`search_many.sh`, P. napi cut into 319,300 pieces of 500-1,500 letters: 284 of the
+2,000 queries with megablast, 459 with dc-megablast). blastn traces only a query's best h + 50
+sequences, or 2h if fewer (at least 10; `GetPrelimHitlistSize`, 550 for h = 500), by their
+preliminary alignments, kept in a heap (`Blast_HitListUpdate`) ranked by the best e-value (all
+below 1e-180 equal), then the score of the first alignment by e-value, then the later sequence first
+(`s_EvalueCompareHSPLists`), and after the traceback writes the best h (`s_BlastPruneExtraHits`).
+mmat now does the same (`select_targets`, `rank_targets`, and the traceback split into `prelim_list`
+and `traceback_list`): all 14 comparisons of `search_targets.sh` (500, 1, 5, 50 and 2,000 with
+megablast, 500 and 50 with dc-megablast, both modes) are byte-identical to blastn, in one batch and
+at 150,000 letters (job 942302), and the sequences left out are not traced, so dc-megablast there
+takes 72 s against 228 s. Not modelled: blastn cuts a long query into chunks and merges their hit
+lists (`Blast_HitListMerge`), which could keep other sequences for a long query that hits more than
+550; untested.
+
+Open lead: with `--one-batch` and blastn's task, mmat writes one line that blastn's whole-file run
+lacks (m085 on FR997696.1, 111 letters at 77.5% identity, e-value 4.73e-14; job 942300, mixed
+queries); the default, like blastn's whole-file run, does not have it. Not looked into yet.
 
 ## Stage 2: genome seeds and chains
 

@@ -76,13 +76,44 @@ organelle contigs (150-451 kb) against Arctium minus (1.9 Gb): byte-identical to
 modes with megablast (203,191 lines; 17 s against blastn's 59 s) and dc-megablast (284,849 lines;
 123 s against 391 s), and blastn's task (308,582 lines; 797 s against 735 s). `search_reads.sh`: simulated 150-bp reads with megablast; at 20,000 reads mmat
 takes 76 s and 2.1 GB, blastn 304 s and 4.3 GB, and `--one-batch` equals blastn's output (7,188,043
-lines); but mmat holds every query's preliminary alignments until the end (about 0.1 MB a read
-here, 360 lines a read), so 100,000 reads took 9.9 GB, and a million would not fit. `search_many.sh`:
+lines); but mmat held every query's preliminary alignments until the end (about 0.1 MB a read
+here, 360 lines a read), so 100,000 reads took 9.9 GB; it now holds one batch's (`search_batches.sh`). `search_many.sh`:
 the genome as 319,300 pieces of 500-1,500 letters; where a query hits more than 500 sequences,
 mmat keeps other ones than blastn's 500 (284 of 2,000 queries with megablast); with
 `-max_target_seqs 1000000` the two are identical. `search_prof.sh`: perf's self time per function:
 gapped extension dominates (`trace_one` 58-82% with blastn and dc-megablast, greedy extension
 62-79% with megablast).
+
+## search_targets.sh: `--max-target-seqs` against blastn on many sequences
+
+```sh
+cd bench/targets   # on Lustre
+bq -n 8 -m 16G -t 12h -J tgt_many -- $PWD/search_targets.sh BINARY OUT
+```
+
+`search_many.sh`'s 319,300 sequences and 2,000 queries, with mmat in both modes against blastn
+2.16.0 at `-max_target_seqs` 500 (megablast, dc-megablast), 1, 5, 50, 2,000 (megablast) and 50
+(dc-megablast). blastn traces only a query's best 550 sequences by their preliminary alignments
+(`GetPrelimHitlistSize`, `Blast_HitListUpdate` in `blast_hits.c`), and since branch target-seqs
+mmat does the same: all 14 comparisons are byte-identical (266,781 lines for megablast at 500,
+473,579 for dc-megablast), where main differed in 284 and 459 queries.
+
+## search_batches.sh: query batch sizes against time and memory
+
+```sh
+bq -n 8 -m 32G -t 12h -J srch_batches -- $PWD/search_batches.sh BINARY OUT [SIZE...]
+```
+
+One build's `search --batch-letters` at several sizes against P. napi: 100,000 simulated 150-bp
+reads with megablast, or `QUERIES=FILE` with each task in `TASKS` (`GENOME=FILE` for another
+genome); `gate.txt` says whether every size gave the same output. The reads (job 937453, EPYC 7713,
+8 threads; one output throughout): 536 s and 9.68 GB in one batch, 431 s and 3.87 GB at 5,000,000
+letters, 399 s and 1.77 GB at 2,000,000 (the default), 395 s and 1.12 GB at 1,000,000, 407 s and
+0.65 GB at 500,000. Small batches cost little: in `search_checks_gate.sh` with `NEW_ARGS="--batch-letters
+150000"` (the pieces in 14 batches; job 942300) all 11 sets were byte-identical to main in both
+modes, the pieces took 485 s against 448 s with blastn's task, and the mixed queries 881 s against
+811 s (in 0.87 against 3.09 GB); against the genome cut into 319,300 sequences (job 959357, 4
+threads), 14 batches of the pieces took 69-77 CPU seconds with megablast against 60-64 in one.
 
 ## place.sh: mmat place against blastn's best hit
 
