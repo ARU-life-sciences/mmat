@@ -215,8 +215,10 @@ pub fn net(alns: &[Alignment], opts: &NetOptions) -> Result<Net> {
                 pieces.push(Piece { source: m, aln: a.clone(), whole: true, columns: (0, cols), chain: c });
                 continue;
             }
+            // (in order along the path, which is walked once for them all)
+            let mut walk = Walk::new(a);
             for (f0, f1) in free {
-                let Some(p) = cut(a, f0, f1, opts.min_len)? else { continue };
+                let Some(p) = cut(a, &mut walk, f0, f1, opts.min_len)? else { continue };
                 left += path_score(p.aln.stored_cigar());
                 own_q.insert(p.aln.query.seq, p.aln.query.start, p.aln.query.end);
                 own_t.insert(p.aln.target.seq, p.aln.target.start, p.aln.target.end);
@@ -566,29 +568,62 @@ fn free_columns(a: &Alignment, cq: [&Cover; 2], ct: [&Cover; 2]) -> Vec<(u64, u6
     free
 }
 
+/// A place in an alignment's path: a run, and what comes before it.
+struct Walk<I> {
+    rest: I,
+    /// the run reached
+    run: Option<(Op, u64)>,
+    /// columns, and bases of the query and the target, before the run
+    c: u64,
+    q: u64,
+    t: u64,
+}
+
+impl Walk<()> {
+    /// The start of `a`'s path.
+    fn new(a: &Alignment) -> Walk<impl Iterator<Item = (Op, u64)> + '_> {
+        let mut rest = a.stored_cigar().iter();
+        let run = rest.next();
+        Walk { rest, run, c: 0, q: 0, t: 0 }
+    }
+}
+
+impl<I: Iterator<Item = (Op, u64)>> Walk<I> {
+    /// On to the next run.
+    fn step(&mut self) {
+        if let Some((op, n)) = self.run {
+            self.c += n;
+            self.q += if op.in_query() { n } else { 0 };
+            self.t += if op.in_target() { n } else { 0 };
+            self.run = self.rest.next();
+        }
+    }
+}
+
 /// Columns `f0..f1` of `a`'s path, trimmed to begin and end with matches,
 /// as an alignment, if one is left with at least `min_len` bases on both
-/// genomes. Its `whole` and `chain` are for the caller to set.
-fn cut(a: &Alignment, f0: u64, f1: u64, min_len: u64) -> Result<Option<Piece>> {
+/// genomes. Its `whole` and `chain` are for the caller to set. `walk` is at or
+/// before `f0`, and is left at the run `f1` is in, so that cutting a path into
+/// stretches, first to last, reads it once.
+fn cut(a: &Alignment, walk: &mut Walk<impl Iterator<Item = (Op, u64)>>, f0: u64, f1: u64, min_len: u64) -> Result<Option<Piece>> {
     let mut runs: Vec<(Op, u64)> = Vec::new();
-    let (mut c, mut qpre, mut tpre) = (0u64, 0u64, 0u64);
-    for (op, n) in a.stored_cigar().iter() {
-        if c >= f1 {
-            break;
-        }
-        // this run's columns before the piece
-        let k = f0.saturating_sub(c).min(n);
-        if op.in_query() {
-            qpre += k;
-        }
-        if op.in_target() {
-            tpre += k;
-        }
-        let (s, e) = (c.max(f0), (c + n).min(f1));
+    let (mut qpre, mut tpre) = (0u64, 0u64);
+    while let Some((op, n)) = walk.run {
+        let (s, e) = (walk.c.max(f0), (walk.c + n).min(f1));
         if s < e {
+            if runs.is_empty() {
+                // the first run may begin before the piece
+                let k = s - walk.c;
+                qpre = walk.q + if op.in_query() { k } else { 0 };
+                tpre = walk.t + if op.in_target() { k } else { 0 };
+            }
             runs.push((op, e - s));
         }
-        c += n;
+        // the run may go on into the next stretch
+        if walk.c + n > f1 {
+            break;
+        }
+        walk.step();
     }
     // trim to matches at both ends
     let (mut c0, mut c1) = (f0, f1);
@@ -1019,5 +1054,103 @@ mod tests {
         assert_eq!(p.once, want.map(|(c, s, e)| (c.to_string(), s, e)));
         assert_eq!(p.kept, [0, 1, 6]);
         assert_eq!(p.bases(), 60_000 + 50_000 + 10_000 + 60_000);
+    }
+
+    /// The cut of 0.4.0, which read the path from its start for each stretch.
+    fn cut_from_start(a: &Alignment, f0: u64, f1: u64, min_len: u64) -> Result<Option<Piece>> {
+        let mut runs: Vec<(Op, u64)> = Vec::new();
+        let (mut c, mut qpre, mut tpre) = (0u64, 0u64, 0u64);
+        for (op, n) in a.stored_cigar().iter() {
+            if c >= f1 {
+                break;
+            }
+            // this run's columns before the piece
+            let k = f0.saturating_sub(c).min(n);
+            if op.in_query() {
+                qpre += k;
+            }
+            if op.in_target() {
+                tpre += k;
+            }
+            let (s, e) = (c.max(f0), (c + n).min(f1));
+            if s < e {
+                runs.push((op, e - s));
+            }
+            c += n;
+        }
+        // trim to matches at both ends
+        let (mut c0, mut c1) = (f0, f1);
+        while let Some(&(op, n)) = runs.first() {
+            if op == Op::Match {
+                break;
+            }
+            runs.remove(0);
+            c0 += n;
+            if op.in_query() {
+                qpre += n;
+            }
+            if op.in_target() {
+                tpre += n;
+            }
+        }
+        while let Some(&(op, n)) = runs.last() {
+            if op == Op::Match {
+                break;
+            }
+            runs.pop();
+            c1 -= n;
+        }
+        if runs.is_empty() {
+            return Ok(None);
+        }
+        let mut cig = Cigar::new();
+        for (op, n) in runs {
+            cig.push(op, n);
+        }
+        let (ql, tl) = (cig.query_len(), cig.target_len());
+        if ql < min_len || tl < min_len {
+            return Ok(None);
+        }
+        let t = Span::new(a.target.seq, a.target.start + tpre, a.target.start + tpre + tl);
+        let q = if a.reverse {
+            Span::new(a.query.seq, a.query.end - qpre - ql, a.query.end - qpre)
+        } else {
+            Span::new(a.query.seq, a.query.start + qpre, a.query.start + qpre + ql)
+        };
+        let aln = Alignment::new(q, t, a.reverse, cig)?;
+        Ok(Some(Piece { source: 0, aln, whole: false, columns: (c0, c1), chain: 0 }))
+    }
+
+    #[test]
+    fn one_walk_cuts_as_many_do() {
+        let mut x = 11u64;
+        let mut rnd = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let mut pieces = 0;
+        for round in 0..20_000 {
+            let mut c = Cigar::new();
+            for _ in 0..1 + rnd(30) {
+                c.push([Op::Match, Op::Mismatch, Op::Insertion, Op::Deletion][rnd(4) as usize], 1 + rnd(12));
+            }
+            let (ql, tl, cols) = (c.query_len(), c.target_len(), cigar_columns(&c));
+            if ql == 0 || tl == 0 {
+                continue;
+            }
+            let a = Alignment::new(Span::new(0, 5, 5 + ql), Span::new(1, 9, 9 + tl), round % 2 == 1, c).unwrap();
+            let mut walk = Walk::new(&a);
+            let mut at = rnd(4);
+            while at < cols {
+                let end = (at + 1 + rnd(25)).min(cols);
+                let min = 1 + rnd(4);
+                let (new, old) = (cut(&a, &mut walk, at, end, min).unwrap(), cut_from_start(&a, at, end, min).unwrap());
+                assert_eq!(new, old, "{at}..{end} of {a:?}");
+                pieces += usize::from(new.is_some());
+                // the next may touch this one
+                at = end + rnd(6);
+            }
+        }
+        assert!(pieces > 10_000);
     }
 }

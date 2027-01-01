@@ -53,6 +53,10 @@ output of 0.4.0.
   536 s). The 2,000 1-kb pieces stay one batch; in 4 batches they took 25.5 s against 26.7 s with
   megablast, and 676 s against 582 to 627 s (two runs) with blastn's task.
 - `align`: loading a contig clears only memory not used before (output unchanged).
+- `net` cuts an alignment into the stretches left free by better chains in one walk along its
+  path; it read the path from its start for each stretch, which is quadratic where a long
+  alignment is cut into many. The sponge ohVazPour4's hap1 against hap2 took 38 s against 774 s,
+  and the birch haplotypes' mmat PAF 17.5 s against 34 s, with the same output (found by mmhap).
 
 ## 0.4.0 (Tetrodontium)
 
